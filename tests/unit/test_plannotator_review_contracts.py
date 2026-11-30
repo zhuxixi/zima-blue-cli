@@ -125,6 +125,41 @@ def assert_cross_review_handoff(cross: str, flow: str) -> None:
     )
 
 
+DEGRADE_ROW_NONINTERACTIVE = "| 非交互宿主 |"
+DEGRADE_ROW_TOOL_MISSING = "| 工具缺席（交互 session） |"
+RULE4_PREFIX = "4. **单点许可不升档**"
+
+
+def assert_degrade_branches_documented(flow: str) -> None:
+    """A3: four degrade rows, non-interactive first (full-row prefix, inside the section)."""
+    section = _section(flow, SECTION_HEADING)
+    _require_fragments(
+        section,
+        (
+            DEGRADE_ROW_NONINTERACTIVE,
+            DEGRADE_ROW_TOOL_MISSING,
+            "| 打开失败 |",
+            "| 用户拿不到页面 |",
+            "不提示 slash",
+            "判定顺序：先判交互性",
+            "[spec-review] 降级：<原因>",
+            "/plannotator-annotate <spec 绝对路径> --gate",
+        ),
+        "降级 table",
+    )
+    if section.index(DEGRADE_ROW_NONINTERACTIVE) > section.index(DEGRADE_ROW_TOOL_MISSING):
+        raise AssertionError("degrade table: non-interactive row must precede tool-missing row")
+
+
+def assert_approve_keeps_gate(flow: str) -> None:
+    """A4: the new section keeps Gate: untouched; rule 4 names the Plannotator Approve."""
+    _require_fragments(_section(flow, SECTION_HEADING), ("**不动 `Gate:`**",), "设计评审 section")
+    rule4 = [line for line in flow.splitlines() if line.startswith(RULE4_PREFIX)]
+    if len(rule4) != 1:
+        raise AssertionError(f"gate rule 4 line not found exactly once: {len(rule4)}")
+    _require_fragments(rule4[0], ("Plannotator 的 Approve", "单点许可不升档"), "gate rule 4")
+
+
 def assert_no_banned_literals(texts: dict[str, str]) -> None:
     """Defence: no hard-coded model literals in any of the four documents."""
     for name, text in texts.items():
@@ -149,6 +184,12 @@ class TestDocuments:
 
     def test_cross_review_handoff(self, texts: dict[str, str]) -> None:
         assert_cross_review_handoff(texts["cross"], texts["flow"])
+
+    def test_degrade_branches_documented(self, texts: dict[str, str]) -> None:
+        assert_degrade_branches_documented(texts["flow"])
+
+    def test_approve_keeps_gate(self, texts: dict[str, str]) -> None:
+        assert_approve_keeps_gate(texts["flow"])
 
 
 class TestMutations:
@@ -188,3 +229,26 @@ class TestMutations:
         assert mutated != cross, "mutation must actually change the document"
         with pytest.raises(AssertionError):
             assert_cross_review_handoff(mutated, texts["flow"])
+
+    def test_mutation_swapping_degrade_rows_breaks_assertion(self, texts: dict[str, str]) -> None:
+        flow = texts["flow"]
+        lines = flow.splitlines(keepends=True)
+        i = next(k for k, line in enumerate(lines) if line.startswith(DEGRADE_ROW_NONINTERACTIVE))
+        j = next(k for k, line in enumerate(lines) if line.startswith(DEGRADE_ROW_TOOL_MISSING))
+        assert i < j, "fixture precondition: non-interactive row precedes tool-missing row"
+        lines[i], lines[j] = lines[j], lines[i]
+        with pytest.raises(AssertionError):
+            assert_degrade_branches_documented("".join(lines))
+
+    def test_mutation_widening_approve_to_tier_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        flow = texts["flow"]
+        mutated = flow.replace("**不动 `Gate:`**", "**可写 `Gate:`**")
+        assert mutated != flow, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_approve_keeps_gate(mutated)
+        rule_widened = flow.replace("Plannotator 的 Approve", "整档授权")
+        assert rule_widened != flow, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_approve_keeps_gate(rule_widened)
