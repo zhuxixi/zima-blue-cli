@@ -160,6 +160,47 @@ def assert_approve_keeps_gate(flow: str) -> None:
     _require_fragments(rule4[0], ("Plannotator 的 Approve", "单点许可不升档"), "gate rule 4")
 
 
+CHANGELOG_ENTRY_PREFIX = "**skill**: 步 4 设计评审接入 Plannotator"
+
+
+def assert_readme_prerequisite_documented(readme: str) -> None:
+    """A5: README names the extension, the agentTool switch, and the non-interactive fallback."""
+    _require_fragments(
+        readme,
+        (
+            "@plannotator/pi-extension",
+            "0.79.1",
+            '`"agentTool": true`',
+            "PLANNOTATOR_AGENT_TOOL",
+            "降级为纯文本确认",
+        ),
+        "pi/README.md",
+    )
+
+
+def _unreleased_features_block(changelog: str) -> str:
+    """Pure: the ``### Features`` block inside ``## [Unreleased]``."""
+    start = changelog.find("## [Unreleased]\n")
+    if start == -1:
+        raise AssertionError("CHANGELOG: [Unreleased] heading missing")
+    end = changelog.find("\n## [", start + 1)
+    unreleased = changelog[start:] if end == -1 else changelog[start:end]
+    f_start = unreleased.find("### Features\n")
+    if f_start == -1:
+        raise AssertionError("CHANGELOG: ### Features missing under [Unreleased]")
+    f_end = unreleased.find("\n### ", f_start + 1)
+    return unreleased[f_start:] if f_end == -1 else unreleased[f_start:f_end]
+
+
+def assert_changelog_entry(changelog: str) -> None:
+    """A8: the [Unreleased] Features block carries the issue #283 entry."""
+    _require_fragments(
+        _unreleased_features_block(changelog),
+        (CHANGELOG_ENTRY_PREFIX,),
+        "CHANGELOG [Unreleased] Features",
+    )
+
+
 def assert_no_banned_literals(texts: dict[str, str]) -> None:
     """Defence: no hard-coded model literals in any of the four documents."""
     for name, text in texts.items():
@@ -190,6 +231,12 @@ class TestDocuments:
 
     def test_approve_keeps_gate(self, texts: dict[str, str]) -> None:
         assert_approve_keeps_gate(texts["flow"])
+
+    def test_readme_prerequisite_documented(self, texts: dict[str, str]) -> None:
+        assert_readme_prerequisite_documented(texts["readme"])
+
+    def test_changelog_entry(self, texts: dict[str, str]) -> None:
+        assert_changelog_entry(texts["changelog"])
 
 
 class TestMutations:
@@ -252,3 +299,19 @@ class TestMutations:
         assert rule_widened != flow, "mutation must actually change the document"
         with pytest.raises(AssertionError):
             assert_approve_keeps_gate(rule_widened)
+
+    def test_mutation_dropping_readme_switch_breaks_assertion(self, texts: dict[str, str]) -> None:
+        readme = texts["readme"]
+        mutated = readme.replace("@plannotator/pi-extension", "@plannotator/pi")
+        assert mutated != readme, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_readme_prerequisite_documented(mutated)
+
+    def test_mutation_dropping_changelog_entry_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        changelog = texts["changelog"]
+        mutated = changelog.replace(CHANGELOG_ENTRY_PREFIX, "**skill**: 步 4 设计评审")
+        assert mutated != changelog, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_changelog_entry(mutated)
