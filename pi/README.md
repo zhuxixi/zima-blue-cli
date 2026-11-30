@@ -35,6 +35,9 @@ zima-blue-cli 仓库的 pi 技能包：GitHub issue-driven 研发闭环（issue 
 - superpowers pi package（提供 `brainstorming` / `systematic-debugging` / `writing-plans` / `subagent-driven-development` / `requesting-code-review` 技能）
 - 部署前置：`subagents.agentOverrides.spec-reviewer.model` 设为与常用起草模型异构的模型
   （`pi/agents/spec-reviewer.md` 故意不带 model 字段；详见 `pi/spec-cross-review/SKILL.md` 部署前置节）
+- `npm:@plannotator/pi-extension`（Pi ≥ 0.79.1；步 4 设计评审用）——Pi 宿主默认关闭 agent 工具，需在
+  `~/.plannotator/config.json` 设 `"agentTool": true`（或环境变量 `PLANNOTATOR_AGENT_TOOL=1`）；缺失或
+  非交互 session 时步 4 降级为纯文本确认
 
 ## 注意
 

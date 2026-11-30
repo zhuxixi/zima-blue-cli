@@ -34,6 +34,9 @@
 - **skill**: new `spec-cross-review` — step-4 design-doc cross-review (five lenses, three-tier
   findings, convergence gate before user confirmation) (#250; manual model switch superseded
   by #254 below)
+- **skill**: 步 4 设计评审接入 Plannotator——`stepwise` / `design-only` 档收敛后用 `plannotator` 工具
+  `annotate` + `gate: true` 在浏览器打开 spec 让用户批注 / 批准，`Feedback` 修订后自动重开、不补交叉复核，
+  `Approve` 只追加 `Scope:` 不升档；`auto` 档不打开、不提示；非交互宿主降级为纯文本 ⏸ (issue #283)
 
 ### Changed
 

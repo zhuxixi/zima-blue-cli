@@ -27,6 +27,10 @@ description: Use when starting work on a GitHub issue — scanning or claiming a
      **收敛（无真缺口）或到达轮次上限（默认 4）**为止；全程无需手动切换模型、无需手动触发。
    - 复核留痕在 `~/.github-issue-driven/<owner>/<repo>/issue-<N>/research/`（父统一写入），
      轮次结论评论回 issue；收敛后按档位进入本步的 ⏸（`auto` 档直接进入步 5）。
+   - **设计评审（收敛后 · `stepwise` / `design-only` 档）**：收敛行之后、进入 ⏸ 之前，调用 `plannotator` 工具
+     `action: "annotate"`（`gate: true`，target 为 spec 绝对路径）打开 spec 草稿，让用户在浏览器逐段批注 / 直接改 / 批准；
+     `auto` 档不打开、不提示。先打印进度行再调用——工具 `terminate: true`，调用后 turn 即结束。反馈 / 批准 / 降级的处置见
+     「设计评审（Plannotator）」节。
    - **验收方式分层（必答）**：对本次改动的每个功能点建立验收矩阵，标记为 `自动化验证` 或 `用户实测`，并为每项分配稳定 ID（如 `A1`、`U1`）。自动化验证必须注明具体层级（`unit`、`integration`、`static`、`build`、`automated E2E` 等）、验证命令和通过标准；用户实测必须注明操作步骤、观察结果和通过标准。
    - **可测性拆分设计（必答，自动化验证类功能点）**：spec 对每个可自动化验证的功能点必须给出可测性拆分设计——拆成哪些独立的方法/函数（纯函数优先、副作用隔离）、每个怎么测，并写明由此形成的测试边界。这是设计约束，不是可选建议。
    - 自动化验证优先选择足以证明行为的最低成本层级：能用 `unit` 验证的不要升级为 `integration`；必须跨组件时使用 `integration`；类型、格式或依赖约束使用 `static`/`build`；能稳定脚本化的完整流程使用 `automated E2E`。`用户实测` 不是自动化验证暂时没写出来时的兜底分类。
@@ -109,7 +113,7 @@ Merge: requires-explicit-user-approval
 1. 读本 issue 的 `authorization.md`（按上节规则 1/3/4 归一化档位）。
 2. 本步骤被该档位覆盖 → **不停**，直接执行；报告（含每条 issue 评论）首行标注依据：`[auth] gate=<档位> · 依据 <授权文件绝对路径>`。
 3. 未被覆盖 → 按现行方式**暂停等许可**。
-4. **单点许可不升档**：用户对**单次动作**的许可（如步 4 的「设计可以，继续」）只在当次 turn 生效——**不写、不改 `Gate:` 档位**（文件不存在时可创建，但 `Gate:` 只写 `stepwise`），需要留痕时只追加一行 `Scope: <动作> @ <ISO8601>`，且**判定逻辑不消费该行**：下一个 gate 照常发问。禁止把单点许可记成更宽的档位（那会把用户从未许可的动作变成常设授权）。
+4. **单点许可不升档**：用户对**单次动作**的许可（如步 4 的「设计可以，继续」或 Plannotator 的 Approve）只在当次 turn 生效——**不写、不改 `Gate:` 档位**（文件不存在时可创建，但 `Gate:` 只写 `stepwise`），需要留痕时只追加一行 `Scope: <动作> @ <ISO8601>`，且**判定逻辑不消费该行**：下一个 gate 照常发问。禁止把单点许可记成更宽的档位（那会把用户从未许可的动作变成常设授权）。
 5. **整档授权才写档位**：只有用户明确选定档位（如「全自动跑完 #N」「设计后停一次」）时才新建或覆写 `Gate:`；此后各 gate 按该档自动放行，不再逐次发问。
 
 ### 授权从哪来
@@ -129,6 +133,52 @@ Merge: requires-explicit-user-approval
 ### 与 spec-cross-review 收敛提示的关系（判定优先级）
 
 **档位判定以本节为唯一权威**；`pi/spec-cross-review/SKILL.md` 内的 ⏸ / 「待用户确认设计」表述一律视为**进度提示**，不构成独立暂停指令。覆盖范围：`:16`、`:62`、`:64`（pinned 收敛行，不改写）、`:86`，外加 `references/edge-cases.md:19`；其中 `:62` / `:86` 已按档位限定改写。`auto` 档照常输出收敛行，随后不停顿、直接进入步 5，并输出 `[auth] gate=auto · 依据 <路径>`。
+
+## 设计评审（Plannotator）
+
+步 4 收敛后 ⏸ 处的评审方式：`stepwise` / `design-only` 档用 Plannotator（本地浏览器评审面板，
+`npm:@plannotator/pi-extension`）打开 spec 草稿，用户逐段批注、直接改 markdown 或点 Approve，决定以消息
+回到会话；`auto` 档不打开、不提示（该档没有人审设计文档的环节）。评审对象是
+`~/.github-issue-driven/<owner>/<repo>/issue-<N>/spec.md`——批准后步 5 复制进 worktree 的就是这一版。
+
+### 前置（任一不满足 → 降级）
+- 扩展已装且 `plannotator` 工具在本 session 的工具列表里——Pi 宿主默认关闭该工具，需
+  `~/.plannotator/config.json` 的 `"agentTool": true` 或环境变量 `PLANNOTATOR_AGENT_TOOL=1`；
+- 交互式 session（print / JSON 模式下工具在 session 启动时即被移出工具列表，不可调用）。
+
+### 序列
+1. 先看档位：`auto` → 本节不执行，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 继续；
+   档位未知（`authorization.md` 不存在）→ 先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，
+   本 turn 不调用工具），答案落盘后按前两条分支。
+2. 调用之前先打印进度行（调用后 turn 立即结束，之后再输出会被截断）：
+
+   [spec-review] 打开 Plannotator：<spec 绝对路径>
+
+3. 调用 `plannotator`：`action: "annotate"`、`target: <spec 绝对路径>`、`gate: true`。返回文本含 review URL 与
+   `Session: pn-xxxxxx`；随后结束 turn，等消息。
+4. 决定以用户消息回来，首行固定为 `Plannotator: <subject> (pn-xxxxxx) — <outcome>.`；outcome 为 `Feedback` /
+   `Approved with notes` / `Approved` 之一，可带 ` · N comments` 后缀——按前缀匹配，不做全等：
+   - `Feedback`：按锚点逐条修订 spec（头部追加 `Revised:` 行），在 `research/` 落
+     `plannotator-review-<id>.md`（review id、时间、批注摘要、逐条处置），然后**自动重新打开**（回到第 2 步，
+     新 id；仅限工具驱动的 review——手动 slash 路径改为再次打印命令，见「降级」）。不补 `spec-cross-review`——
+     批注是用户与起草 agent 的直接对话，用户即终审。
+   - `Approved with notes`：notes 是非阻塞指引，写进 spec 末尾「## 实现备注」（不重开），按批准处理。
+   - `Approved`：进入第 5 步。
+   - 没有消息：用户关掉页面不发任何消息。保持 ⏸，等用户在会话里说下一步；需要时 `action: "list"` 查仍开着的
+     review、`action: "close"` 收掉。
+5. 批准后：`authorization.md` 追加一行 `Scope: spec-approved @ <ISO8601>`（**不动 `Gate:`**——Approve 是单点
+   许可，不升档）；issue 评论一条（review id、URL、批准时间）；进入步 5。
+
+### 降级
+| 情形 | 判定依据 | 行为 |
+|---|---|---|
+| 非交互宿主 | session 由 PJob / daemon 以 print / JSON 模式拉起（无 UI：工具列表无 `plannotator`，且 `question` 类交互工具不可用） | 一律纯文本 ⏸，不提示 slash 命令；按 `stepwise` 暂停（见「失败处理」表） |
+| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息同上；但本路径**不能自动重新打开**——修订与留痕照旧，重开时再次打印该 slash 命令并等用户执行；未装 → 纯文本 ⏸ |
+| 打开失败 | 调用报错（含 `no interactive UI` 防御串、固定端口被占） | 打印错误原文，纯文本 ⏸ |
+| 用户拿不到页面 | 用户在会话里说打不开 | 纯文本 ⏸ |
+
+判定顺序：先判交互性，再判工具是否在列。纯文本 ⏸ = 现行行为：给出 spec 路径 + 决策摘要，等用户文字确认。
+降级时进度行写 `[spec-review] 降级：<原因>`。spec-cross-review 侧的对应说明见其 SKILL.md 末节「收敛后的交接（Plannotator）」。
 
 ## 关键纪律
 ```text
