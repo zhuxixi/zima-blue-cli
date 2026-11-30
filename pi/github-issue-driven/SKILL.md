@@ -147,8 +147,9 @@ Merge: requires-explicit-user-approval
 - 交互式 session（print / JSON 模式下工具在 session 启动时即被移出工具列表，不可调用）。
 
 ### 序列
-1. 若本 issue 尚未落盘授权档位，先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，本 turn 不调用工具）；
-   答案落盘后：`auto` → 不打开，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 下一步。
+1. 先看档位：`auto` → 本节不执行，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 继续；
+   档位未知（`authorization.md` 不存在）→ 先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，
+   本 turn 不调用工具），答案落盘后按前两条分支。
 2. 调用之前先打印进度行（调用后 turn 立即结束，之后再输出会被截断）：
 
    [spec-review] 打开 Plannotator：<spec 绝对路径>
@@ -159,7 +160,8 @@ Merge: requires-explicit-user-approval
    `Approved with notes` / `Approved` 之一，可带 ` · N comments` 后缀——按前缀匹配，不做全等：
    - `Feedback`：按锚点逐条修订 spec（头部追加 `Revised:` 行），在 `research/` 落
      `plannotator-review-<id>.md`（review id、时间、批注摘要、逐条处置），然后**自动重新打开**（回到第 2 步，
-     新 id）。不补 `spec-cross-review`——批注是用户与起草 agent 的直接对话，用户即终审。
+     新 id；仅限工具驱动的 review——手动 slash 路径改为再次打印命令，见「降级」）。不补 `spec-cross-review`——
+     批注是用户与起草 agent 的直接对话，用户即终审。
    - `Approved with notes`：notes 是非阻塞指引，写进 spec 末尾「## 实现备注」（不重开），按批准处理。
    - `Approved`：进入第 5 步。
    - 没有消息：用户关掉页面不发任何消息。保持 ⏸，等用户在会话里说下一步；需要时 `action: "list"` 查仍开着的
@@ -171,7 +173,7 @@ Merge: requires-explicit-user-approval
 | 情形 | 判定依据 | 行为 |
 |---|---|---|
 | 非交互宿主 | session 由 PJob / daemon 以 print / JSON 模式拉起（无 UI：工具列表无 `plannotator`，且 `question` 类交互工具不可用） | 一律纯文本 ⏸，不提示 slash 命令；按 `stepwise` 暂停（见「失败处理」表） |
-| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息同上；未装 → 纯文本 ⏸ |
+| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息同上；但本路径**不能自动重新打开**——修订与留痕照旧，重开时再次打印该 slash 命令并等用户执行；未装 → 纯文本 ⏸ |
 | 打开失败 | 调用报错（含 `no interactive UI` 防御串、固定端口被占） | 打印错误原文，纯文本 ⏸ |
 | 用户拿不到页面 | 用户在会话里说打不开 | 纯文本 ⏸ |
 

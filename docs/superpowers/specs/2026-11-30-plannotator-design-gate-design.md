@@ -3,6 +3,7 @@
 Drafted: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-11-29T23:27:00+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-11-29T23:42:00+08:00（第 1 轮复核 R1-G1/G2 与 R1-D1~D5 全部接受并改，处置见 `~/.github-issue-driven/zhuxixi/zima-blue-cli/issue-283/research/spec-review-round-1.md`）
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-11-30T00:01:00+08:00（第 2 轮收敛轮：R2-D1~D6 六条细化全部接受并改——D6 修法为「先问档位再开 review」，见 `~/.github-issue-driven/zhuxixi/zima-blue-cli/issue-283/research/spec-review-round-2.md`）
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-11-30T09:05:00+08:00（最终 whole-branch review：P1 手动 slash 路径不可自动重开——§5.5/§5.6(c) 降级行与序列第 4 步补「再次打印命令」；P2 §5.3 第 1 步「档位已知」句改为先看档位、已知 `auto` 不执行）
 Issue: https://github.com/zhuxixi/zima-blue-cli/issues/283
 Scope: `pi/github-issue-driven/SKILL.md` + `pi/spec-cross-review/SKILL.md` + `pi/README.md` + `tests/unit/test_plannotator_review_contracts.py`（新增）+ `CHANGELOG.md`
 
@@ -65,9 +66,9 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
 
 ### 5.3 序列
 
-1. **授权档位**：若本 issue 尚未落盘授权档位（`authorization.md` 不存在），先按「授权从哪来」用散文问一次档位并
-   **结束 turn 等答案**（纯文本，本 turn 不调用工具）；答案按 gate 判定规则 5 落盘后分支——`auto` → 不打开，
-   `[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 进入第 2 步。档位已知则直接进第 2 步。
+1. **授权档位**：先看档位——`auto` → 5.3 不执行，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` →
+   进入第 2 步；档位未知（`authorization.md` 不存在）→ 先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，
+   本 turn 不调用工具），答案按 gate 判定规则 5 落盘后按前两条分支。
    这样 review 只在档位已知且命中时才打开，不会出现「已开 review 后用户答 auto」的处置缺口。
 2. **进度行**（必须在调用前打印——工具返回 `terminate: true`，当前 turn 立即结束，之后的输出会被截断）：
 
@@ -83,7 +84,8 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
    **前缀匹配**，不做全等：
    - 以 `Feedback` 开头 → 按锚点逐条修订 spec，头部追加 `Revised: <provider>/<model> (selected) ·
      <provider>/<model> (physical) @ <ISO8601>`；在 `research/` 落 `plannotator-review-<id>.md`（review id、时间、
-     批注摘要、逐条处置）；然后**自动重新打开**（回到第 2 步，新 id）。不补 `spec-cross-review`（D2）。
+     批注摘要、逐条处置）；然后**自动重新打开**（回到第 2 步，新 id；仅限工具驱动的 review——手动 slash 路径改为
+     再次打印命令，见 5.5）。不补 `spec-cross-review`（D2）。
    - 以 `Approved with notes` 开头 → notes 是非阻塞指引（正文自带「non-blocking guidance, not a request for another
      revision」）：写进 spec 末尾 `## 实现备注`，不重开，按批准处理。
    - 以 `Approved` 开头（且不是 with notes）→ 进入第 5 步。
@@ -105,7 +107,7 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
 | 情形 | 判定依据 | 行为 |
 |---|---|---|
 | 非交互宿主 | session 由 PJob / daemon 以 print / JSON 模式拉起（无 UI：工具列表无 `plannotator`，且 `question` 类交互工具不可用） | 一律纯文本 ⏸，**不提示 slash 命令**（没有用户可敲）；按 `stepwise` 暂停，与「失败处理」表一致 |
-| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息格式同 5.3；未装 → 纯文本 ⏸ |
+| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息格式同 5.3；但本路径**不能自动重新打开**——修订与留痕照旧，重开时再次打印该 slash 命令并等用户执行；未装 → 纯文本 ⏸ |
 | 打开失败 | 调用报错（含防御串 `no interactive UI`、固定端口被占 busy） | 打印错误原文，纯文本 ⏸ |
 | 用户拿不到页面 | 用户在会话里说打不开 | 纯文本 ⏸ |
 
@@ -144,8 +146,9 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
 - 交互式 session（print / JSON 模式下工具在 session 启动时即被移出工具列表，不可调用）。
 
 ### 序列
-1. 若本 issue 尚未落盘授权档位，先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，本 turn 不调用工具）；
-   答案落盘后：`auto` → 不打开，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 下一步。
+1. 先看档位：`auto` → 本节不执行，`[auth] gate=auto · 依据 <路径>` 直接入步 5；`stepwise` / `design-only` → 继续；
+   档位未知（`authorization.md` 不存在）→ 先按「授权从哪来」用散文问一次档位并**结束 turn 等答案**（纯文本，
+   本 turn 不调用工具），答案落盘后按前两条分支。
 2. 调用之前先打印进度行（调用后 turn 立即结束，之后再输出会被截断）：
 
    [spec-review] 打开 Plannotator：<spec 绝对路径>
@@ -156,7 +159,8 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
    `Approved with notes` / `Approved` 之一，可带 ` · N comments` 后缀——按前缀匹配，不做全等：
    - `Feedback`：按锚点逐条修订 spec（头部追加 `Revised:` 行），在 `research/` 落
      `plannotator-review-<id>.md`（review id、时间、批注摘要、逐条处置），然后**自动重新打开**（回到第 2 步，
-     新 id）。不补 `spec-cross-review`——批注是用户与起草 agent 的直接对话，用户即终审。
+     新 id；仅限工具驱动的 review——手动 slash 路径改为再次打印命令，见「降级」）。不补 `spec-cross-review`——
+     批注是用户与起草 agent 的直接对话，用户即终审。
    - `Approved with notes`：notes 是非阻塞指引，写进 spec 末尾「## 实现备注」（不重开），按批准处理。
    - `Approved`：进入第 5 步。
    - 没有消息：用户关掉页面不发任何消息。保持 ⏸，等用户在会话里说下一步；需要时 `action: "list"` 查仍开着的
@@ -168,7 +172,7 @@ markdown / 点 Approve，决定以消息回到会话；批准才进步 5。
 | 情形 | 判定依据 | 行为 |
 |---|---|---|
 | 非交互宿主 | session 由 PJob / daemon 以 print / JSON 模式拉起（无 UI：工具列表无 `plannotator`，且 `question` 类交互工具不可用） | 一律纯文本 ⏸，不提示 slash 命令；按 `stepwise` 暂停（见「失败处理」表） |
-| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息同上；未装 → 纯文本 ⏸ |
+| 工具缺席（交互 session） | 工具列表无 `plannotator` 但 session 有 UI | 扩展已装 → 提示用户手动 `/plannotator-annotate <spec 绝对路径> --gate`，决定消息同上；但本路径**不能自动重新打开**——修订与留痕照旧，重开时再次打印该 slash 命令并等用户执行；未装 → 纯文本 ⏸ |
 | 打开失败 | 调用报错（含 `no interactive UI` 防御串、固定端口被占） | 打印错误原文，纯文本 ⏸ |
 | 用户拿不到页面 | 用户在会话里说打不开 | 纯文本 ⏸ |
 

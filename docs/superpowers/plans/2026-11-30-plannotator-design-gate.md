@@ -657,7 +657,7 @@ newText（原条目保留，其后追加）：
 - [ ] **Step 5: 跑新测试确认通过**
 
 Run: `cd $WT && uv run pytest tests/unit/test_plannotator_review_contracts.py -q`
-Expected: 9 个 TestDocuments 用例 + 8 个 TestMutations 用例全部 PASS。
+Expected: 8 个 TestDocuments 用例 + 8 个 TestMutations 用例全部 PASS。
 
 - [ ] **Step 6: 全量单测 + lint（A6 全量）**
 
