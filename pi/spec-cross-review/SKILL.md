@@ -172,3 +172,9 @@ description: |
 ## 边界情况
 
 见 `references/edge-cases.md`。
+
+## 收敛后的交接（Plannotator）
+
+本 skill 只输出收敛行，不调用 Plannotator。收敛后的 ⏸ 由 github-issue-driven「设计评审（Plannotator）」节承接：
+`stepwise` / `design-only` 档用 `plannotator` 工具打开 spec 草稿让用户批注 / 批准（降级时为纯文本 ⏸），
+`auto` 档不停、不打开。用户批注导致的修订**不回到本 skill 的复核循环**（用户即终审）。

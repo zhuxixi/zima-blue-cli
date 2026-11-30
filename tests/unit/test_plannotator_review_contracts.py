@@ -100,6 +100,31 @@ def assert_review_sequence_documented(flow: str) -> None:
     )
 
 
+def assert_auto_tier_skips_review(flow: str, cross: str) -> None:
+    """A2: both skill docs say the auto tier neither opens nor hints a review."""
+    _require_fragments(
+        _section(flow, SECTION_HEADING), ("`auto` 档不打开、不提示",), "设计评审 section"
+    )
+    _require_fragments(
+        _section(cross, CROSS_HEADING), ("`auto` 档不停、不打开",), "收敛后的交接 section"
+    )
+
+
+def assert_cross_review_handoff(cross: str, flow: str) -> None:
+    """A6: the handoff section exists, disclaims tool use, and flow points back at it."""
+    _require_fragments(cross, (CROSS_HEADING,), "spec-cross-review/SKILL.md")
+    _require_fragments(
+        _section(cross, CROSS_HEADING),
+        ("不调用 Plannotator", "不回到本 skill 的复核循环", "设计评审（Plannotator）"),
+        "收敛后的交接 section",
+    )
+    _require_fragments(
+        _section(flow, SECTION_HEADING),
+        ("收敛后的交接（Plannotator）",),
+        "设计评审 section",
+    )
+
+
 def assert_no_banned_literals(texts: dict[str, str]) -> None:
     """Defence: no hard-coded model literals in any of the four documents."""
     for name, text in texts.items():
@@ -118,6 +143,12 @@ class TestDocuments:
 
     def test_no_banned_literals(self, texts: dict[str, str]) -> None:
         assert_no_banned_literals(texts)
+
+    def test_auto_tier_skips_review(self, texts: dict[str, str]) -> None:
+        assert_auto_tier_skips_review(texts["flow"], texts["cross"])
+
+    def test_cross_review_handoff(self, texts: dict[str, str]) -> None:
+        assert_cross_review_handoff(texts["cross"], texts["flow"])
 
 
 class TestMutations:
@@ -139,3 +170,21 @@ class TestMutations:
         mutated["readme"] = mutated["readme"] + "\nzai-coding-cn\n"
         with pytest.raises(AssertionError):
             assert_no_banned_literals(mutated)
+
+    def test_mutation_auto_tier_opening_review_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        flow = texts["flow"]
+        mutated = flow.replace("`auto` 档不打开、不提示", "`auto` 档照常打开")
+        assert mutated != flow, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_auto_tier_skips_review(mutated, texts["cross"])
+
+    def test_mutation_dropping_handoff_section_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        cross = texts["cross"]
+        mutated = cross.replace(CROSS_HEADING, "## 收敛后的交接")
+        assert mutated != cross, "mutation must actually change the document"
+        with pytest.raises(AssertionError):
+            assert_cross_review_handoff(mutated, texts["flow"])
