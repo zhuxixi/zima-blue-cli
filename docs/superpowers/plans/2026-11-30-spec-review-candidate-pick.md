@@ -70,9 +70,6 @@ Pure-function seams are tested without IO, credentials, or real settings.
 from __future__ import annotations
 
 import importlib.util
-import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -696,6 +693,16 @@ git commit -m "feat(spec-cross-review): heterogeneity, max filter and cost ranki
   - stdout JSON 契约见 spec §3.2；9 个原因码
 
 - [ ] **Step 1: 写失败测试**
+
+先把 Task 1 删掉的三个 import 补回测试文件头部（本 task 的 subprocess/JSON 门要用，ruff F401 不会再报）：
+
+```python
+import json
+import subprocess
+import sys
+```
+
+然后追加：
 
 ```python
 def _registry():
