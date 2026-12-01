@@ -121,11 +121,10 @@ def assert_precedence_clause(text: str) -> None:
     for fragment in (
         "唯一权威",
         "`pi/spec-cross-review/SKILL.md`",
-        ":16",
-        ":62",
-        ":64",
-        ":86",
-        "edge-cases.md:19",
+        "导语段",
+        "## 每轮编排",
+        "## 收敛与轮次上限",
+        "显式触发落在",
         "进度提示",
     ):
         if fragment not in text:
@@ -217,7 +216,7 @@ class TestGateRules:
             assert_failure_branches(mutated)
 
     def test_mutation_dropping_precedence_scope_breaks_assertion(self, flow: str) -> None:
-        mutated = flow.replace("edge-cases.md:19", "")
+        mutated = flow.replace("显式触发落在", "")
         with pytest.raises(AssertionError):
             assert_precedence_clause(mutated)
 

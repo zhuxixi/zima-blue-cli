@@ -22,7 +22,7 @@ description: Use when starting work on a GitHub issue — scanning or claiming a
    **收敛后按授权档位决定是否 ⏸——未授权时与现行一致：收敛后才 ⏸ 暂停等待用户确认设计；已授权 `auto` 则直接进入步 5（见「授权与档位」节，含优先级条款）。** 交接方式：
    - 草稿头部必须写 `Drafted: <provider>/<model> (selected) · <provider>/<model> (physical) @ <ISO8601>`；
      每次修订追加同格式的 `Revised:` 行。
-   - 草稿落盘后**自动进入**交叉复核循环：preflight 校验复核者模型与起草者异构（fail-closed），
+   - 草稿落盘后**自动进入**交叉复核循环：preflight 校验异构；撞车时按撞车改选分支处理，取数不可证或候选为空才 fail-closed，
      然后派发 fresh-context 的 spec-reviewer subagent 逐轮复核，起草者（主 session）逐条修订，
      **收敛（无真缺口）或到达轮次上限（默认 4）**为止；全程无需手动切换模型、无需手动触发。
    - 复核留痕在 `~/.github-issue-driven/<owner>/<repo>/issue-<N>/research/`（父统一写入），
@@ -132,7 +132,7 @@ Merge: requires-explicit-user-approval
 
 ### 与 spec-cross-review 收敛提示的关系（判定优先级）
 
-**档位判定以本节为唯一权威**；`pi/spec-cross-review/SKILL.md` 内的 ⏸ / 「待用户确认设计」表述一律视为**进度提示**，不构成独立暂停指令。覆盖范围：`:16`、`:62`、`:64`（pinned 收敛行，不改写）、`:86`，外加 `references/edge-cases.md:19`；其中 `:62` / `:86` 已按档位限定改写。`auto` 档照常输出收敛行，随后不停顿、直接进入步 5，并输出 `[auth] gate=auto · 依据 <路径>`。
+**档位判定以本节为唯一权威**；`pi/spec-cross-review/SKILL.md` 内的 ⏸ / 「待用户确认设计」表述一律视为**进度提示**，不构成独立暂停指令。覆盖范围：spec-cross-review/SKILL.md 的**导语段**（自述停点）、`## 每轮编排`（进度行与 pinned 收敛行，后者不改写）、`## 收敛与轮次上限`、新增的 `## 撞车改选` 小节，外加 `references/edge-cases.md` 的「**显式触发落在**已收敛 / 已批准状态」行。`auto` 档照常输出收敛行，随后不停顿、直接进入步 5，并输出 `[auth] gate=auto · 依据 <路径>`。
 
 ## 设计评审（Plannotator）
 
