@@ -266,8 +266,8 @@ class TestGlob:
             ("PROV/GLM-5.3", "prov/glm-5.3", True),
             ("*", "prov/anything", True),
             ("prov/a?b", "prov/ab", True),
-            ("prov/a?b", "prov/aXb", True),
-            ("prov/a?b", "prov/a", False),
+            ("prov/a?b", "prov/b", True),
+            ("prov/a?b", "prov/aXb", False),
         ),
     )
     def test_glob_match_scope(self, pick, pattern, text, expected):
@@ -317,7 +317,7 @@ Expected: FAIL with `AttributeError: module 'pick_reviewer_model' has no attribu
 # pi-subagents escapes exactly this set (model-scope.js:20). `?` is NOT escaped
 # and therefore keeps its regex-quantifier meaning. Do not "fix" that here.
 _SCOPE_ESCAPE = re.compile(r"[.+^${}()|\[\]\\]")
-_SCOPED_ESCAPE = re.compile(r"[.+^${}()|\[\]\\?*]")
+_SCOPED_ESCAPE = re.compile(r"[.+^${}()|\[\]\\?]")
 _MINIMATCH_META = re.compile(r"[?\[\]{}!+@()|]|\*\*")
 
 
@@ -779,14 +779,17 @@ class TestCli:
     """A6: all nine reason codes, one example each; exit codes per contract."""
 
     def _run(self, tmp_path, registry=None, settings=None, project=None,
-             selected="p/drafter", physical="p/drafter", parent="p/drafter"):
+             selected="p/drafter", physical="p/drafter", parent="p/drafter",
+             write_settings=True):
         reg_path = tmp_path / "registry.json"
         reg_path.write_text(json.dumps(_registry() if registry is None else registry))
         set_path = tmp_path / "settings.json"
-        set_path.write_text(json.dumps(
-            {"subagents": {"modelScope": SCOPE_SCOPED, "agentOverrides": {}}}
-            if settings is None else settings
-        ))
+        if write_settings:
+            set_path.write_text(json.dumps(
+                {"subagents": {"modelScope": SCOPE_SCOPED, "agentOverrides": {}},
+                 "enabledModels": ENABLED}
+                if settings is None else settings
+            ))
         argv = [
             str(SCRIPT), "--registry", str(reg_path), "--settings", str(set_path),
             "--drafter-selected", selected, "--drafter-physical", physical,
@@ -821,17 +824,13 @@ class TestCli:
         assert (payload["status"], payload["reason"]) == ("unprovable", "registry-unavailable")
 
     def test_settings_unlocatable(self, tmp_path):
-        proc = self._run(tmp_path)
-        (tmp_path / "settings.json").unlink()
-        proc = self._run(tmp_path)
-        # settings file removed after first run; rerun points at a missing path
+        proc = self._run(tmp_path, write_settings=False)
         assert proc.returncode == 0
         assert json.loads(proc.stdout)["reason"] == "settings-unlocatable"
 
     def test_settings_unreadable(self, tmp_path):
-        proc = self._run(tmp_path)
         (tmp_path / "settings.json").write_text("{not json")
-        proc = self._run(tmp_path)
+        proc = self._run(tmp_path, write_settings=False)
         assert json.loads(proc.stdout)["reason"] == "settings-unreadable"
 
     def test_parent_model_missing(self, tmp_path):
