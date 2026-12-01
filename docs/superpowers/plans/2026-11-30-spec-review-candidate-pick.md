@@ -545,7 +545,7 @@ class TestHeterogeneity:
 
     def test_both_drafter_records_checked(self, pick):
         assert pick.is_heterogeneous("q/n", ["p/m", "q/z"]) is False
-        assert pick.is_heterogeneous("r/n", ["p/m", "q/z"]) is False
+        assert pick.is_heterogeneous("r/z", ["p/m", "q/z"]) is False
         assert pick.is_heterogeneous("r/w", ["p/m", "q/z"]) is True
 
 
