@@ -278,7 +278,7 @@ class TestStepWiring:
         )
 
     def test_precedence_citations_are_anchored_by_content(self, texts: dict[str, str]) -> None:
-        assert "人只在收敛后的 ⏸ 出现" in texts["spec-cross-review/SKILL.md"]
+        assert "preflight 处有一次候选确认停点" in texts["spec-cross-review/SKILL.md"]
         assert "进入 ⏸ 等用户" in texts["spec-cross-review/references/edge-cases.md"]
 
     def test_mutation_stripping_step9_pause_breaks_assertion(self, texts: dict[str, str]) -> None:

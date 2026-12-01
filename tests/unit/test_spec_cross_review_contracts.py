@@ -43,6 +43,7 @@ BANNED_LITERALS = ("deepseek-v4", "zai-coding-cn")
 REQUIRED_SECTIONS = (
     "## 触发与前置",
     "## Preflight 门禁",
+    "## 撞车改选",
     "## 每轮编排",
     "## 写入归属",
     "## 发现分级",
@@ -279,6 +280,21 @@ class TestSkillStructure:
         assert "结构契约测试失败" in skill
         assert "不手写兜底" in skill
         assert "不静默重派" in skill
+
+    def test_skill_pins_auto_pick_triggers(self, skill: str) -> None:
+        assert "PI_SPEC_REVIEW_AUTO_PICK" in skill
+        assert "Gate: auto" in skill
+
+    def test_candidate_pick_section_contract(self, skill: str) -> None:
+        section = skill.split("## 撞车改选", 1)[1].split("\n## ", 1)[0]
+        assert "pick_reviewer_model.py" in section
+        assert "getAvailableOfType" in section
+        assert "Override file" in section
+        assert "成本升序" in section
+
+    def test_frontmatter_description_mentions_collision(self, skill: str) -> None:
+        head = skill.split("---", 2)[1]
+        assert "撞车" in head or "候选确认" in head
 
 
 class TestPinnedLiterals:
