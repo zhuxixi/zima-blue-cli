@@ -103,7 +103,8 @@ class TestGlob:
         (
             ("prov/*", "prov/model", True),
             ("prov/*", "prov/nested/model", False),
-            ("prov/model", "prov/MODEL", False),
+            ("prov/model", "prov/MODEL", True),
+            ("PROV/*", "prov/model", True),
             ("model", "model", True),
         ),
     )
@@ -151,6 +152,30 @@ class TestAllow:
     def test_resolve_scoped_qualified_and_bare(self, pick):
         ids = ["p/a", "p/b", "q/a"]
         assert pick.resolve_scoped_ids(["p/a", "a"], ids) == (["p/a", "q/a"], False)
+
+    def test_resolve_scoped_case_insensitive(self, pick):
+        """minimatch runs with `nocase: true` (model-resolver.js:268-269)."""
+        assert pick.resolve_scoped_ids(["PROV/*"], ["prov/model", "other/model"]) == (
+            ["prov/model"],
+            False,
+        )
+
+    def test_resolve_scoped_dual_arm_bare_pattern_hits_slashy_leaf(self, pick):
+        """Every pattern is tried against BOTH arms, not one chosen by `/`.
+
+        model-resolver.js:268-269 matches `provider/id` OR the bare id, so a
+        bare pattern hits the leaf of an openrouter-style id that contains `/`.
+        """
+        assert pick.resolve_scoped_ids(["openai/*"], ["prov/openai/gpt-x"]) == (
+            ["prov/openai/gpt-x"],
+            False,
+        )
+
+    def test_resolve_scoped_qualified_pattern_still_hits_full_id(self, pick):
+        assert pick.resolve_scoped_ids(["prov/openai/*"], ["prov/openai/gpt-x"]) == (
+            ["prov/openai/gpt-x"],
+            False,
+        )
 
     def test_resolve_scoped_strips_thinking_suffix(self, pick):
         assert pick.resolve_scoped_ids(["p/*:high"], ["p/a", "q/b"]) == (["p/a"], False)

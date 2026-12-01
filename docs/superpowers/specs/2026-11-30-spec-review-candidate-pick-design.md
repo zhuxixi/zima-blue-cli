@@ -185,15 +185,28 @@ stdout 恰一个 JSON object：
    `?` 以正则量词语义原样通过（R2-D2）。实现不得自行把 `?` 加进转义集，否则与 pi 执法口径分叉。
    ⚠ 这里**不做**点/下划线归一化——allow 里的 `glm-5.3` 必须字面匹配 `glm-5.3`。
 6. **scopedIds 重建**（pi `docs/extensions.md:1220` 的 `ctx.scopedModels` 口径）：
-   用 `enabledModels` 的模式匹配 registry：含 `/` 的模式匹配完整 `provider/id`，
-   bare 模式匹配 id 段；模式尾部的 `:<level>` 思考档后缀先剥离。
+   用 `enabledModels` 的模式匹配 registry；模式尾部的 `:<level>` 思考档后缀先剥离。
    `enabledModels` 缺失/为空/无命中 → `scopedIds = []`。
 
+   匹配口径钉死在 pi 源码（`dist/core/model-resolver.js:268-269`）：
+   ```js
+   matches = models.filter((m) => minimatch(`${m.provider}/${m.id}`, globPattern, { nocase: true }) ||
+       minimatch(m.id, globPattern, { nocase: true }));
+   ```
+   即：**大小写不敏感**（`nocase: true`），且**每个模式同时尝试两条匹配臂**——
+   完整 `provider/id` **或**裸 id 段，任一命中即算命中；**不是**按「模式含不含 `/`」选一条臂。
+   后果：qualified 模式也能命中含 `/` 的叶子 id（openrouter 式 id，如模式 `openai/*` 命中
+   registry 条目 `prov/openai/gpt-x` 的叶子臂），模式与 registry 大小写不同也能命中。
+
    ⚠ **匹配器分叉（R1-D3）**：pi 这里用的是 **minimatch**，与 §3.3.5 的 allow glob **不是同一个匹配器**。
-   差异有两点：minimatch 的 `*` **不跨 `/`**，且支持 `?` / `[]` / `{}` / `**` 等元字符、默认**大小写敏感**；
-   pi-subagents 的 allow glob 只有 `*` 特殊、`*` 跨 `/`、大小写不敏感。故必须**分开实现两个匹配函数**：
-   - `glob_match_scope(pattern, text)`：allow 用，`*` → `.*`，大小写不敏感（镜像 `model-scope.js:19-23`）。
-   - `glob_match_scoped(pattern, text)`：`enabledModels` 用，`*` → `[^/]*`，大小写敏感。
+   差异：minimatch 的 `*` **不跨 `/`**，且支持 `?` / `[]` / `{}` / `**` 等元字符；
+   pi-subagents 的 allow glob 只有 `*` 特殊、`*` 跨 `/`。两者都大小写不敏感、全串锚定，
+   故仍必须**分开实现两个匹配函数**：
+   - `glob_match_scope(pattern, text)`：allow 用，`*` → `.*`（跨 `/`），大小写不敏感（镜像 `model-scope.js:19-23`）。
+   - `glob_match_scoped(pattern, text)`：`enabledModels` 用，`*` → `[^/]*`（不跨 `/`），
+     大小写不敏感（`model-resolver.js:268-269` 的 `nocase: true`）。
+   `resolve_scoped_ids` 对每个模式**双臂**尝试：
+   `glob_match_scoped(pattern, full_id)` OR `glob_match_scoped(pattern, leaf_id)`。
 
    **保守边界**：`enabledModels` 的模式若含 `*` 以外的 minimatch 元字符
    （`?` `[` `]` `{` `}` `!` `+` `@` `(` `)` `|`）或含 `**`，本脚本不重实现 minimatch，
@@ -388,7 +401,7 @@ edge-cases 增行后这些行号全部漂移，必须同步。
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |----|--------|----------|----------|----------|
 | A1 | allow 解析与保留字面量展开 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "allow or scoped or expand or unenforced or agent_gate" -v` | 全部通过；覆盖 enforce 开关、agent 双闸、项目级替换、`scoped` 空集退化（含 agent 侧）、parent 缺失 |
-| A2 | glob 匹配口径（不归一化） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "glob or strips_thinking_suffix" -v` | `glm-5.3` 字面命中、`glm-5-3` 不命中、`*` 通配、大小写不敏感、思考档后缀剥离；**转义集不含 `?`**（`?` 以量词语义通过，R2-D2）；`glob_match_scoped` 的 `*` 不跨 `/` 且大小写敏感 |
+| A2 | glob 匹配口径（不归一化） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "glob or strips_thinking_suffix" -v` | `glm-5.3` 字面命中、`glm-5-3` 不命中、`*` 通配、大小写不敏感、思考档后缀剥离；**转义集不含 `?`**（`?` 以量词语义通过，R2-D2）；`glob_match_scoped` 的 `*` 不跨 `/` 且大小写**不**敏感；`resolve_scoped_ids` 双臂命中（qualified/bare 模式均对 full id 或叶子 id 尝试，`model-resolver.js:268-269`） |
 | A3 | 异构判定（provider + id 双条件、归一化、日期戳） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k heterogen -v` | 同 provider 排除、同 id 跨 provider 排除、`glm-5.3`/`glm-5-3`/日期戳变体判为同模型、selected 与 physical 都比 |
 | A4 | `max` 档过滤 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py::TestMaxSupport tests/unit/test_spec_review_candidate_pick.py::TestEndToEnd::test_no_max_support_excluded -v` | `thinkingLevelMap.max` 为 null/缺失/空串的条目被排除 |
 | A5 | 成本升序排序与 limit | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k rank -v` | 成本升序、同价字典序、cost 缺失排后、`0` 合法、limit 截断 |
@@ -454,9 +467,9 @@ U1/U2 只覆盖「真实会话 + 真实派发」这一段。
 | 2 | `normalize_segment(seg)` | `str` → `str`，镜像 pi `normalizeModelSegment` | 表驱动：大小写、`.`/`_`→`-`、折叠、首尾 | 仅用于异构判定，**禁止**用于 allow 匹配 |
 | 3 | `strip_date_stamp(seg)` | `str` → `str`，两种日期形态 + 合理性校验 | 表驱动：合法/非法日期、无后缀 | 与 `normalize_segment` 组合顺序固定 |
 | 4 | `glob_match_scope(pattern, text)` | `(str, str)` → `bool`，allow 用：只有 `*` 特殊、`*` 跨 `/`、大小写不敏感、全串锚定 | 表驱动：`*`、元字符转义、点号字面、跨 `/` | 不做任何归一化 |
-| 4b | `glob_match_scoped(pattern, text)` | `(str, str)` → `bool`，`enabledModels` 用：`*` → `[^/]*`（不跨 `/`）、大小写敏感 | 表驱动：`*` 不跨 `/`、大小写、元字符拒绝判定 | 与 4 **不得共用实现** |
+| 4b | `glob_match_scoped(pattern, text)` | `(str, str)` → `bool`，`enabledModels` 用：`*` → `[^/]*`（不跨 `/`）、大小写**不**敏感（`model-resolver.js:268-269` `nocase: true`） | 表驱动：`*` 不跨 `/`、大小写不敏感、元字符拒绝判定 | 与 4 **不得共用实现** |
 | 5 | `expand_allow(patterns, parent_model, scoped_ids)` | → `list[str]` | 表驱动：`inherit`/`scoped`/空集退化/parent 缺失 | 不读 settings，只吃已解析参数 |
-| 6 | `resolve_scoped_ids(enabled_models, registry_ids)` | → `list[str]` | 表驱动：qualified/bare 模式、`:level` 后缀、无命中 | 不读文件 |
+| 6 | `resolve_scoped_ids(enabled_models, registry_ids)` | → `list[str]`（双臂：每个模式对 full id **或**叶子 id 命中，`model-resolver.js:268-269`） | 表驱动：qualified/bare 模式、双臂命中（含叶子含 `/` 的 openrouter 式 id）、大小写不敏感、`:level` 后缀、无命中 | 不读文件 |
 | 7 | `is_heterogeneous(cand, drafter_refs)` | → `bool` | 表驱动：同 provider、同 id 跨 provider、归一化变体、双记录 | 只比较，不排序不过滤 allow |
 | 8 | `rank_candidates(entries, limit)` | → `list[dict]` | 表驱动：成本升序、同价、缺失、0、limit | 不做 allow/异构/max 过滤 |
 
@@ -473,7 +486,7 @@ U1/U2 只覆盖「真实会话 + 真实派发」这一段。
 | R1 | codemode 不可用 → 拿不到 `thinkingLevelMap` | `status=unprovable` / `registry-unavailable` → fail-closed + 部署指引；**不**降级到截断且无 thinking 信息的路径 A |
 | R2 | 复核者无 override → `{action:"models"}` 不输出 `Override file` | `settings-unlocatable` → fail-closed，提示用户先按部署前置钉模型 |
 | R3 | 项目级 `.pi/settings.json` 覆盖用户级，但项目信任状态读不到 | 按文档优先级取项目级并在报告头 `Allow source` 披露；若因信任被拒导致派发越界，派发拒绝是兜底（R5） |
-| R4 | `--models` CLI flag 无法从 settings 读到；且 `enabledModels` 用 minimatch、allow 用只-`*` glob，**两个匹配器语义不同** | 匹配器已拆为两个函数（§3.3.6 / §6 函数 4 与 4b）；含不支持元字符的模式 → `scoped-pattern-unsupported` fail-closed。`--models` 引起的偏窄 → 候选少/为空 → fail-closed（保守）；偏宽 → 派发被拒（R5）。报告头披露 `scopedIds` 供对账 |
+| R4 | `--models` CLI flag 无法从 settings 读到；且 `enabledModels` 用 minimatch、allow 用只-`*` glob，**两个匹配器语义不同** | 匹配器已拆为两个函数（§3.3.6 / §6 函数 4 与 4b）。第 1 轮 CR 后 `glob_match_scoped` 已按 `model-resolver.js:268-269` 对齐（大小写不敏感 + 双臂）；与 minimatch 的**剩余分叉仅是**本脚本不重实现的元字符（`?` `[` `]` `{` `}` `!` `+` `@` `(` `)` `|`、`**`），含之 → `scoped-pattern-unsupported` fail-closed。两函数间 `*` 是否跨 `/` 的差异是 pi 两侧本就用不同匹配器（§3.3.5 vs §3.3.6），非分叉误差。`--models` 引起的偏窄 → 候选少/为空 → fail-closed（保守）；偏宽 → 派发被拒（R5）。报告头披露 `scopedIds` 供对账 |
 | R5 | 改选后派发仍被 `modelScope` 拒 | 停循环、**回显拒绝原文**（含 Allowed patterns）、不自动换下一个候选重试（防重复扣费与身份漂移） |
 | R6 | 候选计算脚本异常 / 输出不合契约 | 按派发失败处理：停循环 + 留痕 + 报错，不手写兜底 |
 | R7 | 撞真身（per-run 生效但 physical 与起草者同） | 沿用现有事后审计：`Mode` 记 `cross-model (post-hoc same-physical)`，该轮按降级轮对待 |

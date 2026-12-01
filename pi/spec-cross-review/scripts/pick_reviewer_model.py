@@ -91,11 +91,12 @@ def glob_match_scope(pattern: str, text: str) -> bool:
 def glob_match_scoped(pattern: str, text: str) -> bool:
     """Match an `enabledModels` pattern with minimatch-like `*` semantics.
 
-    `*` does not cross `/` and comparison is case-sensitive, mirroring pi's
-    minimatch usage for the scoped-model set (pi docs/extensions.md:1220).
+    `*` does not cross `/` and comparison is case-insensitive, mirroring pi's
+    minimatch usage for the scoped-model set (model-resolver.js:268-269:
+    `nocase: true`, matched against the full `provider/id` OR the bare id).
     """
     escaped = _SCOPED_ESCAPE.sub(lambda m: "\\" + m.group(0), pattern).replace("*", "[^/]*")
-    return re.fullmatch(escaped, text) is not None
+    return re.fullmatch(escaped, text, re.IGNORECASE) is not None
 
 
 def has_unsupported_minimatch_meta(pattern: str) -> bool:
@@ -134,6 +135,10 @@ def resolve_scoped_ids(
 ) -> tuple[list[str], bool]:
     """Rebuild the session scoped-model set from `enabledModels` patterns.
 
+    Every pattern is tried against BOTH arms — the full `provider/id` and the
+    bare leaf id — with either hit counting (model-resolver.js:268-269), so a
+    qualified pattern can still hit a leaf id that itself contains `/`.
+
     Returns `(ids, unsupported)`; `unsupported` is True when any pattern uses
     minimatch syntax this script does not reimplement, so the caller fails closed.
     """
@@ -143,10 +148,10 @@ def resolve_scoped_ids(
         pattern = head if sep and tail in THINKING_LEVELS else raw
         if has_unsupported_minimatch_meta(pattern):
             return [], True
-        qualified = "/" in pattern
         for full_id in registry_ids:
-            target = full_id if qualified else full_id.partition("/")[2]
-            if glob_match_scoped(pattern, target) and full_id not in matched:
+            leaf_id = full_id.partition("/")[2]
+            hits = glob_match_scoped(pattern, full_id) or glob_match_scoped(pattern, leaf_id)
+            if hits and full_id not in matched:
                 matched.append(full_id)
     return matched, False
 

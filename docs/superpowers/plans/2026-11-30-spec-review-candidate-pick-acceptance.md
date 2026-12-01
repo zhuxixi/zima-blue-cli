@@ -8,20 +8,25 @@
 >
 > 2026-12-01 终局复核修正后重跑：矩阵 A1/A2/A4/A7 命令已按修正后口径同步（A4/A7 改用精确
 > node ID，避免 `-k` 子串漂移），本轮对账与 spec §5 字面一致。
+>
+> 2026-12-01 CR 第 1 轮修正后重跑：`glob_match_scoped` 已按 pi `model-resolver.js:268-269`
+> 改为大小写不敏感（`nocase: true`），`resolve_scoped_ids` 改为双臂（full id **或**叶子 id）
+> 命中（spec §3.3.6 已同步）；A1/A2 计数随新增回归用例同步，A9 全量计数 2136 passed，
+> U1/U2 仍 pending。
 
 ## 验收对账表
 
 | ID | 功能点 | 实际执行命令 | 结果 | 证据位置 |
 |---|---|---|---|---|
-| A1 | allow 解析与保留字面量展开 | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "allow or scoped or expand or unenforced or agent_gate" -v` | passed | 26 passed / 61 deselected；`TestAllow`（enforce 开关、agent 双闸、项目级替换、`scoped` 空集退化——含终局复核新增的 agent 侧回归 `test_agent_scoped_empty_degrades_to_inherit`、parent 缺失）+ `test_allow_source_*` / `test_scoped_*` / `test_unenforced_scope_uses_whole_registry` / `test_agent_gate_independent_of_global_enforce` |
-| A2 | glob 匹配口径（不归一化） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "glob or strips_thinking_suffix" -v` | passed | 26 passed / 61 deselected；`TestGlob`（`test_glob_match_scope` / `test_glob_match_scoped` / `test_unsupported_minimatch_meta`）+ `test_resolve_scoped_strips_thinking_suffix`（思考档后缀剥离已入选择器） |
+| A1 | allow 解析与保留字面量展开 | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "allow or scoped or expand or unenforced or agent_gate" -v` | passed | 30 passed / 61 deselected；`TestAllow`（enforce 开关、agent 双闸、项目级替换、`scoped` 空集退化——含终局复核新增的 agent 侧回归 `test_agent_scoped_empty_degrades_to_inherit`、parent 缺失；含 CR 第 1 轮新增回归 `test_resolve_scoped_case_insensitive` / `test_resolve_scoped_dual_arm_bare_pattern_hits_slashy_leaf` / `test_resolve_scoped_qualified_pattern_still_hits_full_id`）+ `test_allow_source_*` / `test_scoped_*` / `test_unenforced_scope_uses_whole_registry` / `test_agent_gate_independent_of_global_enforce` + `test_glob_match_scoped`（含 "scoped" 关键字被选中） |
+| A2 | glob 匹配口径（不归一化） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "glob or strips_thinking_suffix" -v` | passed | 27 passed / 64 deselected；`TestGlob`（`test_glob_match_scope` / `test_glob_match_scoped`——5 参数化用例含 CR 第 1 轮新增的大小写不敏感回归（`prov/model` vs `prov/MODEL`、`PROV/*`） / `test_unsupported_minimatch_meta`）+ `test_resolve_scoped_strips_thinking_suffix`（思考档后缀剥离已入选择器） |
 | A3 | 异构判定（provider + id 双条件、归一化、日期戳） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k heterogen -v` | passed | 6 passed / 81 deselected；`TestHeterogeneity` 5 条 + `TestCli::test_no_heterogeneous_candidate` |
 | A4 | `max` 档过滤 | `uv run pytest tests/unit/test_spec_review_candidate_pick.py::TestMaxSupport tests/unit/test_spec_review_candidate_pick.py::TestEndToEnd::test_no_max_support_excluded -v` | passed | 7 passed；`TestMaxSupport::test_supports_max` 6 参数化用例（null / 空串 / 缺失 / 空 map）+ `TestEndToEnd::test_no_max_support_excluded`（精确 node ID，不受 `-k` 子串漂移影响） |
 | A5 | 成本升序排序与 limit | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k rank -v` | passed | 3 passed / 84 deselected；`TestRank`（升序、同价字典序、缺失排后、limit 截断） |
 | A6 | CLI 三态与原因码 | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k cli -v` | passed | 13 passed / 74 deselected；`TestCli`（9 个原因码各一例 + 参数错误非 0 退出 + 3 条 `allowSource`） |
 | A7 | 端到端候选计算（夹具） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py::TestEndToEnd -v` | passed | 6 passed；`TestEndToEnd` 类整体选中（精确 node ID），含夹具核心断言 `test_collision_three_candidates_cost_order`（3 候选按成本升序、首项 `costSum == 0`）与 agent 侧 scoped 退化回归 `test_agent_scoped_empty_degrades_to_inherit` |
 | A8 | 文档契约（新增 + 不回归） | `uv run pytest tests/unit/test_spec_cross_review_contracts.py -v` | passed | 107 passed；`tests/unit/test_spec_cross_review_contracts.py`（新增 Mode/字段/小节/marker 断言 + 终局复核补钉：B 档成本披露行逐字、`Pick cost:` 三成本标记与 `(unknown)`/`(n/a)` 口径、SKILL.md 侧 candidate-picked Mode 值、保证边界按路径措辞；原有禁字面量断言全数保留） |
-| A9 | 全量单测不回归 | `uv run pytest tests/ -m "not slow" --cov=zima --cov-fail-under=60` | passed | 2132 passed, 1 skipped；覆盖率 75.68%（≥ 60，阈值未下调） |
+| A9 | 全量单测不回归 | `uv run pytest tests/ -m "not slow" --cov=zima --cov-fail-under=60` | passed | 2136 passed, 1 skipped；覆盖率 75.68%（≥ 60，阈值未下调；CR 第 1 轮新增 4 条回归后重跑） |
 | A10 | lint / format | `uv run ruff check zima/ tests/ scripts/ pi/` 与 `uv run black --check zima/ tests/ scripts/ pi/ --line-length 100` | passed | ruff：`All checks passed!`；black：`172 files would be left unchanged` |
 | A11 | 相邻文档锚点契约同步 | `uv run pytest tests/unit/test_issue_driven_contracts.py -v` | passed | 31 passed；`tests/unit/test_issue_driven_contracts.py`（`assert_precedence_clause` 内容锚、删锚变异测试、`test_precedence_citations_are_anchored_by_content` 三个钉锚测试均已同步且全绿） |
 | U1 | 真实撞车下 A 档改选并派发成功 | —（用户实测，本环境不可执行） | pending | 见「U1/U2 执行时机与通过标准」 |
