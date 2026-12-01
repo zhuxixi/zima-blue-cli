@@ -154,7 +154,7 @@ stdout 恰一个 JSON object：
 |---|---|---|
 | ok | `ok` | 有 ≥1 候选 |
 | empty | `no-heterogeneous-candidate` | allow 内无真异构且支持 max 的模型 |
-| empty | `scoped-degraded-to-inherit` | allow 含 `scoped` 但 scoped 集为空 → 退化为 inherit（= 起草者） |
+| empty | `scoped-degraded-to-inherit` | allow（全局闸或 agent 闸任一生效方）含 `scoped` 但 scoped 集为空 → 退化为 inherit（= 起草者） |
 | unprovable | `registry-unavailable` | 快照缺失/不可解析/为空数组 |
 | unprovable | `settings-unlocatable` | `--settings` 路径不存在（Override file 缺失） |
 | unprovable | `settings-unreadable` | settings 存在但 JSON 不可解析 |
@@ -281,11 +281,12 @@ stdout 恰一个 JSON object：
 ### 4.2 `references/report-template.md`
 
 现有 `Reviewer:` 行的 `(selected)` 在改选后会误导——`{action:"models"}` 的 effective model
-**不反映 per-run 覆盖**（JFox 实测笔记）。故**保留原行不动**，在其后新增三个字段：
+**不反映 per-run 覆盖**（JFox 实测笔记）。故**保留原行不动**，在其后新增四个字段：
 
 ```
 - Dispatched model: `<provider/id>` (per-run override；未改选时记 `(agent effective)`)
 - Pick: `none` | `user-confirmed` | `auto (cost-ascending)`
+- Pick cost: `costSum=<costSum>；costInput=<costInput>；costOutput=<costOutput>` | `(unknown)`（成本未知） | `(n/a)`（未改选）
 - Allow source: `<生效 settings 路径>` | `(unenforced)`
 ```
 
@@ -293,6 +294,16 @@ stdout 恰一个 JSON object：
 
 - `cross-model (candidate-picked, user-confirmed)`
 - `cross-model (candidate-picked, auto)`
+
+**B 档成本披露行（#284 终局复核补钉，逐字）**：B 档自动改选时，SKILL.md 撞车改选节在
+不停顿前输出固定一行，把选定模型、三项成本与 allow 来源一并载明：
+
+```
+[spec-cross-review] 自动改选：<provider/id>；costSum=<costSum>；costInput=<costInput>；costOutput=<costOutput>；Allow source=<allowSource>。
+```
+
+该行与 `Pick cost:` 字段共同承接 §3.5 的「`costSum` 与单价一并披露」要求；成本未知时
+`<costSum>` 等占位按 `(unknown)` 记，未改选的轮次整行记 `(n/a)`。
 
 ### 4.3 `references/edge-cases.md`
 
@@ -331,6 +342,16 @@ stdout 恰一个 JSON object：
 - **frontmatter 描述锁定（R3-D2）**：新增轻量断言——spec-cross-review/SKILL.md 的 frontmatter
   `description` 含「撞车」或「候选确认」字样，防止实现者静默跳过 R1-D1a 的 frontmatter 改写
   （`test_frontmatter` 只断言字段存在、不钉内容，而 description 正是写进 system prompt 的那段）。
+- **终局复核补钉（#284 final review）**：
+  - `test_template_fields` 增 `Pick cost:` 字段；新增 `test_template_pins_pick_cost_markers`
+    钉住 `costSum=<costSum>` / `costInput=<costInput>` / `costOutput=<costOutput>` 三个成本标记、
+    `(unknown)` / `(n/a)` 口径，以及 `Pick cost:` 紧邻 `Pick:` 的头部次序。
+  - 新增 `test_skill_pins_b_tier_cost_line`：B 档自动改选披露行（§4.2 新钉的逐字行）在
+    SKILL.md 在场。
+  - 新增 `test_skill_pins_candidate_picked_modes`：两个 candidate-picked Mode 值必须出现在
+    SKILL.md（不只模板），防止留痕纪律摘要漂移。
+  - 新增 `test_guarantee_boundary_cost_disclosure_by_path`：保证边界第 5 条按路径改写后的
+    措辞在场，且旧的「成本在 preflight 行一次性告知」与「不设中途停点」表述不在场。
 
 ### 4.6 相邻文档同步（R1-D1b）
 
@@ -366,13 +387,13 @@ edge-cases 增行后这些行号全部漂移，必须同步。
 
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |----|--------|----------|----------|----------|
-| A1 | allow 解析与保留字面量展开 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "allow or scoped or expand" -v` | 全部通过；覆盖 enforce 开关、agent 双闸、项目级替换、`scoped` 空集退化、parent 缺失 |
-| A2 | glob 匹配口径（不归一化） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k glob -v` | `glm-5.3` 字面命中、`glm-5-3` 不命中、`*` 通配、大小写不敏感、思考档后缀剥离；**转义集不含 `?`**（`?` 以量词语义通过，R2-D2）；`glob_match_scoped` 的 `*` 不跨 `/` 且大小写敏感 |
+| A1 | allow 解析与保留字面量展开 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "allow or scoped or expand or unenforced or agent_gate" -v` | 全部通过；覆盖 enforce 开关、agent 双闸、项目级替换、`scoped` 空集退化（含 agent 侧）、parent 缺失 |
+| A2 | glob 匹配口径（不归一化） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k "glob or strips_thinking_suffix" -v` | `glm-5.3` 字面命中、`glm-5-3` 不命中、`*` 通配、大小写不敏感、思考档后缀剥离；**转义集不含 `?`**（`?` 以量词语义通过，R2-D2）；`glob_match_scoped` 的 `*` 不跨 `/` 且大小写敏感 |
 | A3 | 异构判定（provider + id 双条件、归一化、日期戳） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k heterogen -v` | 同 provider 排除、同 id 跨 provider 排除、`glm-5.3`/`glm-5-3`/日期戳变体判为同模型、selected 与 physical 都比 |
-| A4 | `max` 档过滤 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k max_support -v` | `thinkingLevelMap.max` 为 null/缺失/空串的条目被排除 |
+| A4 | `max` 档过滤 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py::TestMaxSupport tests/unit/test_spec_review_candidate_pick.py::TestEndToEnd::test_no_max_support_excluded -v` | `thinkingLevelMap.max` 为 null/缺失/空串的条目被排除 |
 | A5 | 成本升序排序与 limit | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k rank -v` | 成本升序、同价字典序、cost 缺失排后、`0` 合法、limit 截断 |
 | A6 | CLI 三态与原因码 | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k cli -v` | **原因码全集 9 个各一例**（`ok` / `no-heterogeneous-candidate` / `scoped-degraded-to-inherit` / `registry-unavailable` / `settings-unlocatable` / `settings-unreadable` / `parent-model-missing` / `drafter-record-missing` / `scoped-pattern-unsupported`）；stdout 恰一个 JSON；`empty`/`unprovable` 退出码 0；参数错误非 0 |
-| A7 | 端到端候选计算（本机快照夹具） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py -k end_to_end -v` | 夹具钉死：allow=`["scoped"]`、`enabledModels` 为调研 01 E4 的 6 条、**drafter selected 与 physical 均为 `zai-coding-cn/glm-5.3`**、parent-model 同值；期望 **3 个**候选，按成本升序为 `qwen-token-plan-individual-cn/qwen4-max`（0）→ `deepseek/deepseek-flash`（1.5）→ `kimi-coding/k3.1-pro`（12.0）。**夹具的 `thinkingLevelMap` 必须取自 live registry 快照**（本机 live 下 qwen4-max 全档支持），不得用磁盘 `models-store.json`（与 live 分叉，见 §7 R8） |
+| A7 | 端到端候选计算（本机快照夹具） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_review_candidate_pick.py::TestEndToEnd -v` | 夹具钉死：allow=`["scoped"]`、`enabledModels` 为调研 01 E4 的 6 条、**drafter selected 与 physical 均为 `zai-coding-cn/glm-5.3`**、parent-model 同值；期望 **3 个**候选，按成本升序为 `qwen-token-plan-individual-cn/qwen4-max`（0）→ `deepseek/deepseek-flash`（1.5）→ `kimi-coding/k3.1-pro`（12.0）。**夹具的 `thinkingLevelMap` 必须取自 live registry 快照**（本机 live 下 qwen4-max 全档支持），不得用磁盘 `models-store.json`（与 live 分叉，见 §7 R8） |
 | A8 | 文档契约（新增 + 不回归） | 自动化验证（unit） | `uv run pytest tests/unit/test_spec_cross_review_contracts.py -v` | 全部通过，含新增 Mode/字段/小节/marker 断言与原有禁字面量断言 |
 | A9 | 全量单测不回归 | 自动化验证（unit） | `uv run pytest tests/ -m "not slow" --cov=zima --cov-fail-under=60` | 全绿且覆盖率 ≥60%（与 CI `integration-test.yml:109` 同口径） |
 | A10 | lint / format | 自动化验证（static） | `uv run ruff check zima/ tests/ scripts/ pi/` + `uv run black --check zima/ tests/ scripts/ pi/ --line-length 100` | 无 error；范围 = CI 实际范围（`zima/ tests/ scripts/`）加 `pi/` |
