@@ -65,3 +65,35 @@ def strip_date_stamp(seg: str) -> str:
 def canonical_segment(seg: str) -> str:
     """Normalize then de-date a segment for heterogeneity comparison."""
     return strip_date_stamp(normalize_segment(seg))
+
+
+# pi-subagents escapes exactly this set (model-scope.js:20). `?` is NOT escaped
+# and therefore keeps its regex-quantifier meaning. Do not "fix" that here.
+_SCOPE_ESCAPE = re.compile(r"[.+^${}()|\[\]\\]")
+_SCOPED_ESCAPE = re.compile(r"[.+^${}()|\[\]\\?]")
+_MINIMATCH_META = re.compile(r"[?\[\]{}!+@()|]|\*\*")
+
+
+def glob_match_scope(pattern: str, text: str) -> bool:
+    """Match an allow pattern the way pi-subagents does (model-scope.js:19-23).
+
+    Only `*` is special and it crosses `/`; comparison is case-insensitive and
+    anchored to the whole string. No segment normalization happens here.
+    """
+    escaped = _SCOPE_ESCAPE.sub(lambda m: "\\" + m.group(0), pattern).replace("*", ".*")
+    return re.fullmatch(escaped, text, re.IGNORECASE) is not None
+
+
+def glob_match_scoped(pattern: str, text: str) -> bool:
+    """Match an `enabledModels` pattern with minimatch-like `*` semantics.
+
+    `*` does not cross `/` and comparison is case-sensitive, mirroring pi's
+    minimatch usage for the scoped-model set (pi docs/extensions.md:1220).
+    """
+    escaped = _SCOPED_ESCAPE.sub(lambda m: "\\" + m.group(0), pattern).replace("*", "[^/]*")
+    return re.fullmatch(escaped, text) is not None
+
+
+def has_unsupported_minimatch_meta(pattern: str) -> bool:
+    """True when a pattern uses minimatch syntax this script does not reimplement."""
+    return _MINIMATCH_META.search(pattern) is not None

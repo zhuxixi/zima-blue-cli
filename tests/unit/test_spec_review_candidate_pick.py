@@ -73,3 +73,54 @@ class TestModelRef:
 
     def test_canonical_segment_collapses_variants(self, pick):
         assert pick.canonical_segment("GLM-5.3-20251001") == pick.canonical_segment("glm-5-3")
+
+
+class TestGlob:
+    """A2: the two matchers must not share an implementation."""
+
+    @pytest.mark.parametrize(
+        ("pattern", "text", "expected"),
+        (
+            ("prov/glm-5.3", "prov/glm-5.3", True),
+            ("prov/glm-5.3", "prov/glm-5-3", False),
+            ("prov/*", "prov/anything", True),
+            ("prov/*", "other/anything", False),
+            ("PROV/GLM-5.3", "prov/glm-5.3", True),
+            ("*", "prov/anything", True),
+            ("prov/a?b", "prov/ab", True),
+            ("prov/a?b", "prov/b", True),
+            ("prov/a?b", "prov/aXb", False),
+        ),
+    )
+    def test_glob_match_scope(self, pick, pattern, text, expected):
+        assert pick.glob_match_scope(pattern, text) is expected
+
+    @pytest.mark.parametrize(
+        ("pattern", "text", "expected"),
+        (
+            ("prov/*", "prov/model", True),
+            ("prov/*", "prov/nested/model", False),
+            ("prov/model", "prov/MODEL", False),
+            ("model", "model", True),
+        ),
+    )
+    def test_glob_match_scoped(self, pick, pattern, text, expected):
+        assert pick.glob_match_scoped(pattern, text) is expected
+
+    @pytest.mark.parametrize(
+        ("pattern", "expected"),
+        (
+            ("prov/*", False),
+            ("prov/model", False),
+            ("prov/a?b", True),
+            ("prov/[ab]", True),
+            ("prov/{a,b}", True),
+            ("prov/**", True),
+            ("prov/!(a)", True),
+            ("prov/+(a)", True),
+            ("prov/@(a)", True),
+            ("prov/a|b", True),
+        ),
+    )
+    def test_unsupported_minimatch_meta(self, pick, pattern, expected):
+        assert pick.has_unsupported_minimatch_meta(pattern) is expected
