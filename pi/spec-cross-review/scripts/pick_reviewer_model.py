@@ -10,7 +10,11 @@ Design: docs/superpowers/specs/2026-11-30-spec-review-candidate-pick-design.md
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
+import sys
+from pathlib import Path
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -216,3 +220,175 @@ def rank_candidates(entries: list[dict], limit: int) -> list[dict]:
             }
         )
     return ranked
+
+
+AGENT_NAME = "spec-reviewer"
+
+
+def _result(status: str, reason: str, **extra) -> dict:
+    payload = {
+        "status": status,
+        "reason": reason,
+        "allowSource": extra.get("allow_source", "(unenforced)"),
+        "allowEffective": extra.get("allow_effective", []),
+        "scopedIds": extra.get("scoped_ids", []),
+        "candidates": extra.get("candidates", []),
+        "excluded": extra.get(
+            "excluded", {"outOfScope": 0, "sameProvider": 0, "sameId": 0, "noMax": 0}
+        ),
+    }
+    return payload
+
+
+def pick_candidates(
+    registry: list[dict],
+    scope: dict | None,
+    agent_name: str,
+    drafter_refs: list[str],
+    parent_model: str,
+    enabled_models: list[str],
+    limit: int,
+) -> dict:
+    """Compose the filter chain into the stdout contract (spec §3.2)."""
+    if not registry:
+        return _result("unprovable", "registry-unavailable")
+    if not parent_model:
+        return _result("unprovable", "parent-model-missing")
+    if any(not ref for ref in drafter_refs):
+        return _result("unprovable", "drafter-record-missing")
+
+    registry_ids = [f"{e.get('provider', '')}/{e.get('id', '')}" for e in registry]
+    scoped_ids, unsupported = resolve_scoped_ids(enabled_models, registry_ids)
+    if unsupported:
+        return _result("unprovable", "scoped-pattern-unsupported")
+
+    allow_effective: list[str] = []
+    agent_patterns: list[str] | None = None
+    if scope and scope.get("enforce") is True:
+        allow_effective = expand_allow(list(scope.get("allow") or []), parent_model, scoped_ids)
+        agent_scope = (scope.get("agents") or {}).get(agent_name)
+        if isinstance(agent_scope, dict):
+            agent_enforce = agent_scope.get("enforce", scope.get("enforce"))
+            if agent_enforce is True:
+                agent_patterns = expand_allow(
+                    list(agent_scope.get("allow") or []), parent_model, scoped_ids
+                )
+
+    excluded = {"outOfScope": 0, "sameProvider": 0, "sameId": 0, "noMax": 0}
+    kept: list[dict] = []
+    for entry, full_id in zip(registry, registry_ids):
+        if allow_effective and not any(glob_match_scope(p, full_id) for p in allow_effective):
+            excluded["outOfScope"] += 1
+            continue
+        if agent_patterns and not any(glob_match_scope(p, full_id) for p in agent_patterns):
+            excluded["outOfScope"] += 1
+            continue
+        cand_provider, cand_id = parse_model_ref(full_id)
+        same_provider = any(
+            canonical_segment(parse_model_ref(r)[0]) == canonical_segment(cand_provider)
+            for r in drafter_refs
+        )
+        if same_provider:
+            excluded["sameProvider"] += 1
+            continue
+        if not is_heterogeneous(full_id, drafter_refs):
+            excluded["sameId"] += 1
+            continue
+        if not supports_max(entry):
+            excluded["noMax"] += 1
+            continue
+        kept.append(entry)
+
+    scoped_degraded = bool(scope and scope.get("enforce") is True) and (
+        RESERVED_SCOPED in (scope.get("allow") or []) and not scoped_ids
+    )
+    if not kept:
+        reason = "scoped-degraded-to-inherit" if scoped_degraded else "no-heterogeneous-candidate"
+        return _result(
+            "empty",
+            reason,
+            allow_effective=allow_effective,
+            scoped_ids=scoped_ids,
+            excluded=excluded,
+        )
+    return _result(
+        "ok",
+        "ok",
+        allow_effective=allow_effective,
+        scoped_ids=scoped_ids,
+        candidates=rank_candidates(kept, limit),
+        excluded=excluded,
+    )
+
+
+def load_inputs(argv: list[str]) -> dict:
+    """The only IO boundary: parse argv and read the three JSON files."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--registry", required=True)
+    parser.add_argument("--settings", required=True)
+    parser.add_argument("--project-settings")
+    parser.add_argument("--drafter-selected", required=True)
+    parser.add_argument("--drafter-physical", required=True)
+    parser.add_argument("--parent-model", required=True)
+    parser.add_argument("--limit", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    registry_path = Path(args.registry)
+    registry: list[dict] = []
+    if registry_path.is_file():
+        try:
+            loaded = json.loads(registry_path.read_text(encoding="utf-8"))
+            registry = loaded if isinstance(loaded, list) else []
+        except (json.JSONDecodeError, OSError):
+            registry = []
+
+    settings_path = Path(args.settings)
+    if not settings_path.is_file():
+        return {"early": _result("unprovable", "settings-unlocatable"), "args": args}
+    try:
+        user_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"early": _result("unprovable", "settings-unreadable"), "args": args}
+
+    project_settings = None
+    if args.project_settings:
+        project_path = Path(args.project_settings)
+        if project_path.is_file():
+            try:
+                project_settings = json.loads(project_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                project_settings = None
+
+    return {
+        "args": args,
+        "registry": registry,
+        "user_settings": user_settings if isinstance(user_settings, dict) else {},
+        "project_settings": project_settings,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Read inputs, decide, print exactly one JSON object to stdout."""
+    inputs = load_inputs(sys.argv[1:] if argv is None else argv)
+    if "early" in inputs:
+        print(json.dumps(inputs["early"], ensure_ascii=False))
+        return 0
+    args = inputs["args"]
+    user_settings = inputs["user_settings"]
+    scope, source = effective_scope(user_settings, inputs["project_settings"])
+    payload = pick_candidates(
+        registry=inputs["registry"],
+        scope=scope,
+        agent_name=AGENT_NAME,
+        drafter_refs=[args.drafter_selected, args.drafter_physical],
+        parent_model=args.parent_model,
+        enabled_models=list(user_settings.get("enabledModels") or []),
+        limit=args.limit,
+    )
+    payload["allowSource"] = source if scope else "(unenforced)"
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,6 +6,9 @@ Pure-function seams are tested without IO, credentials, or real settings.
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -248,3 +251,193 @@ class TestRank:
     def test_limit_truncates(self, pick):
         entries = [self._entry(f"p/m{i}", i, i) for i in range(5)]
         assert len(pick.rank_candidates(entries, 3)) == 3
+
+
+def _registry():
+    """Sanitized live-registry fixture: thinkingLevelMap taken from LIVE registry."""
+
+    def entry(provider, model_id, cost_in, cost_out, max_level="max"):
+        return {
+            "provider": provider,
+            "id": model_id,
+            "cost": {"input": cost_in, "output": cost_out},
+            "contextWindow": 1000000,
+            "thinkingLevelMap": {"high": "high", "max": max_level},
+        }
+
+    return [
+        entry("p", "drafter", 1.4, 4.4),
+        entry("p", "drafter-flash", 0.15, 0.5),
+        entry("p", "sibling", 0, 0),
+        entry("d", "flash", 0.3, 1.2),
+        entry("k", "pro", 2, 10),
+        entry("q", "plan", 0, 0),
+    ]
+
+
+SCOPE_SCOPED = {"enforce": True, "strict": True, "allow": ["scoped"]}
+ENABLED = ["p/drafter", "p/drafter-flash", "p/sibling", "d/flash", "k/pro", "q/plan"]
+
+
+class TestEndToEnd:
+    """A7: collision fixture yields three candidates, cheapest first."""
+
+    def test_collision_three_candidates_cost_order(self, pick):
+        result = pick.pick_candidates(
+            registry=_registry(),
+            scope=SCOPE_SCOPED,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter", "p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=ENABLED,
+            limit=3,
+        )
+        assert result["status"] == "ok"
+        assert [c["model"] for c in result["candidates"]] == ["q/plan", "d/flash", "k/pro"]
+        assert result["candidates"][0]["costSum"] == 0
+
+    def test_unenforced_scope_uses_whole_registry(self, pick):
+        result = pick.pick_candidates(
+            registry=_registry(),
+            scope=None,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=[],
+            limit=3,
+        )
+        assert result["status"] == "ok"
+        assert result["allowSource"] == "(unenforced)"
+
+    def test_agent_allow_is_second_gate(self, pick):
+        scope = {
+            "enforce": True,
+            "allow": ["scoped"],
+            "agents": {"spec-reviewer": {"allow": ["d/*"]}},
+        }
+        result = pick.pick_candidates(
+            registry=_registry(),
+            scope=scope,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=ENABLED,
+            limit=3,
+        )
+        assert [c["model"] for c in result["candidates"]] == ["d/flash"]
+
+    def test_no_max_support_excluded(self, pick):
+        registry = _registry()
+        for entry in registry:
+            if entry["id"] == "plan":
+                entry["thinkingLevelMap"]["max"] = None
+        result = pick.pick_candidates(
+            registry=registry,
+            scope=SCOPE_SCOPED,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=ENABLED,
+            limit=3,
+        )
+        assert [c["model"] for c in result["candidates"]] == ["d/flash", "k/pro"]
+
+
+class TestCli:
+    """A6: all nine reason codes, one example each; exit codes per contract."""
+
+    def _run(
+        self,
+        tmp_path,
+        registry=None,
+        settings=None,
+        project=None,
+        selected="p/drafter",
+        physical="p/drafter",
+        parent="p/drafter",
+        write_settings=True,
+    ):
+        reg_path = tmp_path / "registry.json"
+        reg_path.write_text(json.dumps(_registry() if registry is None else registry))
+        set_path = tmp_path / "settings.json"
+        if write_settings:
+            set_path.write_text(
+                json.dumps(
+                    {
+                        "subagents": {"modelScope": SCOPE_SCOPED, "agentOverrides": {}},
+                        "enabledModels": ENABLED,
+                    }
+                    if settings is None
+                    else settings
+                )
+            )
+        argv = [
+            str(SCRIPT),
+            "--registry",
+            str(reg_path),
+            "--settings",
+            str(set_path),
+            "--drafter-selected",
+            selected,
+            "--drafter-physical",
+            physical,
+            "--parent-model",
+            parent,
+        ]
+        if project is not None:
+            proj_path = tmp_path / "project.json"
+            proj_path.write_text(json.dumps(project))
+            argv += ["--project-settings", str(proj_path)]
+        proc = subprocess.run([sys.executable, *argv], capture_output=True, text=True)
+        return proc
+
+    def _payload(self, proc):
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    def test_ok(self, tmp_path):
+        payload = self._payload(self._run(tmp_path))
+        assert payload["status"] == "ok" and payload["reason"] == "ok"
+
+    def test_no_heterogeneous_candidate(self, tmp_path):
+        payload = self._payload(self._run(tmp_path, registry=[_registry()[0]]))
+        assert (payload["status"], payload["reason"]) == ("empty", "no-heterogeneous-candidate")
+
+    def test_scoped_degraded_to_inherit(self, tmp_path):
+        settings = {"subagents": {"modelScope": SCOPE_SCOPED}, "enabledModels": []}
+        payload = self._payload(self._run(tmp_path, settings=settings))
+        assert (payload["status"], payload["reason"]) == ("empty", "scoped-degraded-to-inherit")
+
+    def test_registry_unavailable(self, tmp_path):
+        payload = self._payload(self._run(tmp_path, registry=[]))
+        assert (payload["status"], payload["reason"]) == ("unprovable", "registry-unavailable")
+
+    def test_settings_unlocatable(self, tmp_path):
+        proc = self._run(tmp_path, write_settings=False)
+        assert proc.returncode == 0
+        assert json.loads(proc.stdout)["reason"] == "settings-unlocatable"
+
+    def test_settings_unreadable(self, tmp_path):
+        (tmp_path / "settings.json").write_text("{not json")
+        proc = self._run(tmp_path, write_settings=False)
+        assert json.loads(proc.stdout)["reason"] == "settings-unreadable"
+
+    def test_parent_model_missing(self, tmp_path):
+        payload = self._payload(self._run(tmp_path, parent=""))
+        assert (payload["status"], payload["reason"]) == ("unprovable", "parent-model-missing")
+
+    def test_drafter_record_missing(self, tmp_path):
+        payload = self._payload(self._run(tmp_path, selected=""))
+        assert (payload["status"], payload["reason"]) == ("unprovable", "drafter-record-missing")
+
+    def test_scoped_pattern_unsupported(self, tmp_path):
+        settings = {"subagents": {"modelScope": SCOPE_SCOPED}, "enabledModels": ["p/a?b"]}
+        payload = self._payload(self._run(tmp_path, settings=settings))
+        assert (payload["status"], payload["reason"]) == (
+            "unprovable",
+            "scoped-pattern-unsupported",
+        )
+
+    def test_bad_args_nonzero_exit(self, tmp_path):
+        proc = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
+        assert proc.returncode != 0
