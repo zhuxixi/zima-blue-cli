@@ -264,15 +264,29 @@ def pick_candidates(
 
     allow_effective: list[str] = []
     agent_patterns: list[str] | None = None
-    if scope and scope.get("enforce") is True:
-        allow_effective = expand_allow(list(scope.get("allow") or []), parent_model, scoped_ids)
+    global_allow = None
+    global_gate_active = False
+    if scope:
+        global_allow = scope.get("allow")
+        global_gate_active = (
+            isinstance(global_allow, list)
+            and len(global_allow) > 0
+            and scope.get("enforce") is True
+        )
+        if global_gate_active:
+            allow_effective = expand_allow(list(global_allow), parent_model, scoped_ids)
+        # pi-subagents pushes the agent scope independently of the global one
+        # (model-scope.js:112-135, resolveModelScopesForAgent): a globally
+        # unenforced scope must not deactivate the per-agent allow list.
         agent_scope = (scope.get("agents") or {}).get(agent_name)
         if isinstance(agent_scope, dict):
+            agent_allow = agent_scope.get("allow")
             agent_enforce = agent_scope.get("enforce", scope.get("enforce"))
-            if agent_enforce is True:
-                agent_patterns = expand_allow(
-                    list(agent_scope.get("allow") or []), parent_model, scoped_ids
-                )
+            agent_gate_active = (
+                isinstance(agent_allow, list) and len(agent_allow) > 0 and agent_enforce is True
+            )
+            if agent_gate_active:
+                agent_patterns = expand_allow(list(agent_allow), parent_model, scoped_ids)
 
     excluded = {"outOfScope": 0, "sameProvider": 0, "sameId": 0, "noMax": 0}
     kept: list[dict] = []
@@ -299,8 +313,11 @@ def pick_candidates(
             continue
         kept.append(entry)
 
-    scoped_degraded = bool(scope and scope.get("enforce") is True) and (
-        RESERVED_SCOPED in (scope.get("allow") or []) and not scoped_ids
+    scoped_degraded = (
+        global_gate_active
+        and isinstance(global_allow, list)
+        and RESERVED_SCOPED in global_allow
+        and not scoped_ids
     )
     if not kept:
         reason = "scoped-degraded-to-inherit" if scoped_degraded else "no-heterogeneous-candidate"
@@ -385,7 +402,12 @@ def main(argv: list[str] | None = None) -> int:
         enabled_models=list(user_settings.get("enabledModels") or []),
         limit=args.limit,
     )
-    payload["allowSource"] = source if scope else "(unenforced)"
+    if source == "project" and args.project_settings:
+        payload["allowSource"] = args.project_settings
+    elif source == "user":
+        payload["allowSource"] = args.settings
+    else:
+        payload["allowSource"] = "(unenforced)"
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 

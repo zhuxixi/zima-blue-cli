@@ -326,6 +326,26 @@ class TestEndToEnd:
         )
         assert [c["model"] for c in result["candidates"]] == ["d/flash"]
 
+    def test_agent_gate_independent_of_global_enforce(self, pick):
+        """pi pushes the agent scope even when the global scope is unenforced."""
+        scope = {
+            "allow": ["scoped"],
+            "enforce": False,
+            "agents": {"spec-reviewer": {"enforce": True, "allow": ["d/*"]}},
+        }
+        result = pick.pick_candidates(
+            registry=_registry(),
+            scope=scope,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=ENABLED,
+            limit=3,
+        )
+        assert result["status"] == "ok"
+        assert [c["model"] for c in result["candidates"]] == ["d/flash"]
+        assert result["allowEffective"] == []
+
     def test_no_max_support_excluded(self, pick):
         registry = _registry()
         for entry in registry:
@@ -441,3 +461,17 @@ class TestCli:
     def test_bad_args_nonzero_exit(self, tmp_path):
         proc = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
         assert proc.returncode != 0
+
+    def test_allow_source_is_user_settings_path(self, tmp_path):
+        payload = self._payload(self._run(tmp_path))
+        assert payload["allowSource"] == str(tmp_path / "settings.json")
+
+    def test_allow_source_is_project_settings_path(self, tmp_path):
+        project = {"subagents": {"modelScope": SCOPE_SCOPED}}
+        payload = self._payload(self._run(tmp_path, project=project))
+        assert payload["allowSource"] == str(tmp_path / "project.json")
+
+    def test_allow_source_unenforced_without_scope(self, tmp_path):
+        settings = {"enabledModels": ENABLED}
+        payload = self._payload(self._run(tmp_path, settings=settings))
+        assert payload["allowSource"] == "(unenforced)"
