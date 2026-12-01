@@ -62,6 +62,10 @@ PROGRESS_LINE = "[spec-cross-review] 第 <k> 轮完成：复核者 <effective-mo
 CONVERGED_LINE = (
     "[spec-cross-review] 收敛：第 <k> 轮无真缺口。待用户确认设计后进入步 5（worktree）。"
 )
+AUTO_PICK_LINE = (
+    "[spec-cross-review] 自动改选：<provider/id>；costSum=<costSum>；costInput=<costInput>；"
+    "costOutput=<costOutput>；Allow source=<allowSource>。"
+)
 
 
 def _read(path: Path) -> str:
@@ -296,6 +300,28 @@ class TestSkillStructure:
         head = skill.split("---", 2)[1]
         assert "撞车" in head or "候选确认" in head
 
+    def test_skill_pins_b_tier_cost_line(self, skill: str) -> None:
+        """B 档自动改选披露行逐字钉死：模型 + 三项成本 + allow 来源（#284 终局复核）。"""
+        assert AUTO_PICK_LINE in skill
+
+    def test_skill_pins_candidate_picked_modes(self, skill: str) -> None:
+        """改选后的两个 Mode 值也必须出现在 SKILL.md，不只模板（#284 终局复核）。"""
+        assert "`cross-model (candidate-picked, user-confirmed)`" in skill
+        assert "`cross-model (candidate-picked, auto)`" in skill
+
+    def test_guarantee_boundary_cost_disclosure_by_path(self, skill: str) -> None:
+        """保证边界第 5 条按路径披露成本；旧的 preflight 一次性告知表述已删（#284 终局复核）。"""
+        section = skill.split("## 保证边界", 1)[1].split("\n## ", 1)[0]
+        for fragment in (
+            "异构快路径不改选、不输出候选成本行",
+            "候选表内披露单价",
+            "自动改选披露行内载明 `costSum` 与单价",
+            "每轮进度行保持不变",
+        ):
+            assert fragment in section, fragment
+        assert "成本在 preflight 行一次性告知" not in section
+        assert "不设中途停点" not in section
+
 
 class TestPinnedLiterals:
     """A5 (continued): progress lines, degrade prompt and preflight markers."""
@@ -350,6 +376,7 @@ class TestReportTemplate:
             "已拒绝裁定",
             "Dispatched model:",
             "Pick:",
+            "Pick cost:",
             "Allow source:",
         ),
     )
@@ -366,6 +393,18 @@ class TestReportTemplate:
         assert "`degraded (same-model, user-confirmed)`" in template
         assert "`cross-model (candidate-picked, user-confirmed)`" in template
         assert "`cross-model (candidate-picked, auto)`" in template
+
+    def test_template_pins_pick_cost_markers(self, template: str) -> None:
+        """`Pick cost:` 载明三项成本与 (unknown)/(n/a) 口径，紧邻 `Pick:`（#284 终局复核）。"""
+        assert "costSum=<costSum>" in template
+        assert "costInput=<costInput>" in template
+        assert "costOutput=<costOutput>" in template
+        assert "`(unknown)`" in template
+        assert "`(n/a)`" in template
+        pick_at = template.index("- Pick:")
+        cost_at = template.index("- Pick cost:")
+        allow_at = template.index("- Allow source:")
+        assert pick_at < cost_at < allow_at
 
     def test_template_has_verbatim_json_appendix(self, template: str) -> None:
         assert "verbatim" in template
