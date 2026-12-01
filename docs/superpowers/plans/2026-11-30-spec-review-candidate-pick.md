@@ -1090,12 +1090,9 @@ class TestDispatchModelContract:
 
     def test_no_repick_between_rounds(self, doc: str) -> None:
         assert "不得轮间重挑" in doc
-
-    def test_skill_pins_auto_pick_triggers(self) -> None:
-        skill = _read(SKILL_DIR / "SKILL.md")
-        assert "PI_SPEC_REVIEW_AUTO_PICK" in skill
-        assert "Gate: auto" in skill
 ```
+
+（`test_skill_pins_auto_pick_triggers` 属于 Task 7——它钉的是 SKILL.md 内容，本 task 不改 SKILL.md，放这里会让本 task 结束时不绿。）
 
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -1144,8 +1141,8 @@ Expected: FAIL —— 新字段/新 Mode/新 marker/`<DISPATCH_MODEL>` 均不在
 
 - [ ] **Step 4: 跑测试确认通过（除 SKILL.md 相关一条）**
 
-Run: `uv run pytest tests/unit/test_spec_cross_review_contracts.py -v -k "not auto_pick_triggers"`
-Expected: PASS
+Run: `uv run pytest tests/unit/test_spec_cross_review_contracts.py -v`
+Expected: PASS（全部）
 
 - [ ] **Step 5: 提交**
 
@@ -1175,6 +1172,10 @@ git commit -m "feat(spec-cross-review): disclose dispatched model and pick mode 
 2. `TestSkillStructure` 追加：
 
 ```python
+    def test_skill_pins_auto_pick_triggers(self, skill: str) -> None:
+        assert "PI_SPEC_REVIEW_AUTO_PICK" in skill
+        assert "Gate: auto" in skill
+
     def test_candidate_pick_section_contract(self, skill: str) -> None:
         section = skill.split("## 撞车改选", 1)[1].split("\n## ", 1)[0]
         assert "pick_reviewer_model.py" in section
