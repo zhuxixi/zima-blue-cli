@@ -178,3 +178,73 @@ class TestAllow:
 
     def test_effective_scope_absent(self, pick):
         assert pick.effective_scope({}, None) == (None, "(unenforced)")
+
+
+class TestHeterogeneity:
+    """A3: provider AND id must both differ, against both drafter records."""
+
+    def test_same_provider_excluded(self, pick):
+        assert pick.is_heterogeneous("p/other", ["p/m"]) is False
+
+    def test_same_id_other_provider_excluded(self, pick):
+        assert pick.is_heterogeneous("q/m", ["p/m"]) is False
+
+    def test_true_heterogeneous(self, pick):
+        assert pick.is_heterogeneous("q/n", ["p/m"]) is True
+
+    def test_normalized_variants_are_same_model(self, pick):
+        assert pick.is_heterogeneous("q/GLM-5-3", ["p/glm-5.3"]) is False
+        assert pick.is_heterogeneous("q/glm-5.3-20251001", ["p/glm-5.3"]) is False
+
+    def test_both_drafter_records_checked(self, pick):
+        assert pick.is_heterogeneous("q/n", ["p/m", "q/z"]) is False
+        assert pick.is_heterogeneous("r/z", ["p/m", "q/z"]) is False
+        assert pick.is_heterogeneous("r/w", ["p/m", "q/z"]) is True
+
+
+class TestMaxSupport:
+    """A4: only a non-null, non-empty `max` mapping counts."""
+
+    @pytest.mark.parametrize(
+        ("entry", "expected"),
+        (
+            ({"thinkingLevelMap": {"max": "max"}}, True),
+            ({"thinkingLevelMap": {"max": None}}, False),
+            ({"thinkingLevelMap": {"max": ""}}, False),
+            ({"thinkingLevelMap": {}}, False),
+            ({"thinkingLevelMap": None}, False),
+            ({}, False),
+        ),
+    )
+    def test_supports_max(self, pick, entry, expected):
+        assert pick.supports_max(entry) is expected
+
+
+class TestRank:
+    """A5: cost ascending, tie by full id, unknown cost last, zero is valid."""
+
+    def _entry(self, full_id, cost_in=None, cost_out=None):
+        entry = {"provider": full_id.split("/")[0], "id": full_id.split("/")[1]}
+        if cost_in is not None and cost_out is not None:
+            entry["cost"] = {"input": cost_in, "output": cost_out}
+        return entry
+
+    def test_cost_ascending_then_id(self, pick):
+        entries = [
+            self._entry("p/b", 1.0, 1.0),
+            self._entry("p/a", 1.0, 1.0),
+            self._entry("p/zero", 0, 0),
+            self._entry("p/unknown"),
+        ]
+        ranked = pick.rank_candidates(entries, 3)
+        assert [r["model"] for r in ranked] == ["p/zero", "p/a", "p/b"]
+        assert ranked[0]["costSum"] == 0
+
+    def test_unknown_cost_sorts_last(self, pick):
+        ranked = pick.rank_candidates([self._entry("p/unknown"), self._entry("p/a", 9, 9)], 5)
+        assert [r["model"] for r in ranked] == ["p/a", "p/unknown"]
+        assert ranked[1]["costSum"] is None
+
+    def test_limit_truncates(self, pick):
+        entries = [self._entry(f"p/m{i}", i, i) for i in range(5)]
+        assert len(pick.rank_candidates(entries, 3)) == 3

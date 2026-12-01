@@ -156,3 +156,63 @@ def effective_scope(user_settings: dict, project_settings: dict | None) -> tuple
     if isinstance(user_scope, dict):
         return user_scope, "user"
     return None, "(unenforced)"
+
+
+def is_heterogeneous(candidate: str, drafter_refs: list[str]) -> bool:
+    """True when provider AND id both differ from every drafter record.
+
+    Same id under another provider is the same underlying model, so provider
+    alone is not enough (issue #284 research 03).
+    """
+    cand_provider, cand_id = parse_model_ref(candidate)
+    cand_provider = canonical_segment(cand_provider)
+    cand_id = canonical_segment(cand_id)
+    for ref in drafter_refs:
+        provider, model_id = parse_model_ref(ref)
+        if canonical_segment(provider) == cand_provider:
+            return False
+        if canonical_segment(model_id) == cand_id:
+            return False
+    return True
+
+
+def supports_max(entry: dict) -> bool:
+    """True when the registry entry maps the `max` thinking level to a value."""
+    mapping = entry.get("thinkingLevelMap")
+    if not isinstance(mapping, dict):
+        return False
+    value = mapping.get("max")
+    return isinstance(value, str) and value != ""
+
+
+def rank_candidates(entries: list[dict], limit: int) -> list[dict]:
+    """Sort by total cost ascending, then full id; unknown cost sorts last."""
+
+    def sort_key(entry: dict) -> tuple[int, float, str]:
+        cost = entry.get("cost")
+        known = (
+            isinstance(cost, dict)
+            and isinstance(cost.get("input"), (int, float))
+            and isinstance(cost.get("output"), (int, float))
+        )
+        total = float(cost["input"]) + float(cost["output"]) if known else 0.0
+        full_id = f"{entry.get('provider', '')}/{entry.get('id', '')}"
+        return (0 if known else 1, total, full_id)
+
+    ranked = []
+    for entry in sorted(entries, key=sort_key)[:limit]:
+        cost = entry.get("cost") if isinstance(entry.get("cost"), dict) else {}
+        cost_in = cost.get("input")
+        cost_out = cost.get("output")
+        known = isinstance(cost_in, (int, float)) and isinstance(cost_out, (int, float))
+        ranked.append(
+            {
+                "model": f"{entry.get('provider', '')}/{entry.get('id', '')}",
+                "costInput": cost_in,
+                "costOutput": cost_out,
+                "costSum": (cost_in + cost_out) if known else None,
+                "contextWindow": entry.get("contextWindow"),
+                "max": (entry.get("thinkingLevelMap") or {}).get("max"),
+            }
+        )
+    return ranked
