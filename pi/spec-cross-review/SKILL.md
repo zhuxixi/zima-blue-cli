@@ -87,13 +87,17 @@ registry 可解析 → allow 展开后命中（`scoped` / `inherit` 按 pi 语�
 ### A 档（默认）与 B 档（自动）
 
 - **A 档**：列出候选表（model / 单价 / 上下文 / `max`），停在一行确认，用户回复序号后继续。
-- **B 档**：自动取排序第一，输出披露行后**不停顿**。触发条件二选一：
-  环境变量 `PI_SPEC_REVIEW_AUTO_PICK=1`，或本 issue `authorization.md` 的 `Gate: auto`。
-  本节只**读** `Gate:`，不写不改。
+- **B 档**：自动取排序第一，输出以下披露行（逐字钉死，含 `costSum` 与单价）后**不停顿**：
+
+  [spec-cross-review] 自动改选：<provider/id>；costSum=<costSum>；costInput=<costInput>；costOutput=<costOutput>；Allow source=<allowSource>。
+
+  触发条件二选一：环境变量 `PI_SPEC_REVIEW_AUTO_PICK=1`，或本 issue `authorization.md` 的
+  `Gate: auto`。本节只**读** `Gate:`，不写不改。
 
 ### 披露与失败
 
-报告头必须写 `Dispatched model` / `Pick` / `Allow source`（见 `references/report-template.md`）。
+报告头必须写 `Dispatched model` / `Pick` / `Pick cost` / `Allow source`
+（见 `references/report-template.md`）。
 改选后派发仍被 `modelScope` 拒 → 停循环、回显拒绝原文、**不自动换下一个候选重试**。
 候选计算脚本异常或输出不合契约 → 按派发失败处理：停循环 + 留痕 + 报错，不手写兜底、不静默重派。
 
@@ -187,9 +191,11 @@ registry 可解析 → allow 展开后命中（`scoped` / `inherit` 按 pi 语�
 
 - 轮次报告五段与模板见 `references/report-template.md`。报告头：
   `Round k` / `Reviewer: spec-reviewer (<effective-model>) (selected) · <run-model> (physical from run artifact) (fresh context)` /
-  `Drafter:` / `Reviewed spec sha256:` / `Mode:` / 时间戳。
+  `Drafter:` / `Parent physical:` / `Reviewed spec sha256:` / `Dispatched model:` / `Pick:` /
+  `Pick cost:` / `Allow source:` / `Mode:` / 时间戳。
   `Mode:` 取值：`cross-model (preflight verified)` / `cross-model (post-hoc same-physical)` /
-  `degraded (same-model, user-confirmed)`。
+  `degraded (same-model, user-confirmed)` / `cross-model (candidate-picked, user-confirmed)` /
+  `cross-model (candidate-picked, auto)`。
 - sha256 口径：`sha256sum <spec 绝对路径>`（字节流原样）；哈希只记在轮次文件与 state，
   不写回被计算的文件自身。
 - issue 评论：每轮一条（复核者模型、轮次、真缺口/细化计数、报告路径），收敛时追加汇总。
@@ -203,8 +209,10 @@ registry 可解析 → allow 展开后命中（`scoped` / `inherit` 按 pi 语�
 3. 父是唯一起草者与唯一写者，存在「弱化不利发现」的动机风险——缓解：报告末尾附
    verbatim JSON，正文与原文可对账。
 4. run 产物的模型字段是证据链，其保留期与清理策略未核实。
-5. 全自动循环无人值守：成本在 preflight 行一次性告知 + 每轮进度行；不设中途停点是与
-   用户明确确认的选择。
+5. 全自动循环无人值守的成本披露按路径区分：异构快路径不改选、不输出候选成本行；A 档在
+   候选确认停点的候选表内披露单价；B 档在自动改选披露行内载明 `costSum` 与单价；
+   每轮进度行保持不变。B 档不停顿由自动档触发条件（`PI_SPEC_REVIEW_AUTO_PICK` /
+   `Gate: auto`）显式开启，是与用户明确确认的选择。
 6. 契约测试只锁文档契约；语义质量与真实可用性由 U1/U2 试点兜底。
 
 ## 部署前置

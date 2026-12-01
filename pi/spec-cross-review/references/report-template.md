@@ -15,6 +15,7 @@ child 结构化输出的 verbatim JSON。
 - Reviewed spec sha256: `<sha256sum <spec 绝对路径> 的输出>`
 - Dispatched model: `<provider/id>` (per-run override；未改选时记 `(agent effective)`)
 - Pick: `none` | `user-confirmed` | `auto (cost-ascending)`
+- Pick cost: `costSum=<costSum>；costInput=<costInput>；costOutput=<costOutput>` | `(unknown)`（成本未知） | `(n/a)`（未改选）
 - Allow source: `<生效 settings 路径>` | `(unenforced)`
 - Mode: `cross-model (preflight verified)` | `cross-model (post-hoc same-physical)` | `degraded (same-model, user-confirmed)` | `cross-model (candidate-picked, user-confirmed)` | `cross-model (candidate-picked, auto)`
 - 时间：<ISO8601>
