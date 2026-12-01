@@ -266,6 +266,8 @@ def pick_candidates(
     agent_patterns: list[str] | None = None
     global_allow = None
     global_gate_active = False
+    agent_allow = None
+    agent_gate_active = False
     if scope:
         global_allow = scope.get("allow")
         global_gate_active = (
@@ -313,11 +315,13 @@ def pick_candidates(
             continue
         kept.append(entry)
 
-    scoped_degraded = (
-        global_gate_active
-        and isinstance(global_allow, list)
-        and RESERVED_SCOPED in global_allow
-        and not scoped_ids
+    # Both gates can degrade a `scoped` literal to the parent model: an
+    # agent-only allow of ["scoped"] with an empty scoped set is also
+    # scoped-degraded-to-inherit, even when the global gate is a plain glob
+    # (spec §3.2 reason table).
+    scoped_degraded = not scoped_ids and (
+        (global_gate_active and isinstance(global_allow, list) and RESERVED_SCOPED in global_allow)
+        or (agent_gate_active and isinstance(agent_allow, list) and RESERVED_SCOPED in agent_allow)
     )
     if not kept:
         reason = "scoped-degraded-to-inherit" if scoped_degraded else "no-heterogeneous-candidate"

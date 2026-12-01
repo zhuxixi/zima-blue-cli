@@ -362,6 +362,31 @@ class TestEndToEnd:
         )
         assert [c["model"] for c in result["candidates"]] == ["d/flash", "k/pro"]
 
+    def test_agent_scoped_empty_degrades_to_inherit(self, pick):
+        """Agent-only `["scoped"]` with an empty scoped set degrades to inherit.
+
+        The global gate can be a plain glob (`["*"]`); when the active
+        spec-reviewer gate is `["scoped"]` and the scoped set is empty, the
+        agent gate degrades to the parent model and the empty result must
+        carry `scoped-degraded-to-inherit`, not `no-heterogeneous-candidate`.
+        """
+        scope = {
+            "enforce": True,
+            "allow": ["*"],
+            "agents": {"spec-reviewer": {"enforce": True, "allow": ["scoped"]}},
+        }
+        result = pick.pick_candidates(
+            registry=_registry(),
+            scope=scope,
+            agent_name="spec-reviewer",
+            drafter_refs=["p/drafter", "p/drafter"],
+            parent_model="p/drafter",
+            enabled_models=[],
+            limit=3,
+        )
+        assert result["status"] == "empty"
+        assert result["reason"] == "scoped-degraded-to-inherit"
+
 
 class TestCli:
     """A6: all nine reason codes, one example each; exit codes per contract."""
