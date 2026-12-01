@@ -124,3 +124,57 @@ class TestGlob:
     )
     def test_unsupported_minimatch_meta(self, pick, pattern, expected):
         assert pick.has_unsupported_minimatch_meta(pattern) is expected
+
+
+class TestAllow:
+    """A1: reserved-literal expansion, scoped rebuild, project-over-user."""
+
+    def test_expand_inherit(self, pick):
+        assert pick.expand_allow(["inherit"], "p/m", []) == ["p/m"]
+
+    def test_expand_scoped_non_empty(self, pick):
+        assert pick.expand_allow(["scoped"], "p/m", ["p/m", "q/n"]) == ["p/m", "q/n"]
+
+    def test_expand_scoped_empty_degrades_to_inherit(self, pick):
+        assert pick.expand_allow(["scoped"], "p/m", []) == ["p/m"]
+
+    def test_expand_keeps_literal_when_parent_missing(self, pick):
+        assert pick.expand_allow(["scoped"], "", []) == ["scoped"]
+        assert pick.expand_allow(["inherit"], "", []) == ["inherit"]
+
+    def test_expand_passes_through_globs(self, pick):
+        assert pick.expand_allow(["p/*", "q/n"], "p/m", []) == ["p/*", "q/n"]
+
+    def test_resolve_scoped_qualified_and_bare(self, pick):
+        ids = ["p/a", "p/b", "q/a"]
+        assert pick.resolve_scoped_ids(["p/a", "a"], ids) == (["p/a", "q/a"], False)
+
+    def test_resolve_scoped_strips_thinking_suffix(self, pick):
+        assert pick.resolve_scoped_ids(["p/*:high"], ["p/a", "q/b"]) == (["p/a"], False)
+
+    def test_resolve_scoped_star_does_not_cross_slash(self, pick):
+        assert pick.resolve_scoped_ids(["p/*"], ["p/a", "p/nested/a"]) == (["p/a"], False)
+
+    def test_resolve_scoped_empty(self, pick):
+        assert pick.resolve_scoped_ids([], ["p/a"]) == ([], False)
+        assert pick.resolve_scoped_ids(["zzz/none"], ["p/a"]) == ([], False)
+
+    def test_resolve_scoped_unsupported_meta(self, pick):
+        ids, unsupported = pick.resolve_scoped_ids(["p/a?b"], ["p/ab"])
+        assert unsupported is True and ids == []
+
+    def test_effective_scope_project_replaces_user(self, pick):
+        user = {"subagents": {"modelScope": {"enforce": True, "allow": ["p/*"]}}}
+        project = {"subagents": {"modelScope": {"enforce": True, "allow": ["q/*"]}}}
+        scope, source = pick.effective_scope(user, project)
+        assert scope == {"enforce": True, "allow": ["q/*"]}
+        assert source == "project"
+
+    def test_effective_scope_falls_back_to_user(self, pick):
+        user = {"subagents": {"modelScope": {"enforce": True, "allow": ["p/*"]}}}
+        scope, source = pick.effective_scope(user, {"subagents": {}})
+        assert scope == {"enforce": True, "allow": ["p/*"]}
+        assert source == "user"
+
+    def test_effective_scope_absent(self, pick):
+        assert pick.effective_scope({}, None) == (None, "(unenforced)")

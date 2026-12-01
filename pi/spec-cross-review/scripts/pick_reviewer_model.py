@@ -97,3 +97,62 @@ def glob_match_scoped(pattern: str, text: str) -> bool:
 def has_unsupported_minimatch_meta(pattern: str) -> bool:
     """True when a pattern uses minimatch syntax this script does not reimplement."""
     return _MINIMATCH_META.search(pattern) is not None
+
+
+RESERVED_SCOPED = "scoped"
+RESERVED_INHERIT = "inherit"
+
+
+def expand_allow(patterns: list[str], parent_model: str, scoped_ids: list[str]) -> list[str]:
+    """Expand reserved literals exactly like pi-subagents (model-scope.js:61-69).
+
+    An absent parent model leaves the literal in place so the caller can fail
+    closed instead of guessing.
+    """
+    expanded: list[str] = []
+    for pattern in patterns:
+        if pattern == RESERVED_SCOPED:
+            if scoped_ids:
+                expanded.extend(scoped_ids)
+            elif parent_model:
+                expanded.append(parent_model)
+            else:
+                expanded.append(pattern)
+        elif pattern == RESERVED_INHERIT:
+            expanded.append(parent_model if parent_model else pattern)
+        else:
+            expanded.append(pattern)
+    return expanded
+
+
+def resolve_scoped_ids(
+    enabled_models: list[str], registry_ids: list[str]
+) -> tuple[list[str], bool]:
+    """Rebuild the session scoped-model set from `enabledModels` patterns.
+
+    Returns `(ids, unsupported)`; `unsupported` is True when any pattern uses
+    minimatch syntax this script does not reimplement, so the caller fails closed.
+    """
+    matched: list[str] = []
+    for raw in enabled_models:
+        head, sep, tail = raw.rpartition(":")
+        pattern = head if sep and tail in THINKING_LEVELS else raw
+        if has_unsupported_minimatch_meta(pattern):
+            return [], True
+        qualified = "/" in pattern
+        for full_id in registry_ids:
+            target = full_id if qualified else full_id.partition("/")[2]
+            if glob_match_scoped(pattern, target) and full_id not in matched:
+                matched.append(full_id)
+    return matched, False
+
+
+def effective_scope(user_settings: dict, project_settings: dict | None) -> tuple[dict | None, str]:
+    """Pick the effective `subagents.modelScope`; project replaces user wholesale."""
+    project_scope = (project_settings or {}).get("subagents", {}).get("modelScope")
+    if isinstance(project_scope, dict):
+        return project_scope, "project"
+    user_scope = user_settings.get("subagents", {}).get("modelScope")
+    if isinstance(user_scope, dict):
+        return user_scope, "user"
+    return None, "(unenforced)"
