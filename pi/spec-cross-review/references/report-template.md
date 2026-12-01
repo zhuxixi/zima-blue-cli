@@ -13,7 +13,10 @@ child 结构化输出的 verbatim JSON。
 - Drafter: `<provider>/<model>`
 - Parent physical: `<provider>/<model>`（来自 `PI_SESSION_FILE`；ephemeral session 记 `(unavailable, ephemeral session)`）
 - Reviewed spec sha256: `<sha256sum <spec 绝对路径> 的输出>`
-- Mode: `cross-model (preflight verified)` | `cross-model (post-hoc same-physical)` | `degraded (same-model, user-confirmed)`
+- Dispatched model: `<provider/id>` (per-run override；未改选时记 `(agent effective)`)
+- Pick: `none` | `user-confirmed` | `auto (cost-ascending)`
+- Allow source: `<生效 settings 路径>` | `(unenforced)`
+- Mode: `cross-model (preflight verified)` | `cross-model (post-hoc same-physical)` | `degraded (same-model, user-confirmed)` | `cross-model (candidate-picked, user-confirmed)` | `cross-model (candidate-picked, auto)`
 - 时间：<ISO8601>
 
 ## 五视角核对表

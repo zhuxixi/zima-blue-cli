@@ -2,7 +2,7 @@
 
 | 情形 | 处理 |
 |---|---|
-| preflight 同构（评审者 effective model 等于起草记录的 selected/physical） | **fail-closed**：不进循环，输出部署指引；只有用户改完配置重新触发才继续 |
+| preflight 同构（评审者 effective model 等于起草记录的 selected/physical） | 进入「撞车改选」分支计算候选；候选为空或取数不可证才 **fail-closed** 并输出部署指引 |
 | `spec-reviewer` 未注册 / `{action:"models"}` 无法解析 | preflight 报错，给出 package.json 注册指引，不进循环 |
 | `modelScope` 拒绝（preflight 或运行期） | 停循环，输出报错形态与当前 allow 实况，交用户处置 |
 | 草稿头缺 `Drafted:` 行 | 询问起草模型；答「未知」则停在 preflight 前（门禁无法执行），不自动降级 |
@@ -20,3 +20,11 @@
 | 显式触发落在**已收敛** / 已批准状态 | 报告已收敛，进入 ⏸ 等用户确认设计，不重开轮次 |
 | `{action:"models"}` 返回 `(unresolved)` | 视同无法判定异构，preflight fail-closed |
 | `PI_SESSION_FILE` 未设置（ephemeral session） | 报告头 physical 记 `(unavailable, ephemeral session)`，本轮跳过撞真身判定 |
+| `scoped` 集为空 | 退化为 `inherit`（= 起草者）→ 候选为空 → fail-closed + 部署指引 |
+| `Override file` 缺失（复核者无 override） | `settings-unlocatable` → fail-closed，提示先按部署前置钉模型 |
+| codemode 不可用 | `registry-unavailable` → fail-closed + 启用 codemode 指引 |
+| `enabledModels` 含不支持的 minimatch 元字符 | `scoped-pattern-unsupported` → fail-closed，交用户处置 |
+| 候选为空 | fail-closed + 现有部署指引（不自动降级、不放宽 allow） |
+| 项目级 modelScope 覆盖用户级 | 取项目级并在报告头 `Allow source` 披露；派发被拒时按下一行处置 |
+| 改选后派发仍被 `modelScope` 拒 | 停循环、回显拒绝原文（含 Allowed patterns）、**不自动换下一个候选重试** |
+| 同 id 跨 provider | 判为同模型，排除出候选 |

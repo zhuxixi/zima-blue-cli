@@ -332,6 +332,9 @@ class TestReportTemplate:
             "当前状态",
             "Open findings",
             "已拒绝裁定",
+            "Dispatched model:",
+            "Pick:",
+            "Allow source:",
         ),
     )
     def test_template_fields(self, template: str, field: str) -> None:
@@ -345,6 +348,8 @@ class TestReportTemplate:
         assert "`cross-model (preflight verified)`" in template
         assert "`cross-model (post-hoc same-physical)`" in template
         assert "`degraded (same-model, user-confirmed)`" in template
+        assert "`cross-model (candidate-picked, user-confirmed)`" in template
+        assert "`cross-model (candidate-picked, auto)`" in template
 
     def test_template_has_verbatim_json_appendix(self, template: str) -> None:
         assert "verbatim" in template
@@ -386,10 +391,29 @@ class TestEdgeCaseCoverage:
             "复核零发现",
             "已收敛",
             "(unresolved)",
+            "scoped",
+            "Override file",
+            "候选为空",
+            "不自动换下一个候选重试",
+            "scoped-pattern-unsupported",
         ),
     )
     def test_edge_case_documented(self, edge: str, marker: str) -> None:
         assert marker in edge, marker
+
+
+class TestDispatchModelContract:
+    """A8: the picked model is pinned per run and never re-picked mid-loop."""
+
+    @pytest.fixture(scope="class")
+    def doc(self) -> str:
+        return _read(DISPATCH)
+
+    def test_dispatch_model_placeholder(self, doc: str) -> None:
+        assert "<DISPATCH_MODEL>" in doc
+
+    def test_no_repick_between_rounds(self, doc: str) -> None:
+        assert "不得轮间重挑" in doc
 
 
 class TestFlowStep4:
