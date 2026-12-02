@@ -31,6 +31,7 @@
 - 发现编号：R<ROUND_K>-G<n>（真缺口）/ R<ROUND_K>-D<n>（细化）/ R<ROUND_K>-P<n>（核对通过，可省）。
 - 每条发现写清：为什么是问题、建议修订、若不复核会在实现阶段付出什么代价。
 - 只返回结构化报告，不写文件、不派下级、不发评论。
+- 改选选定后，每轮派发必须**显式**传同一个 `model`，**不得轮间重挑**（复核者身份稳定）。
 ```
 
 ## 注入变量（父负责渲染）
@@ -44,6 +45,7 @@
 | `<EXPECTED_SHA256>` | 父侧 `sha256sum <SPEC_ABS_PATH>` 的输出 |
 | `<PREV_OPEN_FINDINGS>` | state 的 Open findings（待复核修订效果）+ 已拒绝裁定清单（编号 + 一句话证据 + 轮次）；第 1 轮填「无」 |
 | `<CHECKLIST_CONTENT>` | `references/checklist.md` 全文（父读盘后原样注入） |
+| `<DISPATCH_MODEL>` | 撞车改选选定的 `provider/id`（未改选时为空，沿用 agent effective model） |
 
 ## outputSchema（父在派发时传入）
 

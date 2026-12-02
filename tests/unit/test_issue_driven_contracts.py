@@ -121,11 +121,10 @@ def assert_precedence_clause(text: str) -> None:
     for fragment in (
         "唯一权威",
         "`pi/spec-cross-review/SKILL.md`",
-        ":16",
-        ":62",
-        ":64",
-        ":86",
-        "edge-cases.md:19",
+        "导语段",
+        "## 每轮编排",
+        "## 收敛与轮次上限",
+        "显式触发落在",
         "进度提示",
     ):
         if fragment not in text:
@@ -217,7 +216,7 @@ class TestGateRules:
             assert_failure_branches(mutated)
 
     def test_mutation_dropping_precedence_scope_breaks_assertion(self, flow: str) -> None:
-        mutated = flow.replace("edge-cases.md:19", "")
+        mutated = flow.replace("显式触发落在", "")
         with pytest.raises(AssertionError):
             assert_precedence_clause(mutated)
 
@@ -278,7 +277,7 @@ class TestStepWiring:
         )
 
     def test_precedence_citations_are_anchored_by_content(self, texts: dict[str, str]) -> None:
-        assert "人只在收敛后的 ⏸ 出现" in texts["spec-cross-review/SKILL.md"]
+        assert "preflight 处有一次候选确认停点" in texts["spec-cross-review/SKILL.md"]
         assert "进入 ⏸ 等用户" in texts["spec-cross-review/references/edge-cases.md"]
 
     def test_mutation_stripping_step9_pause_breaks_assertion(self, texts: dict[str, str]) -> None:

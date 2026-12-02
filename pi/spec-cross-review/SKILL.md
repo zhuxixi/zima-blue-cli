@@ -2,8 +2,9 @@
 name: spec-cross-review
 description: |
   对 github-issue-driven 步 4 产出的 spec / 根因报告草稿做交叉复核：草稿落盘后自动进入，
-  preflight 校验复核者模型与起草者异构（fail-closed），派发 fresh-context 的
-  spec-reviewer subagent 逐轮复核，起草者逐条修订，全自动循环至收敛（无真缺口）或轮次上限。
+  preflight 校验异构；撞车时按撞车改选分支处理，取数不可证或候选为空才 fail-closed，
+  派发 fresh-context 的 spec-reviewer subagent 逐轮复核，起草者逐条修订，全自动循环至收敛
+  （无真缺口）或轮次上限；撞车且未开启自动改选时 preflight 处有一次候选确认停点。
 
   Use when: 步 4 草稿完成自动进入；或显式触发做 state 重建 / 中断恢复 / 显式降级复核。
 
@@ -13,8 +14,8 @@ description: |
 # Spec Cross Review
 
 步 4 的内嵌复核环节：复核者是 fresh-context 的 `spec-reviewer` subagent，父 session（起草者）
-逐轮编排并统一写留痕。循环全自动跑到收敛，人只在收敛后的 ⏸ 出现。本 skill 只审设计文档，
-不碰代码 CR（步 8/9 原样）。
+逐轮编排并统一写留痕。异构配置下循环全自动跑到收敛；撞车且未开启自动改选时，
+preflight 处有一次候选确认停点。本 skill 只审设计文档，不碰代码 CR（步 8/9 原样）。
 
 ## 触发与前置
 
@@ -33,18 +34,72 @@ description: |
 
 1. 读草稿头 `Drafted:` / 最近一条 `Revised:` → 起草模型（selected + physical）。
 2. 调 `subagent({action:"models", agent:"spec-reviewer"})` → 评审者 effective model / source /
-   override file / current session model。
-3. **fail-closed**：评审者 effective model 与起草记录的 selected / physical 任一相等 →
-   不进循环，输出部署指引（见「部署前置」），等用户处理后重新触发。不自动降级。
-   评审者 effective model 为 `(unresolved)` / 空，或起草记录缺失 → 视同无法证明异构，
-   同样 fail-closed。
-4. 异构 → 输出一行 preflight 结论（起草模型 / 评审模型 / 异构确认 / 轮次上限 4 /
-   每轮 1 个 fresh-context child），进入循环。
-5. 事后审计：每轮报告头记录 child run 的 `model`（来自 run 产物）与主会话该轮 physical
+   override file / current session model。**该查询不返回可用模型集合**，候选取数见「撞车改选」。
+3. 异构判定：effective model 与 selected / physical 均不相等 → 异构，直接进入循环
+   （`Mode: cross-model (preflight verified)`），**不做候选取数**。相等 → 进第 4 步。
+   effective model 为 `(unresolved)` / 空，或起草记录缺失 → 视同无法证明异构，**fail-closed**。
+4. 撞车 → 按「撞车改选」小节计算候选。
+5. 候选 `status=ok`：A 档列候选等一行确认；B 档自动取排序第一并披露。
+   `status=empty` / `unprovable` → **fail-closed**，输出部署指引（见「部署前置」）。
+6. 选定后每轮派发**显式**传同一个 `model`，不得轮间重挑。
+7. 事后审计：每轮报告头记录 child run 的 `model`（来自 run 产物）与主会话该轮 physical
    （`PI_SESSION_FILE` JSONL 最后一条 assistant message 的 `model`）。撞真身则 `Mode` 记
-   `cross-model (post-hoc same-physical)`，该轮按降级轮对待。`PI_SESSION_FILE` 在 ephemeral
-   session 下可能未设置；读不到时报告头 physical 记 `(unavailable, ephemeral session)`，
-   本轮跳过撞真身判定并在报告头注明。
+   `cross-model (post-hoc same-physical)`，该轮按降级轮对待。`PI_SESSION_FILE` 读不到时
+   报告头 physical 记 `(unavailable, ephemeral session)`，本轮跳过撞真身判定并注明。
+
+## 撞车改选（候选计算与披露）
+
+撞车时不再只报错，而是从**生效 allow 集合内**确定性地算出候选。计算交给 skill 自带的
+确定性脚本 `scripts/pick_reviewer_model.py`，本节只负责取数、调用与披露。
+
+### 取数（两步，缺一不可）
+
+1. **registry**：用 codemode 的 `models.getAvailableOfType("chat")` 取 **live registry** 全量，
+   把结果数组写到 `<issue 目录>/research/registry-snapshot.json`（父是唯一写者）。
+   **只有这条路径带 `thinkingLevelMap`**，能机检 `max` 档；`{action:"models"}`（不带 agent）
+   虽也列 registry 但会截断且无 thinking 信息，**不得用作候选数据源**。
+   磁盘模型快照文件同样**不得用作数据源**——它可与 live registry 分叉。
+   codemode 不可用 → `registry-unavailable` → fail-closed，并提示启用 codemode。
+2. **allow**：读 `{action:"models", agent:"spec-reviewer"}` 返回的 `Override file` 路径指向的
+   settings 文件；若目标仓存在项目级 `.pi/settings.json` 且含 `subagents.modelScope`，
+   项目级**整块替换**用户级。该字段缺失（复核者无 override）→ `settings-unlocatable` → fail-closed。
+
+### 调用
+
+```bash
+python3 <skill 目录>/scripts/pick_reviewer_model.py \
+  --registry <issue 目录>/research/registry-snapshot.json \
+  --settings <Override file 路径> \
+  [--project-settings <repo>/.pi/settings.json] \
+  --drafter-selected <provider>/<model> --drafter-physical <provider>/<model> \
+  --parent-model <provider>/<model> [--limit 3]
+```
+
+stdout 恰一个 JSON object：`status`（`ok` / `empty` / `unprovable`）、`reason`、`allowSource`、
+`allowEffective`、`scopedIds`、`candidates`、`excluded`。父按 `status` 分支，不按退出码分支。
+
+### 过滤链（脚本内固化，不得在文档侧另立口径）
+
+registry 可解析 → allow 展开后命中（`scoped` / `inherit` 按 pi 语义展开）→ provider 与起草者不同
+**且** model id 不同（归一化后比较，同 id 跨渠道判为同模型）→ `thinkingLevelMap.max` 存在
+→ **成本升序**（`cost.input + cost.output`，同价按 `provider/id` 字典序，成本未知排最后）取 ≤3。
+
+### A 档（默认）与 B 档（自动）
+
+- **A 档**：列出候选表（model / 单价 / 上下文 / `max`），停在一行确认，用户回复序号后继续。
+- **B 档**：自动取排序第一，输出以下披露行（逐字钉死，含 `costSum` 与单价）后**不停顿**：
+
+  [spec-cross-review] 自动改选：<provider/id>；costSum=<costSum>；costInput=<costInput>；costOutput=<costOutput>；Allow source=<allowSource>。
+
+  触发条件二选一：环境变量 `PI_SPEC_REVIEW_AUTO_PICK=1`，或本 issue `authorization.md` 的
+  `Gate: auto`。本节只**读** `Gate:`，不写不改。
+
+### 披露与失败
+
+报告头必须写 `Dispatched model` / `Pick` / `Pick cost` / `Allow source`
+（见 `references/report-template.md`）。
+改选后派发仍被 `modelScope` 拒 → 停循环、回显拒绝原文、**不自动换下一个候选重试**。
+候选计算脚本异常或输出不合契约 → 按派发失败处理：停循环 + 留痕 + 报错，不手写兜底、不静默重派。
 
 ## 每轮编排（父逐轮，至收敛或上限）
 
@@ -98,7 +153,8 @@ description: |
 
 ## 降级（同模型）
 
-- 默认无降级路径：preflight fail-closed 保证循环只在异构配置下启动。
+- 默认无降级路径：preflight fail-closed 保证循环只在异构配置下启动。候选改选**不是降级**——
+  改选后仍是异构 fresh-context 复核；降级仅指用户明确回复「降级复核」的同会话形态。
 - 用户显式要求同模型复核：停在派发前，输出定稿提示并等待：
 
   [spec-cross-review] 当前模型 <provider>/<model> 与起草/修订记录相同（记录：<provider>/<model>）。
@@ -118,6 +174,9 @@ description: |
 | 派发失败 / 超时 / 结构化输出缺失或不合 schema | 停循环 + 留痕（原因写 state 与 issue 评论）+ 报错；不静默重派 |
 | hash 不匹配（child 复核不一致 / 父回收时与派发时不一致） | 停下要求对齐，不审来历不明的版本 |
 | 报告落盘失败 | 停循环、报错、不重派（防重复扣费） |
+| registry 取数不可用（codemode 未启用 / 快照缺失或不可解析） | 停循环，`registry-unavailable`，输出启用 codemode 指引，不进循环、不降级到截断路径 |
+| settings 定位不到 / 不可解析 | 停循环，`settings-unlocatable` / `settings-unreadable`，输出部署前置指引，不猜 allow |
+| 候选计算脚本异常或输出不合契约 | 按派发失败处理：停循环 + 留痕 + 报错，不手写兜底、不静默重派 |
 
 ## 留痕纪律
 
@@ -132,9 +191,11 @@ description: |
 
 - 轮次报告五段与模板见 `references/report-template.md`。报告头：
   `Round k` / `Reviewer: spec-reviewer (<effective-model>) (selected) · <run-model> (physical from run artifact) (fresh context)` /
-  `Drafter:` / `Reviewed spec sha256:` / `Mode:` / 时间戳。
+  `Drafter:` / `Parent physical:` / `Reviewed spec sha256:` / `Dispatched model:` / `Pick:` /
+  `Pick cost:` / `Allow source:` / `Mode:` / 时间戳。
   `Mode:` 取值：`cross-model (preflight verified)` / `cross-model (post-hoc same-physical)` /
-  `degraded (same-model, user-confirmed)`。
+  `degraded (same-model, user-confirmed)` / `cross-model (candidate-picked, user-confirmed)` /
+  `cross-model (candidate-picked, auto)`。
 - sha256 口径：`sha256sum <spec 绝对路径>`（字节流原样）；哈希只记在轮次文件与 state，
   不写回被计算的文件自身。
 - issue 评论：每轮一条（复核者模型、轮次、真缺口/细化计数、报告路径），收敛时追加汇总。
@@ -148,8 +209,10 @@ description: |
 3. 父是唯一起草者与唯一写者，存在「弱化不利发现」的动机风险——缓解：报告末尾附
    verbatim JSON，正文与原文可对账。
 4. run 产物的模型字段是证据链，其保留期与清理策略未核实。
-5. 全自动循环无人值守：成本在 preflight 行一次性告知 + 每轮进度行；不设中途停点是与
-   用户明确确认的选择。
+5. 全自动循环无人值守的成本披露按路径区分：异构快路径不改选、不输出候选成本行；A 档在
+   候选确认停点的候选表内披露单价；B 档在自动改选披露行内载明 `costSum` 与单价；
+   每轮进度行保持不变。B 档不停顿由自动档触发条件（`PI_SPEC_REVIEW_AUTO_PICK` /
+   `Gate: auto`）显式开启，是与用户明确确认的选择。
 6. 契约测试只锁文档契约；语义质量与真实可用性由 U1/U2 试点兜底。
 
 ## 部署前置
@@ -161,13 +224,18 @@ description: |
    `"agentOverrides": {"spec-reviewer": {"model": "<provider>/<model>"}}`——选一个与常用
    起草模型异构的模型。
 3. **复核者模型必须支持 `max` 思考档**：profile 的 `thinking: max` 是硬要求；所选模型的
-   thinkingLevelMap 若不含 `max`，派发会在 child 启动前失败。可选加固：
-   `subagents.modelScope.agents.spec-reviewer.allow` 钉同一模型，防派发时误传或被显式降级。
+   `thinkingLevelMap` 若不含 `max`，会被静默钳到低档而非报错——复核质量静默下降，
+   故候选必须机检 `max`。可选加固：`subagents.modelScope.agents.spec-reviewer.allow` 钉同一模型。
 4. 核实生效：再次 `subagent({action:"models", agent:"spec-reviewer"})`，同时确认 Effective
    model 与起草模型不同、Thinking 为 `max`。
 5. 「未注册 / 无法解析」排查：profile 随包经 `package.json` 的 `pi.subagents.agents` 注册
    （`./pi/agents`）。未注册通常是 pi-subagents 版本过旧（需 ≥0.76）或包安装过期——
    重新安装 / 升级包后重试 `{action:"models"}`。
+6. **候选为空**：按本节配置 allow / `enabledModels` 后重新触发（改 allow 即改候选池）；
+   不自动降级、不放宽 allow。
+7. **取数依赖 codemode**（opt-in 工具）：需 `defaultTools` 含 `+codemode`（见 pi
+   `docs/cli.md`「Enable codemode」）；未启用则每次撞车都返回 `registry-unavailable` 且
+   fail-closed。
 
 ## 边界情况
 
