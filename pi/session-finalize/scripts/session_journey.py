@@ -12,12 +12,14 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 MAX_TEXT = 120
 MAX_STAGES = 8
 MAX_FILES = 5
+DEFAULT_IDLE_THRESHOLD = 600
 WRITE_TOOLS = frozenset({"write", "edit"})
 
 
@@ -92,6 +94,114 @@ def select_active_branch(records: list[dict]) -> tuple[list[dict], bool]:
             return list(records), True
         current = parent
     return [record for record in records if record.get("id") in wanted], False
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """Parse a session entry timestamp (ISO 8601, normally UTC with a ``Z`` suffix).
+
+    Returns an aware datetime; naive strings are treated as UTC. Anything that is
+    not a non-empty string, or does not parse, returns ``None``. The trailing
+    ``Z`` is rewritten by hand because ``datetime.fromisoformat`` only accepts it
+    from Python 3.11 while the repo supports 3.10.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def humanize_seconds(seconds: int) -> str:
+    """Format whole seconds as ``4h50m26s`` / ``48m57s`` / ``1m05s`` / ``5s`` / ``0s``."""
+    total = max(int(seconds), 0)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def activity_events(records: Iterable[dict]) -> list[datetime]:
+    """Timestamps of ``type == "message"`` entries, sorted ascending.
+
+    Only message entries count as activity: ``custom`` / ``session_info`` and
+    friends are written by extensions on their own schedule and must not split
+    idle gaps.
+    """
+    events = []
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        parsed = parse_timestamp(record.get("timestamp"))
+        if parsed is not None:
+            events.append(parsed)
+    events.sort()
+    return events
+
+
+def user_message_bounds(records: Iterable[dict]) -> tuple[str, str]:
+    """Raw ``first_user_ts`` / ``last_user_ts`` strings; ``("", "")`` when absent."""
+    first = ""
+    last = ""
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        raw = record.get("timestamp")
+        if not isinstance(raw, str) or parse_timestamp(raw) is None:
+            continue
+        if not first:
+            first = raw
+        last = raw
+    return first, last
+
+
+def compute_time_stats(records: list[dict], idle_threshold: int) -> dict:
+    """Wall-clock span, active time and idle diagnostics for a record list.
+
+    ``first_ts`` / ``last_ts`` keep their original meaning: the first and last
+    record in file order that carries a timestamp, as raw strings. ``duration``
+    spans every parseable timestamp. ``active`` sums only the gaps between
+    consecutive message entries that are ``<= idle_threshold``; larger gaps count
+    as idle for their whole length.
+    """
+    raw_stamps = [str(record["timestamp"]) for record in records if record.get("timestamp")]
+    parsed_all = [
+        parsed for parsed in (parse_timestamp(raw) for raw in raw_stamps) if parsed is not None
+    ]
+    unparsed = len(raw_stamps) - len(parsed_all)
+    duration = int((max(parsed_all) - min(parsed_all)).total_seconds()) if parsed_all else 0
+    events = activity_events(records)
+    gaps = [(events[i + 1] - events[i]).total_seconds() for i in range(len(events) - 1)]
+    active = int(sum(gap for gap in gaps if gap <= idle_threshold))
+    max_gap = int(max(gaps)) if gaps else 0
+    first_user_ts, last_user_ts = user_message_bounds(records)
+    return {
+        "first_ts": raw_stamps[0] if raw_stamps else "",
+        "last_ts": raw_stamps[-1] if raw_stamps else "",
+        "duration_seconds": duration,
+        "duration_human": humanize_seconds(duration),
+        "active_seconds": active,
+        "active_human": humanize_seconds(active),
+        "max_gap_seconds": max_gap,
+        "max_gap_human": humanize_seconds(max_gap),
+        "activity_events": len(events),
+        "unparsed_timestamps": unparsed,
+        "idle_threshold_seconds": idle_threshold,
+        "first_user_ts": first_user_ts,
+        "last_user_ts": last_user_ts,
+    }
 
 
 def _truncate(value: str, limit: int = MAX_TEXT) -> str:

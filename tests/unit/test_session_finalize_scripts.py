@@ -10,7 +10,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = _REPO_ROOT / "pi" / "session-finalize" / "scripts" / "session_journey.py"
@@ -262,3 +265,112 @@ def test_main_exit_codes_and_json(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["meta"]["user_turns"] == 1
     assert payload["stages"][0]["user_request"] == "hello"
+
+
+def test_parse_timestamp_accepts_z_naive_and_rejects_garbage():
+    utc = timezone.utc
+    assert journey.parse_timestamp("2026-11-27T00:17:36.680Z") == datetime(
+        2026, 11, 27, 0, 17, 36, 680000, tzinfo=utc
+    )
+    assert journey.parse_timestamp("2026-11-27T00:17:36") == datetime(
+        2026, 11, 27, 0, 17, 36, tzinfo=utc
+    )
+    assert journey.parse_timestamp(123) is None
+    assert journey.parse_timestamp("garbage") is None
+    assert journey.parse_timestamp("") is None
+
+
+@pytest.mark.parametrize(
+    "seconds, expected",
+    [
+        (0, "0s"),
+        (5, "5s"),
+        (65, "1m05s"),
+        (3600, "1h00m00s"),
+        (17426, "4h50m26s"),
+        (2937, "48m57s"),
+        (-3, "0s"),
+    ],
+)
+def test_humanize_seconds_format_rules(seconds, expected):
+    assert journey.humanize_seconds(seconds) == expected
+
+
+def _entry(rid, entry_type, ts, **extra):
+    record = {"id": rid, "type": entry_type, "timestamp": ts}
+    record.update(extra)
+    return record
+
+
+def test_compute_time_stats_wall_active_user_bounds_and_custom_excluded():
+    t0 = "2026-11-27T00:00:00Z"
+    records = [
+        _entry("m0", "model_change", t0),
+        _message("u1", "user", "start", ts="2026-11-27T00:00:04Z"),
+        _message("a1", "assistant", "working", parent="u1", ts="2026-11-27T00:00:10Z"),
+        _message("t1", "toolResult", "", parent="a1", ts="2026-11-27T00:00:30Z"),
+        _entry("c1", "custom", "2026-11-27T00:01:40Z", customType="auto-rename-state"),
+        _message("u2", "user", "back", ts="2026-11-27T01:00:00Z"),
+        _message("a2", "assistant", "done", parent="u2", ts="2026-11-27T01:00:10Z"),
+    ]
+    stats = journey.compute_time_stats(records, 600)
+    assert stats["first_ts"] == t0
+    assert stats["last_ts"] == "2026-11-27T01:00:10Z"
+    assert stats["duration_seconds"] == 3610
+    assert stats["duration_human"] == "1h00m10s"
+    # gaps between message events: 6 + 20 (active), 3570 (idle), 10 (active)
+    assert stats["active_seconds"] == 36
+    assert stats["active_human"] == "36s"
+    assert stats["max_gap_seconds"] == 3570
+    assert stats["max_gap_human"] == "59m30s"
+    assert stats["activity_events"] == 5
+    assert stats["unparsed_timestamps"] == 0
+    assert stats["idle_threshold_seconds"] == 600
+    assert stats["first_user_ts"] == "2026-11-27T00:00:04Z"
+    assert stats["last_user_ts"] == "2026-11-27T01:00:00Z"
+
+
+def test_compute_time_stats_threshold_boundary():
+    at_threshold = [
+        _message("u1", "user", "a", ts="2026-01-01T00:00:00Z"),
+        _message("a1", "assistant", "b", parent="u1", ts="2026-01-01T00:10:00Z"),
+    ]
+    assert journey.compute_time_stats(at_threshold, 600)["active_seconds"] == 600
+    over_threshold = [
+        _message("u1", "user", "a", ts="2026-01-01T00:00:00Z"),
+        _message("a1", "assistant", "b", parent="u1", ts="2026-01-01T00:10:01Z"),
+    ]
+    assert journey.compute_time_stats(over_threshold, 600)["active_seconds"] == 0
+
+
+def test_compute_time_stats_single_message_and_empty():
+    single = [_message("u1", "user", "only", ts="2026-01-01T00:00:00Z")]
+    stats = journey.compute_time_stats(single, 600)
+    assert stats["duration_seconds"] == 0
+    assert stats["duration_human"] == "0s"
+    assert stats["active_seconds"] == 0
+    assert stats["max_gap_seconds"] == 0
+    assert stats["activity_events"] == 1
+    assert stats["first_user_ts"] == stats["last_user_ts"] == "2026-01-01T00:00:00Z"
+
+    empty = journey.compute_time_stats([], 600)
+    assert empty["first_ts"] == ""
+    assert empty["last_ts"] == ""
+    assert empty["duration_seconds"] == 0
+    assert empty["activity_events"] == 0
+    assert empty["first_user_ts"] == ""
+    assert empty["last_user_ts"] == ""
+
+
+def test_compute_time_stats_cross_day_and_unparseable_counted():
+    records = [
+        _message("u1", "user", "before midnight", ts="2026-01-01T23:59:00Z"),
+        _message("x1", "assistant", "", ts="not-a-date"),
+        _message("x2", "assistant", "", ts=123),
+        _message("a1", "assistant", "after midnight", ts="2026-01-02T00:01:00Z"),
+    ]
+    stats = journey.compute_time_stats(records, 600)
+    assert stats["duration_seconds"] == 120
+    assert stats["active_seconds"] == 120
+    assert stats["activity_events"] == 2
+    assert stats["unparsed_timestamps"] == 2
