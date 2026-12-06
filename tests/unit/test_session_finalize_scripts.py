@@ -407,3 +407,117 @@ def test_display_timestamp_tolerates_unparseable():
     assert journey.display_timestamp("a", cst) == "a"
     assert journey.display_timestamp("", cst) == ""
     assert journey.display_timestamp("2026-11-27T00:17:36Z", cst) == "2026-11-27 08:17:36+0800"
+
+
+def _write_session(path, records):
+    path.write_text(
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_render_markdown_first_line_uses_human_durations_and_display():
+    stage = journey.Stage(index=1, user_text="x", turns=(journey.Turn("user", "", "x"),))
+    meta = {
+        "user_turns": 1,
+        "changed_files": 0,
+        "duration_human": "4h50m26s",
+        "active_human": "48m57s",
+        "first_ts": "2026-11-27T00:17:36.680Z",
+        "last_ts": "2026-11-27T05:08:02.833Z",
+        "first_ts_display": "2026-11-27 08:17:36+0800",
+        "last_ts_display": "2026-11-27 13:08:02+0800",
+    }
+    first_line = journey.render_markdown([stage], meta).splitlines()[0]
+    assert "跨 4h50m26s（活跃 48m57s）" in first_line
+    assert "2026-11-27 08:17:36+0800 → 2026-11-27 13:08:02+0800" in first_line
+
+
+def test_render_markdown_accepts_legacy_meta():
+    stage = journey.Stage(index=1, user_text="x", turns=(journey.Turn("user", "", "x"),))
+    meta = {"user_turns": 1, "first_ts": "a", "last_ts": "b", "changed_files": 0}
+    first_line = journey.render_markdown([stage], meta).splitlines()[0]
+    assert "跨 ?（活跃 ?）" in first_line
+    assert "a → b" in first_line
+
+
+def _three_turn_session():
+    return [
+        _message("u1", "user", "hello", ts="2026-11-27T00:17:40Z"),
+        _message("a1", "assistant", "hi", parent="u1", ts="2026-11-27T00:17:50Z"),
+        _message("u2", "user", "again", parent="a1", ts="2026-11-27T01:17:50Z"),
+    ]
+
+
+def test_main_json_meta_time_fields_default_local(tmp_path, capsys):
+    path = tmp_path / "session.jsonl"
+    _write_session(path, _three_turn_session())
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    meta = json.loads(capsys.readouterr().out)["meta"]
+    assert meta["first_ts"] == "2026-11-27T00:17:40Z"
+    assert meta["last_ts"] == "2026-11-27T01:17:50Z"
+    assert meta["duration_seconds"] == 3610
+    assert meta["duration_human"] == "1h00m10s"
+    assert meta["active_seconds"] == 10
+    assert meta["active_human"] == "10s"
+    assert meta["max_gap_seconds"] == 3600
+    assert meta["activity_events"] == 3
+    assert meta["unparsed_timestamps"] == 0
+    assert meta["first_user_ts"] == "2026-11-27T00:17:40Z"
+    assert meta["last_user_ts"] == "2026-11-27T01:17:50Z"
+    assert meta["tz"] == "local"
+    assert meta["idle_threshold_seconds"] == 600
+    # local display depends on the host zone, so derive the expectation the same way
+    expected_first = journey.format_display(
+        datetime(2026, 11, 27, 0, 17, 40, tzinfo=timezone.utc), journey.resolve_tz("local")
+    )
+    assert meta["first_ts_display"] == expected_first
+    assert meta["user_turns"] == 2
+    assert meta["branch_fallback"] is False
+
+
+def test_main_tz_utc_and_idle_threshold_flags(tmp_path, capsys):
+    path = tmp_path / "session.jsonl"
+    _write_session(path, _three_turn_session())
+    assert journey.main(["--file", str(path), "--json", "--tz", "utc"]) == 0
+    meta = json.loads(capsys.readouterr().out)["meta"]
+    assert meta["first_ts_display"] == "2026-11-27 00:17:40+0000"
+    assert meta["last_ts_display"] == "2026-11-27 01:17:50+0000"
+    assert meta["tz"] == "utc"
+    assert journey.main(["--file", str(path), "--json", "--idle-threshold", "3600"]) == 0
+    meta = json.loads(capsys.readouterr().out)["meta"]
+    assert meta["active_seconds"] == 3610
+    assert meta["idle_threshold_seconds"] == 3600
+
+
+def test_main_rejects_invalid_idle_threshold_and_tz(tmp_path):
+    path = tmp_path / "session.jsonl"
+    _write_session(path, [_message("u1", "user", "hello")])
+    for argv in (
+        ["--idle-threshold", "0"],
+        ["--idle-threshold", "-5"],
+        ["--tz", "mars"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            journey.main(["--file", str(path), "--json", *argv])
+        assert exc.value.code == 2
+
+
+def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
+    path = tmp_path / "session.jsonl"
+    # Topology pinned: the LAST record's parent chain must walk through the orphan
+    # (parentId -> "missing") for select_active_branch to fall back.
+    _write_session(
+        path,
+        [
+            _message("o", "user", "orphan", parent="missing", ts="2026-11-27T00:00:00Z"),
+            _message("A", "assistant", "a", parent="o", ts="2026-11-27T00:10:00Z"),
+            _message("B", "user", "b", parent="A", ts="2026-11-27T00:20:00Z"),
+        ],
+    )
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    meta = json.loads(capsys.readouterr().out)["meta"]
+    assert meta["branch_fallback"] is True
+    assert meta["activity_events"] == 3
+    assert meta["duration_seconds"] == 1200
+    assert meta["first_ts"] == "2026-11-27T00:00:00Z"

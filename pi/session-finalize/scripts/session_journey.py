@@ -334,9 +334,13 @@ def stage_summary(stage: Stage) -> dict:
 
 
 def render_markdown(stages: list[Stage], meta: dict) -> str:
+    first_display = meta.get("first_ts_display") or meta.get("first_ts") or "?"
+    last_display = meta.get("last_ts_display") or meta.get("last_ts") or "?"
     lines = [
         f"本会话共 {meta.get('user_turns', 0)} 轮、"
-        f"{meta.get('first_ts') or '?'} → {meta.get('last_ts') or '?'}，"
+        f"跨 {meta.get('duration_human') or '?'}"
+        f"（活跃 {meta.get('active_human') or '?'}），"
+        f"{first_display} → {last_display}，"
         f"改动 {meta.get('changed_files', 0)} 个文件。"
     ]
     for stage in stages:
@@ -378,7 +382,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--file", required=True)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--max-stages", type=int, default=MAX_STAGES)
+    parser.add_argument(
+        "--idle-threshold",
+        type=int,
+        default=DEFAULT_IDLE_THRESHOLD,
+        help=(
+            "seconds; a gap between consecutive messages longer than this counts as "
+            "idle (default: %(default)s)"
+        ),
+    )
+    parser.add_argument("--tz", choices=("local", "utc"), default="local")
     args = parser.parse_args(argv)
+    if args.idle_threshold <= 0:
+        parser.error("--idle-threshold must be a positive number of seconds")
 
     path = Path(args.file).expanduser()
     records, skipped = load_records(path)
@@ -390,15 +406,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     branch, fallback = select_active_branch(records)
-    timestamps = [str(record["timestamp"]) for record in branch if record.get("timestamp")]
-    meta = {
-        "file": str(path),
-        "records": len(branch),
-        "skipped_lines": skipped,
-        "first_ts": timestamps[0] if timestamps else "",
-        "last_ts": timestamps[-1] if timestamps else "",
-        "branch_fallback": fallback,
-    }
+    tz = resolve_tz(args.tz)
+    meta = compute_time_stats(branch, args.idle_threshold)
+    meta.update(
+        {
+            "file": str(path),
+            "records": len(branch),
+            "skipped_lines": skipped,
+            "branch_fallback": fallback,
+            "tz": args.tz,
+            "first_ts_display": display_timestamp(meta["first_ts"], tz),
+            "last_ts_display": display_timestamp(meta["last_ts"], tz),
+        }
+    )
     payload = build_journey(branch, meta, args.max_stages)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
