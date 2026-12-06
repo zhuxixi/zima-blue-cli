@@ -12,7 +12,7 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -202,6 +202,26 @@ def compute_time_stats(records: list[dict], idle_threshold: int) -> dict:
         "first_user_ts": first_user_ts,
         "last_user_ts": last_user_ts,
     }
+
+
+def format_display(dt: datetime, tz: tzinfo) -> str:
+    """Render an aware datetime in ``tz`` as ``YYYY-MM-DD HH:MM:SS+HHMM``."""
+    return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S%z")
+
+
+def display_timestamp(raw: str, tz: tzinfo) -> str:
+    """Display form of a raw entry timestamp; unparseable input is returned as-is."""
+    parsed = parse_timestamp(raw)
+    if parsed is None:
+        return raw
+    return format_display(parsed, tz)
+
+
+def resolve_tz(name: str) -> tzinfo:
+    """Map the ``--tz`` choice to a tzinfo: ``utc``, or the system local zone."""
+    if name == "utc":
+        return timezone.utc
+    return datetime.now(timezone.utc).astimezone().tzinfo
 
 
 def _truncate(value: str, limit: int = MAX_TEXT) -> str:

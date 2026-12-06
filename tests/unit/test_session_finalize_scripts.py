@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -374,3 +376,34 @@ def test_compute_time_stats_cross_day_and_unparseable_counted():
     assert stats["active_seconds"] == 120
     assert stats["activity_events"] == 2
     assert stats["unparsed_timestamps"] == 2
+
+
+def test_format_display_fixed_offset_and_utc():
+    dt = datetime(2026, 11, 27, 0, 17, 36, tzinfo=timezone.utc)
+    cst = timezone(timedelta(hours=8))
+    assert journey.format_display(dt, cst) == "2026-11-27 08:17:36+0800"
+    assert journey.format_display(dt, timezone.utc) == "2026-11-27 00:17:36+0000"
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset() is POSIX-only")
+def test_resolve_tz_local_follows_tz_env(monkeypatch):
+    original = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        time.tzset()
+        local = journey.resolve_tz("local")
+        assert local.utcoffset(None) == timedelta(hours=8)
+    finally:
+        if original is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original
+        time.tzset()
+    assert journey.resolve_tz("utc") is timezone.utc
+
+
+def test_display_timestamp_tolerates_unparseable():
+    cst = timezone(timedelta(hours=8))
+    assert journey.display_timestamp("a", cst) == "a"
+    assert journey.display_timestamp("", cst) == ""
+    assert journey.display_timestamp("2026-11-27T00:17:36Z", cst) == "2026-11-27 08:17:36+0800"
