@@ -105,7 +105,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | `test_render_markdown_first_line_uses_human_durations_and_display` | 新 meta 全字段 | 首行含 `跨 4h50m26s（活跃 48m57s）` 与两个 display 字串 |
 | `test_render_markdown_accepts_legacy_meta` | 旧 meta（`first_ts="a"`, `last_ts="b"`，无新键） | 不抛异常；首行含 `a → b` 与 `跨 ?` |
 | `test_main_json_meta_time_fields_default_local` | tmp JSONL 固定时间戳；`main(["--file",p,"--json"])` | `meta.duration_seconds` 等数值正确；`meta.tz == "local"`；`idle_threshold_seconds == 600`；旧键 `first_ts` 原文不变 |
-| `test_main_tz_utc_and_idle_threshold_flags` | 同上 + `--tz utc` / `--idle-threshold 60` | display 后缀 `+0000`；`--idle-threshold 60` 下 active_seconds 变小且与手算一致 |
+| `test_main_tz_utc_and_idle_threshold_flags` | 同上 + `--tz utc` / `--idle-threshold 3600` | display 后缀 `+0000`；`--idle-threshold 3600` 下 `active_seconds == 3610`（3600s 空档被计入活跃，区别于默认阈值下的 10） |
 | `test_main_rejects_invalid_idle_threshold_and_tz` | `--idle-threshold 0` / `--idle-threshold -5` / `--tz mars` | `pytest.raises(SystemExit) as exc`，`exc.value.code == 2`（argparse 不返回值，R1-D1） |
 | `test_main_branch_fallback_stats_use_full_records` | tmp JSONL，文件顺序 `[X(root 链外, ts 最早), o(parentId="missing"), A(parentId=o), B(parentId=A)]`：由**末记录 B 的父链** B→A→o→`"missing"` 触发回退（`select_active_branch` 只在末记录父链走到缺失 id 时回退，游离在链外的孤儿不触发），`--json` | `meta.branch_fallback is True`；`activity_events == 4`；`duration_seconds == 4800`；`first_ts == X 原文`（链上统计会是 3 / 1200 / o 原文） |
 
