@@ -733,7 +733,7 @@ uv run pytest tests/unit/test_session_finalize_scripts.py -k main -q --collect-o
 uv run pytest tests/unit/test_session_finalize_contracts.py -q --collect-only | tail -1                    # A7 期望 10
 ```
 
-Expected: 7 行末尾分别含 `1 test`、`7 tests`、`4 tests`、`3 tests`、`3 tests`、`6 tests`、`10 tests`；然后不带 `--collect-only` 各跑一遍，全部 PASS。
+Expected: 7 行末尾分别含 `1 test`、`7 tests`、`4 tests`、`4 tests`、`3 tests`、`6 tests`、`10 tests`；然后不带 `--collect-only` 各跑一遍，全部 PASS。
 
 - [ ] **Step 2: 全仓回归 + lint + 格式（A8）**
 
@@ -790,7 +790,7 @@ Expected（文件在 issue 写成后又追加了记录，墙钟允许比 `4h50m2
 | A1 时间戳解析 | Task 1 | `-k parse_timestamp`（1 个） |
 | A2 `humanize_seconds` | Task 1 | `-k humanize`（7 个） |
 | A3 统计纯函数（含 `custom` 排除 / 阈值边界 / 跨日 / 不可解析 / 单条 / 空） | Task 1 | `-k time_stats`（4 个） |
-| A4 显示格式 / 时区 DST 规则 / 容错 | Task 2 | `-k "display or resolve_tz"`（3 个） |
+| A4 显示格式 / 时区 DST 规则 / 容错 | Task 2 | `-k "display or resolve_tz"`（4 个，含 render_markdown 的 display 测试，选择器重叠可接受） |
 | A5 `render_markdown` 首行 + 旧 meta 容错 | Task 3 | `-k render_markdown`（3 个，含既有 1 个） |
 | A6 CLI `--json` 新字段 / `--tz` / `--idle-threshold` / 非法值 / 分支回退 | Task 3 | `-k main`（6 个，含既有 2 个） |
 | A7 SKILL.md 模板契约 + CHANGELOG + 既有 8 个契约 | Task 4 | `tests/unit/test_session_finalize_contracts.py`（10 个） |

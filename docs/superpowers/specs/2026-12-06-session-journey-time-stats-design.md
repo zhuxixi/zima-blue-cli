@@ -109,7 +109,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | `test_main_rejects_invalid_idle_threshold_and_tz` | `--idle-threshold 0` / `--idle-threshold -5` / `--tz mars` | `pytest.raises(SystemExit) as exc`，`exc.value.code == 2`（argparse 不返回值，R1-D1） |
 | `test_main_branch_fallback_stats_use_full_records` | tmp JSONL，文件顺序 `[X(root 链外, ts 最早), o(parentId="missing"), A(parentId=o), B(parentId=A)]`：由**末记录 B 的父链** B→A→o→`"missing"` 触发回退（`select_active_branch` 只在末记录父链走到缺失 id 时回退，游离在链外的孤儿不触发），`--json` | `meta.branch_fallback is True`；`activity_events == 4`；`duration_seconds == 4800`；`first_ts == X 原文`（链上统计会是 3 / 1200 / o 原文） |
 
-**边界说明**：除 `test_resolve_tz_local_follows_tz_env` 外，所有测试不依赖机器时区（固定偏移 `timezone(timedelta(hours=8))`
+**边界说明**：除 `test_local_display_follows_tz_dst_rules` 外，所有测试不依赖机器时区（固定偏移 `timezone(timedelta(hours=8))`
 注入）；不读真实 `$PI_SESSION_FILE`（现有测试文件 docstring 纪律不变）。测试文件需新增 `import pytest`（`pytest.raises`）与 `import time`（`tzset`）。
 
 ## 4. `--json` 的 `meta` 契约（新增字段；旧键全部保留）
