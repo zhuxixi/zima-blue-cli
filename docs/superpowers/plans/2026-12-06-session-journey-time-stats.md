@@ -32,7 +32,7 @@
 **Interfaces:**
 - Produces: `DEFAULT_IDLE_THRESHOLD: int = 600`；`parse_timestamp(value: Any) -> datetime | None`；`humanize_seconds(seconds: int) -> str`；`activity_events(records: Iterable[dict]) -> list[datetime]`；`user_message_bounds(records: Iterable[dict]) -> tuple[str, str]`；`compute_time_stats(records: list[dict], idle_threshold: int) -> dict`（返回 §4 契约中除 `first_ts_display` / `last_ts_display` / `tz` 之外的 13 个键：`first_ts` / `last_ts` / `duration_seconds` / `duration_human` / `active_seconds` / `active_human` / `max_gap_seconds` / `max_gap_human` / `activity_events` / `unparsed_timestamps` / `idle_threshold_seconds` / `first_user_ts` / `last_user_ts`）。
 
-- [ ] **Step 1: 写失败测试**（追加到 `tests/unit/test_session_finalize_scripts.py` 末尾；文件顶部 import 区改为下面这样）
+- [ ] **Step 1: 写失败测试**（追加到 `tests/unit/test_session_finalize_scripts.py` 末尾；文件顶部 import 区改为下面这样——注意 `os` / `time` / `timedelta` 只有 Task 2 的测试用到，为避免 ruff F401，**Task 1 只加 `from datetime import datetime, timezone` 与 `import pytest`，Task 2 再补 `import os` / `import time` / `timedelta`**；脚本侧 Task 1 只需 `from datetime import datetime, timezone`，Task 2 因 `tzinfo` 注解再加 `tzinfo`）
 
 ```python
 from __future__ import annotations
@@ -454,8 +454,8 @@ def test_main_json_meta_time_fields_default_local(tmp_path, capsys):
     meta = json.loads(capsys.readouterr().out)["meta"]
     assert meta["first_ts"] == "2026-11-27T00:17:40Z"
     assert meta["last_ts"] == "2026-11-27T01:17:50Z"
-    assert meta["duration_seconds"] == 3600
-    assert meta["duration_human"] == "1h00m00s"
+    assert meta["duration_seconds"] == 3610
+    assert meta["duration_human"] == "1h00m10s"
     assert meta["active_seconds"] == 10
     assert meta["active_human"] == "10s"
     assert meta["max_gap_seconds"] == 3600
@@ -602,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd $WT && uv run pytest tests/unit/test_session_finalize_scripts.py -q`
-Expected: PASS（28 + 6 = 34 passed）
+Expected: PASS（31 + 6 = 37 passed）
 
 - [ ] **Step 5: Commit**
 
