@@ -668,7 +668,7 @@ Expected: FAIL（新增 2 个：`AssertionError` / `IndexError: substring not fo
 - 可选参数：`--idle-threshold <秒>`（默认 600）、`--tz local|utc`（默认 `local`，按运行脚本那台机器的时区显示）。
 ```
 
-`CHANGELOG.md` 的 `## [Unreleased]` 段末尾（`## [0.9.0] - 2026-09-20` 之前）新增：
+`CHANGELOG.md` 的 `## [Unreleased]` 段末尾（紧接 `## [0.8.2] - 2026-09-04` 之前；注意本文件 `[Unreleased]` 排在 `[0.9.0]` 之后）新增：
 
 ```markdown
 ### Fixes
@@ -682,7 +682,7 @@ Expected: FAIL（新增 2 个：`AssertionError` / `IndexError: substring not fo
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd $WT && uv run pytest tests/unit/test_session_finalize_contracts.py tests/unit/test_session_finalize_scripts.py -q`
-Expected: PASS（10 + 34 = 44 passed；`test_no_hardcoded_models_or_machine_paths` 仍绿——新增文本不含 banned 字面量）
+Expected: PASS（10 + 37 = 47 passed；`test_no_hardcoded_models_or_machine_paths` 仍绿——新增文本不含 banned 字面量）
 
 - [ ] **Step 5: Commit**
 
