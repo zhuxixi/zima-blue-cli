@@ -3,6 +3,7 @@
 Drafted: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T17:06:00+08:00
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T17:26:00+08:00（R1 修订：G1、D1–D5 全部接受）
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T17:34:00+08:00（R2 收敛轮修订：D1、D2 全部接受）
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T18:19:30+08:00（实现期按终审 CR 调整：D8 local 由固定偏移改为逐时间点 astimezone(None) 以修正 DST 跨越；§3.3 回退测试拓扑加链外记录 X 使断言能区分全量/链上统计）
 
 仓：`zhuxixi/zima-blue-cli`（HEAD `4ecc51d`，main）· 路由：bug → systematic-debugging · 调研：`research/01–03`
 
@@ -56,7 +57,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | D5 | **时间戳解析**：`str` 且非空 → 末尾 `Z` 替换为 `+00:00` 后 `datetime.fromisoformat`；成功且 naive → 视为 UTC；非 `str` / 空 / 解析失败 → `None`，该记录不参与统计并计入 `unparsed_timestamps`（仅统计 timestamp 字段非空却解析失败的记录） | `requires-python >= 3.10`，CI 含 3.10：`fromisoformat` 直接吃 `Z` 要 3.11+（`research/01` §3）；容错与 `render_markdown` 现有哨兵测试一致 |
 | D6 | `humanize_seconds(seconds) -> str`：`h = s//3600, m = (s%3600)//60, sec = s%60`；有 h → `f"{h}h{m:02d}m{sec:02d}s"`；无 h 有 m → `f"{m}m{sec:02d}s"`；否则 `f"{sec}s"`；负数钳到 0 | 确定性、可单测；`4h50m26s` / `48m57s` / `1m05s` / `5s` / `0s` |
 | D7 | **显示格式** `format_display(dt, tzinfo)` = `dt.astimezone(tzinfo).strftime("%Y-%m-%d %H:%M:%S%z")`，例 `2026-11-27 08:17:36+0800`；作为独立字段 `first_ts_display` / `last_ts_display` 输出，不覆盖 `first_ts` / `last_ts` | 带偏移量，读者一眼知道时区；去掉毫秒利于人读；机器字段不动 |
-| D8 | `resolve_tz(name)`：`"utc"` → `timezone.utc`；`"local"` → `datetime.now(timezone.utc).astimezone().tzinfo`（系统本地） | 仓内 10 处本地时间均用无参 `astimezone()`（`research/03` §1），全仓无 `zoneinfo`；不支持命名时区（非目标） |
+| D8 | **resolve_tz(name)**：`"utc"` → `timezone.utc`；`"local"` → `None`，`format_display` 对 `None` 调 `dt.astimezone(None)`（逐时间点按系统本地规则转换，含 DST；不取"现在"的固定偏移） | 仓内 10 处本地时间用无参 `astimezone()`（`research/03` §1）；固定偏移在 DST 时区跨切换点会错 1 小时（终审 R-F1）；不支持命名时区（非目标） |
 | D9 | **CLI**：`--idle-threshold <int>`（秒，默认 600，`≤ 0` → `parser.error`）；`--tz {local,utc}`（argparse `choices`，默认 `local`）。两者非法时 argparse 以 **`SystemExit(2)`** 退出（不是返回值），`main` 不捕获，进程退出码 2。`--file` / `--json` / `--max-stages` 不变 | issue 期望 2/4；沿用 `pi/*/scripts/*.py` 的 stdlib argparse 约定；R1-D1 实测 `parser.error` / `choices` 均抛 `SystemExit(2)` |
 | D10 | **渲染首行**（`render_markdown` 文本模式 与 SKILL.md 模板同步）：`本会话共 <N> 轮、跨 <duration_human>（活跃 <active_human>），<first_ts_display> → <last_ts_display>，改动 <M> 个文件。` 缺字段回退：`duration_human`→`?`、`active_human`→`?`、`*_display`→对应原文 `first_ts` / `last_ts`→`?` | 模板与脚本输出同一形态，模型照抄即可；回退保证旧 meta（含哨兵 `"a"`/`"b"`）不抛异常 |
 | D11 | **SKILL.md 第 1 段纪律**新增三条：① 时长与时间直接取 `meta.duration_human` / `meta.active_human` / `meta.first_ts_display` / `meta.last_ts_display`，**不要**用 `first_ts` / `last_ts` 自行相减或换算（它们是 UTC 原文，仅供对账）；② 「活跃」口径 = 相邻消息记录间隔 ≤ 600 秒计活跃、超过的整段计空闲，`--idle-threshold` 可调，墙钟跨度包含空闲；③ 可选参数 `--idle-threshold <秒>`、`--tz local|utc`（默认 `local`） | 把口径写进编排文档，模型不再自造定义 |
@@ -76,9 +77,9 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | `user_message_bounds` | `(records: Iterable[dict]) -> tuple[str, str]` | 记录 → (`first_user_ts`, `last_user_ts`) 原文；无用户消息 → `("", "")` | 无 |
 | `compute_time_stats` | `(records: list[dict], idle_threshold: int) -> dict` | 活动分支记录 + 阈值 → §4 的 `duration_*` / `active_*` / `max_gap_*` / `activity_events` / `unparsed_timestamps` / `first_user_ts` / `last_user_ts` / `first_ts` / `last_ts` | 无 |
 | `humanize_seconds` | `(seconds: int) -> str` | 整数秒 → D6 字串 | 无 |
-| `format_display` | `(dt: datetime, tzinfo: tzinfo) -> str` | aware datetime + 目标时区 → D7 字串 | 无 |
-| `display_timestamp` | `(raw: str, tzinfo: tzinfo) -> str` | 原文 → 显示字串；解析失败 / 空 → **原样返回** | 无 |
-| `resolve_tz` | `(name: str) -> tzinfo` | `"local"` / `"utc"` → tzinfo | 仅读系统时钟取本地时区（D8） |
+| `format_display` | `(dt: datetime, tz: tzinfo \| None) -> str` | aware datetime + 目标时区 → D7 字串 | 无 |
+| `display_timestamp` | `(raw: str, tz: tzinfo \| None) -> str` | 原文 → 显示字串；解析失败 / 空 → **原样返回** | 无 |
+| `resolve_tz` | `(name: str) -> tzinfo \| None` | `"local"` / `"utc"` → tzinfo | 无（`"local"` 返回 `None` 哨兵） |
 
 ### 3.2 修改点
 
@@ -99,14 +100,14 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | `test_compute_time_stats_single_message_and_empty` | 单条 user；空列表 | 单条：duration 0、active 0、max_gap 0、events 1、first==last；空：全 0 / `""` |
 | `test_compute_time_stats_cross_day_and_unparseable_counted` | 跨午夜两条 + `"not-a-date"` + `123` 两条 message | 跨日 duration 正确；`unparsed_timestamps == 2`；不抛异常；这两条不进 activity_events |
 | `test_format_display_fixed_offset_and_utc` | `datetime(2026,11,27,0,17,36,tzinfo=utc)` | `timezone(timedelta(hours=8))` → `2026-11-27 08:17:36+0800`；`utc` → `2026-11-27 00:17:36+0000` |
-| `test_resolve_tz_local_follows_tz_env` | `monkeypatch.setenv("TZ","Asia/Shanghai")` + `time.tzset()`，`finally` 恢复原 TZ 并再次 `tzset()`；`skipif(not hasattr(time, "tzset"))` | `resolve_tz("local").utcoffset(None) == timedelta(hours=8)`；`resolve_tz("utc") is timezone.utc` |
+| `test_local_display_follows_tz_dst_rules` | `monkeypatch.setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2")` + `time.tzset()`，`finally` 恢复并再次 `tzset()`；`skipif(not hasattr(time, "tzset"))` | `resolve_tz("local") is None`；`format_display` 冬季 `2026-01-15 07:00:00-0500`、夏季 `2026-07-15 08:00:00-0400`；`resolve_tz("utc") is timezone.utc` |
 | `test_display_timestamp_tolerates_unparseable` | `"a"` / `""` | 原样返回 |
 | `test_render_markdown_first_line_uses_human_durations_and_display` | 新 meta 全字段 | 首行含 `跨 4h50m26s（活跃 48m57s）` 与两个 display 字串 |
 | `test_render_markdown_accepts_legacy_meta` | 旧 meta（`first_ts="a"`, `last_ts="b"`，无新键） | 不抛异常；首行含 `a → b` 与 `跨 ?` |
 | `test_main_json_meta_time_fields_default_local` | tmp JSONL 固定时间戳；`main(["--file",p,"--json"])` | `meta.duration_seconds` 等数值正确；`meta.tz == "local"`；`idle_threshold_seconds == 600`；旧键 `first_ts` 原文不变 |
 | `test_main_tz_utc_and_idle_threshold_flags` | 同上 + `--tz utc` / `--idle-threshold 60` | display 后缀 `+0000`；`--idle-threshold 60` 下 active_seconds 变小且与手算一致 |
 | `test_main_rejects_invalid_idle_threshold_and_tz` | `--idle-threshold 0` / `--idle-threshold -5` / `--tz mars` | `pytest.raises(SystemExit) as exc`，`exc.value.code == 2`（argparse 不返回值，R1-D1） |
-| `test_main_branch_fallback_stats_use_full_records` | tmp JSONL，拓扑钉死为文件顺序 `[o, A, B]`：`o = _message("o", "user", "orphan", parent="missing", ts=最早)`（`parentId` 指向不存在的 id），`A = _message("A", "assistant", "a", parent="o", ts=T1)`，`B = _message("B", "user", "b", parent="A", ts=T2)`——由**末记录 B 的父链** B→A→o→`"missing"` 触发回退（`select_active_branch` 只在末记录父链走到缺失 id 时回退，游离在链外的孤儿不触发），`--json` | `meta.branch_fallback is True`；`duration_seconds` 覆盖到孤儿记录 `o` 的时间戳（即统计基于回退后的全量记录）；`activity_events == 3`（R1-D5、R2-D2） |
+| `test_main_branch_fallback_stats_use_full_records` | tmp JSONL，文件顺序 `[X(root 链外, ts 最早), o(parentId="missing"), A(parentId=o), B(parentId=A)]`：由**末记录 B 的父链** B→A→o→`"missing"` 触发回退（`select_active_branch` 只在末记录父链走到缺失 id 时回退，游离在链外的孤儿不触发），`--json` | `meta.branch_fallback is True`；`activity_events == 4`；`duration_seconds == 4800`；`first_ts == X 原文`（链上统计会是 3 / 1200 / o 原文） |
 
 **边界说明**：除 `test_resolve_tz_local_follows_tz_env` 外，所有测试不依赖机器时区（固定偏移 `timezone(timedelta(hours=8))`
 注入）；不读真实 `$PI_SESSION_FILE`（现有测试文件 docstring 纪律不变）。测试文件需新增 `import pytest`（`pytest.raises`）与 `import time`（`tzset`）。
@@ -133,7 +134,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | A1 | 时间戳解析（`Z` / naive / 非法），3.10 兼容 | 自动化验证（unit） | `uv run pytest tests/unit/test_session_finalize_scripts.py -k parse_timestamp -q` | 收集 1 个且通过 |
 | A2 | `humanize_seconds` 格式规则 | 自动化验证（unit） | `… -k humanize -q` | **收集 7 个**（同一函数 7 组参数化，pytest 逐例计数）且通过 |
 | A3 | 墙钟 / 活跃 / 空档 / 用户消息边界 / 阈值边界 / 跨日 / 不可解析 / 单条 / 空 / `custom` 排除 | 自动化验证（unit） | `… -k time_stats -q` | **收集 4 个**（4 个 `test_compute_time_stats_*`）且通过（分支回退归 A6，R2-D1） |
-| A4 | 显示格式 / 时区解析 / 不可解析容错 | 自动化验证（unit） | `… -k "display or resolve_tz" -q` | 收集 ≥ 3 个且通过 |
+| A4 | 显示格式 / 本地时区 DST 规则 / 不可解析容错 | 自动化验证（unit） | `… -k "display or resolve_tz" -q` | 收集 ≥ 3 个且通过 |
 | A5 | `render_markdown` 首行 + 旧 meta 容错 | 自动化验证（unit） | `… -k render_markdown -q` | 收集 ≥ 3 个（含既有 1 个）且通过 |
 | A6 | CLI：`--json` 新字段、`--tz`、`--idle-threshold`、非法值 exit 2、**分支回退下统计基于全量记录** | 自动化验证（unit） | `… -k main -q` | **收集 6 个**（既有 2 个 + 新增 4 个，含 `test_main_branch_fallback_stats_use_full_records`）且通过 |
 | A7 | SKILL.md 第 1 段模板引用 `duration_human` / `active_human`、不再含「跨 <时长>」；CHANGELOG 登记 #282；既有 8 个契约不破 | 自动化验证（static） | `uv run pytest tests/unit/test_session_finalize_contracts.py -q` | 收集 ≥ 10 个且通过 |
@@ -151,7 +152,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
 | timestamp 非法 / 非 str | 跳过并计入 `unparsed_timestamps`，不抛异常 | A3、A4 |
 | naive timestamp | 视为 UTC | A1 |
 | 分支回退（`branch_fallback = true`） | 统计基于回退后的全量记录（与 `first_ts` 现状一致） | A6 `test_main_branch_fallback_stats_use_full_records`（拓扑见 §3.3）；既有 `test_select_active_branch_*` 不变 |
-| `resolve_tz("local")` 在系统时区不可解析时 | Python `astimezone()` 回退为系统假定的本地偏移；不额外处理 | 保证边界 §8 第 3 条 |
+| `resolve_tz("local")` 在系统时区不可解析时 | 本地时区按 `astimezone(None)` 逐时间点解析；系统无 tz 规则时 Python 回退为固定偏移；不额外处理 | 保证边界 §8 第 3 条 |
 | 旧消费者只读 `first_ts` / `last_ts` | 值不变 | A6 |
 
 ## 7. 非目标
@@ -168,7 +169,7 @@ records（entry.timestamp = ISO 8601 UTC，官方钉死）
    `max_gap_human` 用于解释差异，不保证穷尽所有空档。
 2. 活动事件排除 `custom` 等扩展记录是保守选择：若未来某扩展把真实用户活动只写在 `custom` 里（不经 message），本统计会漏算——
    以 pi 官方 session-format 为准，当前不存在此类记录。
-3. `--tz local` 取的是**运行脚本那台机器**的系统时区；远程 / 容器里跑脚本会得到容器时区。
+3. `--tz local` 取的是**运行脚本那台机器**的系统时区规则，按每个时间点各自解析（含 DST）；远程 / 容器里跑脚本会得到容器时区。
 4. 本设计只保证脚本输出正确、模板指引明确；模型是否照抄仍受 SKILL.md 契约约束（U2 兜底），不能机制强制。
 5. 单测不读真实会话文件；真实文件的数字对账由 U1 承担。
 

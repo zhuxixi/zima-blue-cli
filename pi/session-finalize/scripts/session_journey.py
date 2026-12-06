@@ -204,12 +204,18 @@ def compute_time_stats(records: list[dict], idle_threshold: int) -> dict:
     }
 
 
-def format_display(dt: datetime, tz: tzinfo) -> str:
-    """Render an aware datetime in ``tz`` as ``YYYY-MM-DD HH:MM:SS+HHMM``."""
+def format_display(dt: datetime, tz: tzinfo | None) -> str:
+    """Render an aware datetime as ``YYYY-MM-DD HH:MM:SS+HHMM``.
+
+    ``tz=None`` means the system local zone, resolved **per instant** through
+    ``astimezone(None)`` so daylight-saving transitions are honoured; a fixed
+    offset taken from "now" would be wrong for timestamps on the other side of
+    a transition.
+    """
     return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S%z")
 
 
-def display_timestamp(raw: str, tz: tzinfo) -> str:
+def display_timestamp(raw: str, tz: tzinfo | None) -> str:
     """Display form of a raw entry timestamp; unparseable input is returned as-is."""
     parsed = parse_timestamp(raw)
     if parsed is None:
@@ -217,11 +223,15 @@ def display_timestamp(raw: str, tz: tzinfo) -> str:
     return format_display(parsed, tz)
 
 
-def resolve_tz(name: str) -> tzinfo:
-    """Map the ``--tz`` choice to a tzinfo: ``utc``, or the system local zone."""
+def resolve_tz(name: str) -> tzinfo | None:
+    """Map the ``--tz`` choice: ``utc`` → ``timezone.utc``, ``local`` → ``None``.
+
+    ``None`` is the sentinel ``format_display`` turns into a per-instant
+    ``astimezone(None)`` (system local rules, DST-aware).
+    """
     if name == "utc":
         return timezone.utc
-    return datetime.now(timezone.utc).astimezone().tzinfo
+    return None
 
 
 def _truncate(value: str, limit: int = MAX_TEXT) -> str:

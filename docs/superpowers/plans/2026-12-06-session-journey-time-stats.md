@@ -16,7 +16,8 @@
 - SKILL.md 禁止出现硬编码模型名（`deepseek-v4` / `zai-coding-cn`）与本机绝对路径（`/home/elling`）。
 - 新增 `meta` 键名固定：`duration_seconds` / `duration_human` / `active_seconds` / `active_human` / `max_gap_seconds` / `max_gap_human` / `activity_events` / `unparsed_timestamps` / `idle_threshold_seconds` / `first_user_ts` / `last_user_ts` / `first_ts_display` / `last_ts_display` / `tz`。
 - 活跃度只按 `type == "message"` 记录算；相邻活动事件间隔 `> idle_threshold` 整段计空闲，`≤` 整段计活跃。
-- 测试不读真实 `$PI_SESSION_FILE`；除 `test_resolve_tz_local_follows_tz_env` 外不依赖机器时区（固定偏移 `timezone(timedelta(hours=8))` 注入）。
+- 测试不读真实 `$PI_SESSION_FILE`；除 `test_local_display_follows_tz_dst_rules` 外不依赖机器时区（固定偏移 `timezone(timedelta(hours=8))` 注入）。
+- 终审修订：`resolve_tz("local") → None`（逐时间点 `astimezone(None)`，DST 正确）；回退测试拓扑为 `[X, o, A, B]`。
 - 所有命令在 worktree 根目录执行：`WT=/home/elling/git-repo/github/zima-blue-cli/.pi/worktrees/issue-282-session-journey-duration-tz`（下文所有相对路径以 `$WT` 为根；**禁碰 main**）。
 - 每个实现 task 按 TDD：先写失败测试 → 跑红 → 最小实现 → 跑绿 → 按文件 `git add`（不用 `git add -A`）→ commit（conventional commits）。
 - 回归命令沿用 CI：`uv run pytest tests/ -m "not slow" --cov=zima --cov-fail-under=60`、`uv run ruff check zima/ tests/`、`uv run black --check zima/ tests/ --line-length 100`；`pi/` 下的脚本额外跑 `uv run ruff check pi/session-finalize/scripts/session_journey.py tests/unit/test_session_finalize_*.py` 与 `uv run black --check pi/session-finalize/scripts/session_journey.py tests/unit/test_session_finalize_*.py --line-length 100`。
@@ -316,7 +317,7 @@ git commit -m "fix(session-finalize): compute wall-clock, active and user-messag
 
 **Interfaces:**
 - Consumes: `parse_timestamp(value: Any) -> datetime | None`（Task 1）。
-- Produces: `format_display(dt: datetime, tz: tzinfo) -> str`；`display_timestamp(raw: str, tz: tzinfo) -> str`；`resolve_tz(name: str) -> tzinfo`（`"utc"` → `timezone.utc`，其他值 → 系统本地时区 `datetime.now(timezone.utc).astimezone().tzinfo`）。
+- Produces: `format_display(dt: datetime, tz: tzinfo | None) -> str`；`display_timestamp(raw: str, tz: tzinfo | None) -> str`；`resolve_tz(name: str) -> tzinfo | None`（`"utc"` → `timezone.utc`，`"local"` → `None`）。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -329,13 +330,21 @@ def test_format_display_fixed_offset_and_utc():
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset() is POSIX-only")
-def test_resolve_tz_local_follows_tz_env(monkeypatch):
+def test_local_display_follows_tz_dst_rules(monkeypatch):
     original = os.environ.get("TZ")
     try:
-        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        # POSIX rule: EST (UTC-5) in winter, EDT (UTC-4) from the 2nd Sunday of
+        # March to the 1st Sunday of November.
+        monkeypatch.setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2")
         time.tzset()
-        local = journey.resolve_tz("local")
-        assert local.utcoffset(None) == timedelta(hours=8)
+        assert journey.resolve_tz("local") is None
+        winter = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+        summer = datetime(2026, 7, 15, 12, 0, 0, tzinfo=timezone.utc)
+        assert journey.format_display(winter, None) == "2026-01-15 07:00:00-0500"
+        assert journey.format_display(summer, None) == "2026-07-15 08:00:00-0400"
+        assert journey.display_timestamp("2026-07-15T12:00:00Z", None) == (
+            "2026-07-15 08:00:00-0400"
+        )
     finally:
         if original is None:
             os.environ.pop("TZ", None)
@@ -360,12 +369,18 @@ Expected: FAIL（3 个用例 `AttributeError`）
 - [ ] **Step 3: 最小实现**（紧接 `compute_time_stats` 之后）
 
 ```python
-def format_display(dt: datetime, tz: tzinfo) -> str:
-    """Render an aware datetime in ``tz`` as ``YYYY-MM-DD HH:MM:SS+HHMM``."""
+def format_display(dt: datetime, tz: tzinfo | None) -> str:
+    """Render an aware datetime as ``YYYY-MM-DD HH:MM:SS+HHMM``.
+
+    ``tz=None`` means the system local zone, resolved **per instant** through
+    ``astimezone(None)`` so daylight-saving transitions are honoured; a fixed
+    offset taken from "now" would be wrong for timestamps on the other side of
+    a transition.
+    """
     return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S%z")
 
 
-def display_timestamp(raw: str, tz: tzinfo) -> str:
+def display_timestamp(raw: str, tz: tzinfo | None) -> str:
     """Display form of a raw entry timestamp; unparseable input is returned as-is."""
     parsed = parse_timestamp(raw)
     if parsed is None:
@@ -373,11 +388,15 @@ def display_timestamp(raw: str, tz: tzinfo) -> str:
     return format_display(parsed, tz)
 
 
-def resolve_tz(name: str) -> tzinfo:
-    """Map the ``--tz`` choice to a tzinfo: ``utc``, or the system local zone."""
+def resolve_tz(name: str) -> tzinfo | None:
+    """Map the ``--tz`` choice: ``utc`` → ``timezone.utc``, ``local`` → ``None``.
+
+    ``None`` is the sentinel ``format_display`` turns into a per-instant
+    ``astimezone(None)`` (system local rules, DST-aware).
+    """
     if name == "utc":
         return timezone.utc
-    return datetime.now(timezone.utc).astimezone().tzinfo
+    return None
 ```
 
 - [ ] **Step 4: 跑测试确认通过**
@@ -503,11 +522,13 @@ def test_main_rejects_invalid_idle_threshold_and_tz(tmp_path):
 
 def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     path = tmp_path / "session.jsonl"
-    # Topology pinned: the LAST record's parent chain must walk through the orphan
-    # (parentId -> "missing") for select_active_branch to fall back.
+    # Topology pinned (spec §3.3): X is a disconnected root placed first; the LAST
+    # record B's parent chain B -> A -> o -> "missing" triggers the fallback, and
+    # the stats must then span ALL records (incl. X), not just the B/A/o chain.
     _write_session(
         path,
         [
+            _message("X", "user", "off-chain", ts="2026-11-26T23:00:00Z"),
             _message("o", "user", "orphan", parent="missing", ts="2026-11-27T00:00:00Z"),
             _message("A", "assistant", "a", parent="o", ts="2026-11-27T00:10:00Z"),
             _message("B", "user", "b", parent="A", ts="2026-11-27T00:20:00Z"),
@@ -516,9 +537,9 @@ def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     assert journey.main(["--file", str(path), "--json"]) == 0
     meta = json.loads(capsys.readouterr().out)["meta"]
     assert meta["branch_fallback"] is True
-    assert meta["activity_events"] == 3
-    assert meta["duration_seconds"] == 1200
-    assert meta["first_ts"] == "2026-11-27T00:00:00Z"
+    assert meta["activity_events"] == 4
+    assert meta["duration_seconds"] == 4800
+    assert meta["first_ts"] == "2026-11-26T23:00:00Z"
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
@@ -706,7 +727,7 @@ cd $WT
 uv run pytest tests/unit/test_session_finalize_scripts.py -k parse_timestamp -q --collect-only | tail -1   # A1 期望 1
 uv run pytest tests/unit/test_session_finalize_scripts.py -k humanize -q --collect-only | tail -1         # A2 期望 7
 uv run pytest tests/unit/test_session_finalize_scripts.py -k time_stats -q --collect-only | tail -1        # A3 期望 4
-uv run pytest tests/unit/test_session_finalize_scripts.py -k "display or resolve_tz" -q --collect-only | tail -1  # A4 期望 3
+uv run pytest tests/unit/test_session_finalize_scripts.py -k "display or resolve_tz" -q --collect-only | tail -1  # A4 期望 ≥3（实际 4：render_markdown 的 display 测试也被命中，选择器重叠可接受）
 uv run pytest tests/unit/test_session_finalize_scripts.py -k render_markdown -q --collect-only | tail -1   # A5 期望 3
 uv run pytest tests/unit/test_session_finalize_scripts.py -k main -q --collect-only | tail -1              # A6 期望 6
 uv run pytest tests/unit/test_session_finalize_contracts.py -q --collect-only | tail -1                    # A7 期望 10
@@ -769,7 +790,7 @@ Expected（文件在 issue 写成后又追加了记录，墙钟允许比 `4h50m2
 | A1 时间戳解析 | Task 1 | `-k parse_timestamp`（1 个） |
 | A2 `humanize_seconds` | Task 1 | `-k humanize`（7 个） |
 | A3 统计纯函数（含 `custom` 排除 / 阈值边界 / 跨日 / 不可解析 / 单条 / 空） | Task 1 | `-k time_stats`（4 个） |
-| A4 显示格式 / 时区 / 容错 | Task 2 | `-k "display or resolve_tz"`（3 个） |
+| A4 显示格式 / 时区 DST 规则 / 容错 | Task 2 | `-k "display or resolve_tz"`（3 个） |
 | A5 `render_markdown` 首行 + 旧 meta 容错 | Task 3 | `-k render_markdown`（3 个，含既有 1 个） |
 | A6 CLI `--json` 新字段 / `--tz` / `--idle-threshold` / 非法值 / 分支回退 | Task 3 | `-k main`（6 个，含既有 2 个） |
 | A7 SKILL.md 模板契约 + CHANGELOG + 既有 8 个契约 | Task 4 | `tests/unit/test_session_finalize_contracts.py`（10 个） |

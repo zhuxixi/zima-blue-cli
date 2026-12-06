@@ -386,13 +386,21 @@ def test_format_display_fixed_offset_and_utc():
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset() is POSIX-only")
-def test_resolve_tz_local_follows_tz_env(monkeypatch):
+def test_local_display_follows_tz_dst_rules(monkeypatch):
     original = os.environ.get("TZ")
     try:
-        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        # POSIX rule: EST (UTC-5) in winter, EDT (UTC-4) from the 2nd Sunday of
+        # March to the 1st Sunday of November.
+        monkeypatch.setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2")
         time.tzset()
-        local = journey.resolve_tz("local")
-        assert local.utcoffset(None) == timedelta(hours=8)
+        assert journey.resolve_tz("local") is None
+        winter = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+        summer = datetime(2026, 7, 15, 12, 0, 0, tzinfo=timezone.utc)
+        assert journey.format_display(winter, None) == "2026-01-15 07:00:00-0500"
+        assert journey.format_display(summer, None) == "2026-07-15 08:00:00-0400"
+        assert journey.display_timestamp("2026-07-15T12:00:00Z", None) == (
+            "2026-07-15 08:00:00-0400"
+        )
     finally:
         if original is None:
             os.environ.pop("TZ", None)
@@ -505,11 +513,13 @@ def test_main_rejects_invalid_idle_threshold_and_tz(tmp_path):
 
 def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     path = tmp_path / "session.jsonl"
-    # Topology pinned: the LAST record's parent chain must walk through the orphan
-    # (parentId -> "missing") for select_active_branch to fall back.
+    # Topology pinned (spec §3.3): X is a disconnected root placed first; the LAST
+    # record B's parent chain B -> A -> o -> "missing" triggers the fallback, and
+    # the stats must then span ALL records (incl. X), not just the B/A/o chain.
     _write_session(
         path,
         [
+            _message("X", "user", "off-chain", ts="2026-11-26T23:00:00Z"),
             _message("o", "user", "orphan", parent="missing", ts="2026-11-27T00:00:00Z"),
             _message("A", "assistant", "a", parent="o", ts="2026-11-27T00:10:00Z"),
             _message("B", "user", "b", parent="A", ts="2026-11-27T00:20:00Z"),
@@ -518,6 +528,6 @@ def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     assert journey.main(["--file", str(path), "--json"]) == 0
     meta = json.loads(capsys.readouterr().out)["meta"]
     assert meta["branch_fallback"] is True
-    assert meta["activity_events"] == 3
-    assert meta["duration_seconds"] == 1200
-    assert meta["first_ts"] == "2026-11-27T00:00:00Z"
+    assert meta["activity_events"] == 4
+    assert meta["duration_seconds"] == 4800
+    assert meta["first_ts"] == "2026-11-26T23:00:00Z"
