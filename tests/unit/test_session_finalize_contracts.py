@@ -95,3 +95,23 @@ def test_readme_and_changelog_register_the_skill():
 
 def test_script_exists():
     assert SCRIPT.is_file()
+
+
+def test_journey_template_reads_script_duration_fields():
+    text = _text(SKILL)
+    section = text.split("## 第 1 段：旅程回放", 1)[1].split("## 第 2 段：主线判定", 1)[0]
+    assert "跨 <时长>" not in section
+    assert "<duration_human>" in section
+    assert "<active_human>" in section
+    assert "<first_ts_display>" in section
+    assert "<last_ts_display>" in section
+    assert "自行相减" in section and "不要" in section
+    assert "--idle-threshold" in section
+    assert "--tz" in section
+
+
+def test_changelog_registers_issue_282_fix():
+    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
+    fixes = unreleased.split("### Fixes", 1)[1]
+    assert "#282" in fixes
+    assert "session-finalize" in fixes

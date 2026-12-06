@@ -63,6 +63,13 @@
   breakdown covering the parent agent and all subagents). `zima pjob history <code> --detail <id>`
   renders a summary line. Cost is a price-table estimate, not a cash figure (#213).
 
+### Fixes
+
+- **skill (session-finalize)**: `session_journey.py` now reports `duration_*` / `active_*` (idle gaps
+  removed via `--idle-threshold`, default 600s) / `first_user_ts` / `last_user_ts` / `max_gap_*` and
+  renders timestamps in local time by default (`--tz local|utc`); the SKILL.md journey template reads
+  these fields instead of having the model subtract raw UTC timestamps (#282)
+
 ## [0.8.2] - 2026-09-04
 
 ### Fixes

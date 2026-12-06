@@ -38,7 +38,7 @@ python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
 读取 JSON 后，用中文写 3–8 个阶段：
 
 ```markdown
-本会话共 <N> 轮、跨 <时长>，改动 <M> 个文件。
+本会话共 <N> 轮、跨 <duration_human>（活跃 <active_human>），<first_ts_display> → <last_ts_display>，改动 <M> 个文件。
 
 ### 阶段 1 — <一句话诉求>
 - 诉求：<用户原话摘要>
@@ -51,6 +51,9 @@ python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
 - 只呈现「用户在推动什么、做了什么、落到哪里」，不复述 toolResult，不读 `thinking`。
 - 阶段划分以用户消息为边界；脚本已按「合并最短相邻对」处理超过 8 个阶段的情况。
 - 每阶段最多 3 条 bullet，单条不超过 120 字。
+- 首行的轮数、时长、时间范围直接取 `meta.user_turns` / `meta.duration_human` / `meta.active_human` / `meta.first_ts_display` / `meta.last_ts_display`；**不要**用 `meta.first_ts` / `meta.last_ts` 自行相减或换算——它们是 UTC 原文，只供机器对账。
+- 「跨」是墙钟跨度（含离开的空档），「活跃」是扣除空闲后的时长：相邻两条消息记录间隔 ≤ 600 秒计活跃、超过的整段计空闲；两者差距大时可用 `meta.max_gap_human` 说明「其中离开了多久」。
+- 可选参数：`--idle-threshold <秒>`（默认 600）、`--tz local|utc`（默认 `local`，按运行脚本那台机器的时区显示）。
 
 降级：`$PI_SESSION_FILE` 为空、文件不存在或脚本失败时，用当前会话上下文 + `git status --short` 回放，并输出一行 `旅程回放降级：未找到会话文件`（脚本失败时改为 `旅程回放降级：脚本不可用`）。降级不阻止后续段落。
 
