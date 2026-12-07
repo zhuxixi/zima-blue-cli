@@ -12,12 +12,14 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterable
 
 MAX_TEXT = 120
 MAX_STAGES = 8
 MAX_FILES = 5
+DEFAULT_IDLE_THRESHOLD = 600
 WRITE_TOOLS = frozenset({"write", "edit"})
 
 
@@ -92,6 +94,144 @@ def select_active_branch(records: list[dict]) -> tuple[list[dict], bool]:
             return list(records), True
         current = parent
     return [record for record in records if record.get("id") in wanted], False
+
+
+def parse_timestamp(value: Any) -> datetime | None:
+    """Parse a session entry timestamp (ISO 8601, normally UTC with a ``Z`` suffix).
+
+    Returns an aware datetime; naive strings are treated as UTC. Anything that is
+    not a non-empty string, or does not parse, returns ``None``. The trailing
+    ``Z`` is rewritten by hand because ``datetime.fromisoformat`` only accepts it
+    from Python 3.11 while the repo supports 3.10.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def humanize_seconds(seconds: int) -> str:
+    """Format whole seconds as ``4h50m26s`` / ``48m57s`` / ``1m05s`` / ``5s`` / ``0s``."""
+    total = max(int(seconds), 0)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def activity_events(records: Iterable[dict]) -> list[datetime]:
+    """Timestamps of ``type == "message"`` entries, sorted ascending.
+
+    Only message entries count as activity: ``custom`` / ``session_info`` and
+    friends are written by extensions on their own schedule and must not split
+    idle gaps.
+    """
+    events = []
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        parsed = parse_timestamp(record.get("timestamp"))
+        if parsed is not None:
+            events.append(parsed)
+    events.sort()
+    return events
+
+
+def user_message_bounds(records: Iterable[dict]) -> tuple[str, str]:
+    """Raw ``first_user_ts`` / ``last_user_ts`` strings; ``("", "")`` when absent."""
+    first = ""
+    last = ""
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        raw = record.get("timestamp")
+        if not isinstance(raw, str) or parse_timestamp(raw) is None:
+            continue
+        if not first:
+            first = raw
+        last = raw
+    return first, last
+
+
+def compute_time_stats(records: list[dict], idle_threshold: int) -> dict:
+    """Wall-clock span, active time and idle diagnostics for a record list.
+
+    ``first_ts`` / ``last_ts`` keep their original meaning: the first and last
+    record in file order that carries a timestamp, as raw strings. ``duration``
+    spans every parseable timestamp. ``active`` sums only the gaps between
+    consecutive message entries that are ``<= idle_threshold``; larger gaps count
+    as idle for their whole length.
+    """
+    raw_stamps = [str(record["timestamp"]) for record in records if record.get("timestamp")]
+    parsed_all = [
+        parsed for parsed in (parse_timestamp(raw) for raw in raw_stamps) if parsed is not None
+    ]
+    unparsed = len(raw_stamps) - len(parsed_all)
+    duration = int((max(parsed_all) - min(parsed_all)).total_seconds()) if parsed_all else 0
+    events = activity_events(records)
+    gaps = [(events[i + 1] - events[i]).total_seconds() for i in range(len(events) - 1)]
+    active = int(sum(gap for gap in gaps if gap <= idle_threshold))
+    max_gap = int(max(gaps)) if gaps else 0
+    first_user_ts, last_user_ts = user_message_bounds(records)
+    return {
+        "first_ts": raw_stamps[0] if raw_stamps else "",
+        "last_ts": raw_stamps[-1] if raw_stamps else "",
+        "duration_seconds": duration,
+        "duration_human": humanize_seconds(duration),
+        "active_seconds": active,
+        "active_human": humanize_seconds(active),
+        "max_gap_seconds": max_gap,
+        "max_gap_human": humanize_seconds(max_gap),
+        "activity_events": len(events),
+        "unparsed_timestamps": unparsed,
+        "idle_threshold_seconds": idle_threshold,
+        "first_user_ts": first_user_ts,
+        "last_user_ts": last_user_ts,
+    }
+
+
+def format_display(dt: datetime, tz: tzinfo | None) -> str:
+    """Render an aware datetime as ``YYYY-MM-DD HH:MM:SS+HHMM``.
+
+    ``tz=None`` means the system local zone, resolved **per instant** through
+    ``astimezone(None)`` so daylight-saving transitions are honoured; a fixed
+    offset taken from "now" would be wrong for timestamps on the other side of
+    a transition.
+    """
+    return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S%z")
+
+
+def display_timestamp(raw: str, tz: tzinfo | None) -> str:
+    """Display form of a raw entry timestamp; unparseable input is returned as-is."""
+    parsed = parse_timestamp(raw)
+    if parsed is None:
+        return raw
+    return format_display(parsed, tz)
+
+
+def resolve_tz(name: str) -> tzinfo | None:
+    """Map the ``--tz`` choice: ``utc`` → ``timezone.utc``, ``local`` → ``None``.
+
+    ``None`` is the sentinel ``format_display`` turns into a per-instant
+    ``astimezone(None)`` (system local rules, DST-aware).
+    """
+    if name == "utc":
+        return timezone.utc
+    return None
 
 
 def _truncate(value: str, limit: int = MAX_TEXT) -> str:
@@ -204,9 +344,13 @@ def stage_summary(stage: Stage) -> dict:
 
 
 def render_markdown(stages: list[Stage], meta: dict) -> str:
+    first_display = meta.get("first_ts_display") or meta.get("first_ts") or "?"
+    last_display = meta.get("last_ts_display") or meta.get("last_ts") or "?"
     lines = [
         f"本会话共 {meta.get('user_turns', 0)} 轮、"
-        f"{meta.get('first_ts') or '?'} → {meta.get('last_ts') or '?'}，"
+        f"跨 {meta.get('duration_human') or '?'}"
+        f"（活跃 {meta.get('active_human') or '?'}），"
+        f"{first_display} → {last_display}，"
         f"改动 {meta.get('changed_files', 0)} 个文件。"
     ]
     for stage in stages:
@@ -248,7 +392,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--file", required=True)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--max-stages", type=int, default=MAX_STAGES)
+    parser.add_argument(
+        "--idle-threshold",
+        type=int,
+        default=DEFAULT_IDLE_THRESHOLD,
+        help=(
+            "seconds; a gap between consecutive messages longer than this counts as "
+            "idle (default: %(default)s)"
+        ),
+    )
+    parser.add_argument("--tz", choices=("local", "utc"), default="local")
     args = parser.parse_args(argv)
+    if args.idle_threshold <= 0:
+        parser.error("--idle-threshold must be a positive number of seconds")
 
     path = Path(args.file).expanduser()
     records, skipped = load_records(path)
@@ -260,15 +416,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     branch, fallback = select_active_branch(records)
-    timestamps = [str(record["timestamp"]) for record in branch if record.get("timestamp")]
-    meta = {
-        "file": str(path),
-        "records": len(branch),
-        "skipped_lines": skipped,
-        "first_ts": timestamps[0] if timestamps else "",
-        "last_ts": timestamps[-1] if timestamps else "",
-        "branch_fallback": fallback,
-    }
+    tz = resolve_tz(args.tz)
+    meta = compute_time_stats(branch, args.idle_threshold)
+    meta.update(
+        {
+            "file": str(path),
+            "records": len(branch),
+            "skipped_lines": skipped,
+            "branch_fallback": fallback,
+            "tz": args.tz,
+            "first_ts_display": display_timestamp(meta["first_ts"], tz),
+            "last_ts_display": display_timestamp(meta["last_ts"], tz),
+        }
+    )
     payload = build_journey(branch, meta, args.max_stages)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
