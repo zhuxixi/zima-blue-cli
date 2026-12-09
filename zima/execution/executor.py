@@ -34,6 +34,7 @@ from zima.execution.failure_guard import (
     normalize_target,
 )
 from zima.execution.history import ExecutionHistory
+from zima.execution.process_control import terminate_process
 from zima.execution.usage_collector import collect_usage
 from zima.models.config_bundle import ConfigBundle
 from zima.models.pjob import Overrides, PJobConfig
@@ -1230,7 +1231,14 @@ class PJobExecutor:
         stdin_file: Optional[Path] = None,
     ) -> tuple[int, str, str, int]:
         """
-        Run the main agent command.
+        Run the main agent command under a real deadline.
+
+        The deadline covers the *reading* phase, not only the final ``wait()``:
+        a streaming or a silent agent is terminated at ``timeout`` seconds (#244).
+        On timeout the whole process tree is killed before
+        :class:`subprocess.TimeoutExpired` is raised, carrying the output captured
+        so far in ``output``/``stderr``.  On return or raise, the direct child has
+        been reaped.
 
         Args:
             command: Command arguments
@@ -1241,9 +1249,10 @@ class PJobExecutor:
 
         Returns:
             Tuple of (returncode, stdout, stderr, pid)
-        """
-        import sys
 
+        Raises:
+            subprocess.TimeoutExpired: If the deadline passed; the child tree is dead.
+        """
         cwd = work_dir if work_dir else None
         if cwd:
             Path(cwd).mkdir(parents=True, exist_ok=True)
@@ -1254,7 +1263,6 @@ class PJobExecutor:
             stdin_handle = open(stdin_file, "r", encoding="utf-8")
 
         try:
-            # Run command with real-time output
             process = subprocess.Popen(
                 command,
                 env=env,
@@ -1265,39 +1273,39 @@ class PJobExecutor:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # Own process group so terminate_process() can kill the whole tree.
+                start_new_session=True,
             )
-
             self._current_process = process
 
-            stdout_lines = []
-            stderr_lines = []
+            deadline = time.monotonic() + timeout if timeout > 0 else None
+            sinks: dict[str, list[str]] = {"stdout": [], "stderr": []}
 
-            # Stream output in real-time with error protection
-            if process.stdout:
-                for line in process.stdout:
-                    stdout_lines.append(line)
-                    try:
-                        sys.stdout.write(line)
-                        sys.stdout.flush()
-                    except (OSError, IOError):
-                        # Windows may raise [Errno 22] Invalid argument for certain output
-                        # Continue execution without real-time display
-                        pass
+            def emit(tag: str, line: str) -> None:
+                _console_emit(tag, line, sinks)
 
-            if process.stderr:
-                for line in process.stderr:
-                    stderr_lines.append(line)
-                    try:
-                        sys.stderr.write(line)
-                        sys.stderr.flush()
-                    except (OSError, IOError):
-                        # Windows may raise [Errno 22] Invalid argument for certain output
-                        # Continue execution without real-time display
-                        pass
+            handle = _pump_streams(process, emit, deadline)
+            timed_out = handle.timed_out
+            returncode: Optional[int] = None
+            if not timed_out:
+                try:
+                    returncode = process.wait(timeout=_remaining(deadline))
+                except subprocess.TimeoutExpired:
+                    # Both pipes hit EOF but the child lingers (scenario C).
+                    timed_out = True
 
-            returncode = process.wait(timeout=timeout if timeout > 0 else None)
+            if timed_out:
+                terminate_process(process)
+                drain_streams(handle, emit)
+                raise subprocess.TimeoutExpired(
+                    command,
+                    timeout,
+                    output="".join(sinks["stdout"]),
+                    stderr="".join(sinks["stderr"]),
+                )
 
-            return returncode, "".join(stdout_lines), "".join(stderr_lines), process.pid
+            assert returncode is not None
+            return returncode, "".join(sinks["stdout"]), "".join(sinks["stderr"]), process.pid
         finally:
             # Ensure stdin file handle is closed
             if stdin_handle:
