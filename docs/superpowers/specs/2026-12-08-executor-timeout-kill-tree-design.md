@@ -81,7 +81,7 @@ Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 | D3 | 终止链抽成**一个** helper `terminate_process()`，`KeyboardInterrupt` 分支、`cancel()`、超时路径三处共用；**三处调用前都做 `is not None` 守卫**（Ctrl+C 可落在 Popen 之前） | 维持三份重复否决：issue 要求复用，且三份已证明会漂移 |
 | D4 | 账本加 `partial: bool`（所有 collected 记录都有）+ `partial_reason`（仅 partial 时），在 `collect_usage()` 边界添加，`merge_usage()` 保持纯函数，失败形态不变 | 只靠 `status == timeout` 推断否决：issue 明确要求账本自带标记；消费方按 usage 聚合时不一定 join status |
 | D5 | 超时时保留已捕获输出：`TimeoutExpired(command, timeout, output=<stdout>, stderr=<stderr>)` → `result.stdout/stderr` | 丢弃否决：runtime-state 的 `stdout_preview` 在超时场景永远为空，排障无据 |
-| D6 | grace 默认 5s（与现有分支/`cancel()` 一致）；`terminate_process(grace_seconds=None)` 在**调用时**解析模块常量，测试可 monkeypatch 缩短；超时总延迟 ≤ timeout + grace（需强杀再 +grace） | 30s（daemon 对 background_runner 的 grace）否决：agent 不需要那么长；0s 否决：不给 agent 刷盘 session 的机会 |
+| D6 | grace 默认 5s（与现有分支/`cancel()` 一致）；`terminate_process(grace_seconds=None)` 在**调用时**解析模块常量，测试可 monkeypatch 缩短；超时总延迟：正常路径 ≤ timeout + 2×grace；组内残员阶段（SIGTERM 后组未退 / SIGKILL 后组未退 / §6.5 防御性收尾）各可能再加 ≤ 2×grace（与 §11 口径对齐） | 30s（daemon 对 background_runner 的 grace）否决：agent 不需要那么长；0s 否决：不给 agent 刷盘 session 的机会 |
 | D7 | `_run_command` 返回契约 `(rc, stdout, stderr, pid)` 与抛 `TimeoutExpired` **不变**；新增不变量"返回或抛出时子进程树已死" | 改返回值否决：约 30 处 `patch.object(executor, "_run_command", return_value=(0,"","",12345))` 依赖该形状 |
 | D8 | `partial_reason` 取值封闭集合 `{"timeout", "cancelled"}`：TIMEOUT 状态 → `"timeout"`；CANCELLED 状态**或** `cancel()` 被调用过（内部标记 `_cancel_requested`）→ `"cancelled"`——这样外部 cancel 路径（`pjob cancel` / daemon kill → rc=-15 → FAILED）的账本也被标注，而其 status 语义不变 | 只覆盖 KeyboardInterrupt 否决：外部 cancel 是更常见的 zima 主动终止路径，不标则 issue 核心危害只修一半 |
 | D9 | `_pump_streams` 返回 `PumpHandle(timed_out, readers, queue)` 小状态对象，`drain_streams(handle, ...)` 消费它——两个契约可拼装 | 返回 bool 否决：`_run_command` 拿不到读者线程与队列，强杀后无法收尾已入队输出（R1-G1） |
@@ -104,17 +104,17 @@ def terminate_process(
 
 - 返回 `"exited"`（无需发信号）/ `"terminated"`（优雅信号后退出）/ `"killed"`（需要强杀）。
 - 决策顺序：
-  1. `grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds`；`child_alive = process.poll() is None`。
-  2. **Windows**（`sys.platform == "win32"`）：`not child_alive` → `"exited"`（`taskkill /T` 依赖父子关系枚举，直接子进程已退则无法找到孙进程——见 §11 边界）。`tree=True` → `_windows_taskkill(pid, force=False)` → `process.wait(grace)` → 超时 `_windows_taskkill(pid, force=True)` → `process.wait(grace)`；`tree=False` → `process.terminate()` → `wait(grace)` → `process.kill()` → `wait(grace)`。沿用 `zima/commands/pjob.py` L955–975 的既有写法。
-  3. **POSIX**：`kind, target = _posix_target(pid, tree)`。
+  1. `grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds`。
+  2. **Windows**（`sys.platform == "win32"`）：`child_alive = process.poll() is None`（`os.getpgid` 在 Windows 上不存在，先 poll 无碍）；`not child_alive` → `"exited"`（`taskkill /T` 依赖父子关系枚举，直接子进程已退则无法找到孙进程——见 §11 边界）。`tree=True` → `_windows_taskkill(pid, force=False)` → `process.wait(grace)` → 超时 `_windows_taskkill(pid, force=True)` → `process.wait(grace)`；`tree=False` → `process.terminate()` → `wait(grace)` → `process.kill()` → `wait(grace)`。沿用 `zima/commands/pjob.py` L955–975 的既有写法。
+  3. **POSIX**：**先** `kind, target = _posix_target(pid, tree)`，**再** `child_alive = process.poll() is None`——`poll()` 会回收僵尸子进程，而被回收的 pid 不再应答 `os.getpgid`；若先 poll，「直接子进程已死但组内仍有存活孙进程」（正是 D10 要覆盖的场景）会退化为 pid-only 目标、什么也杀不到。僵尸子进程仍应答 `getpgid`；若 `getpgid` 抛 `ProcessLookupError`（pid 已被别处回收），在 `tree=True` 契约（`start_new_session=True` ⇒ pgid == pid）下回退 `("pgid", pid)`——但 `pid == os.getpgrp()` 时仍回退 `("pid", pid)`（绝不对自己所在的进程组发信号）。
      - `kind == "pgid"`：若 `not child_alive and _group_gone(target)` → `"exited"`。否则 `os.killpg(target, SIGTERM)`（`ProcessLookupError` → `"exited"`）；等待：`child_alive` → `process.wait(grace)`，否则 `_wait_group_gone(target, grace)`；超时 → `os.killpg(target, SIGKILL)` → 再等一次 → `"killed"`；否则 `"terminated"`。
      - `kind == "pid"`：`not child_alive` → `"exited"`；`os.kill(pid, SIGTERM)` → `wait(grace)` → 超时 `SIGKILL` → `wait(grace)`。
   4. 异常策略：只吞进程生命周期错误（`ProcessLookupError`/`LookupError`、`OSError`、`subprocess.TimeoutExpired`），折算成返回值；其他异常照常抛。
 - 模块内私有 helper（均为待新增）：
-  - `_posix_target(pid, tree) -> tuple[str, int]`：纯计算；`tree` 且 `os.getpgid(pid) != os.getpgrp()` → `("pgid", os.getpgid(pid))`，否则 `("pid", pid)`——**绝不对自己所在的进程组发信号**。
+  - `_posix_target(pid, tree) -> tuple[str, int]`：纯计算；`tree` 且 `os.getpgid(pid) != os.getpgrp()` → `("pgid", os.getpgid(pid))`，否则 `("pid", pid)`——**绝不对自己所在的进程组发信号**。`getpgid` 抛 `ProcessLookupError`（pid 已被回收）时，`tree=True` 下回退 `("pgid", pid)`（pgid == pid 契约，除非 pid 是我们自己组的 leader）；其他 `OSError` 仍回退 `("pid", pid)`。
   - `_group_gone(pgid) -> bool`：`os.killpg(pgid, 0)` 抛 `ProcessLookupError` → True；`PermissionError` 或成功 → False。
   - `_wait_group_gone(pgid, timeout) -> bool`：每 0.1s 轮询 `_group_gone`，超时返回 False。
-  - `_windows_taskkill(pid, *, force: bool) -> None`：唯一 `subprocess.run` 调用点；argv 恰为 `["taskkill", "/T", "/PID", str(pid)]`（force 时在 `/T` 前插 `/F`）。
+  - `_windows_taskkill(pid, *, force: bool) -> None`：唯一 `subprocess.run` 调用点；argv 恰为 `["taskkill", "/T", "/PID", str(pid)]`（force 时在 `/T` 前插 `/F`）；`subprocess.run(..., timeout=10)`，`OSError` 与其 `TimeoutExpired` 均被吞掉。
   - **常量引用约束**：模块只 `import signal`，`signal.SIGTERM` / `signal.SIGKILL` 仅在 POSIX 分支内引用；**禁止**模块顶层 `from signal import SIGKILL`——Windows Python 无该属性，会在 import 期炸掉整个模块（含 Windows 分支与全部单测）。
 - 副作用（信号 / 外部命令）只发生在 `terminate_process`、`_group_gone`、`_wait_group_gone`（signal 0 探测）与 `_windows_taskkill`。
 
@@ -258,8 +258,10 @@ CI 事实（以 `.github/workflows/integration-test.yml` 为准；AGENTS.md 的�
 | 风险 | 缓解 |
 |---|---|
 | `start_new_session=True` 使 agent 子进程失去控制终端；print 模式的 pi/claude/kimi 预期无感，但 CI 无法用真实 agent 验证 | U1 用真实 pi 验；stdin 仍为管道/继承 fd、stdout/stderr 仍为管道，`isatty` 结果不变 |
+| `start_new_session=True` 同时使 agent **脱离终端信号**：SIGHUP / 前台组信号不再送达（前台运行时关闭终端会留下孤儿 agent）；Ctrl+C 经 KeyboardInterrupt → `terminate_process` 处理 | 已知边界；PR 描述写明；Ctrl+C 路径由 KeyboardInterrupt 分支覆盖（review minor #2） |
+| Windows 超时按设计多花约 grace + 两次 `taskkill` 启动时间：`taskkill /T` 不带 `/F` 对控制台应用会被拒绝，每个超时约 +5 s | 已知边界；测试时延预算放宽到 `timeout + 4×grace + 6`；`_windows_taskkill` 自身 10 s 超时并吞掉其 `TimeoutExpired`（review minor #3） |
 | 读者线程在子孙进程持有管道时被放弃，其 `readline` 持有的 fd 直到该子孙退出才释放 | daemon 线程不阻塞解释器退出；主流程不等它们 |
-| grace 让超时延迟：正常路径 ≤ timeout + 2×grace；SIGKILL 已发但组内残员未退的罕见情形再 ≤ 2×grace（§6.5 防御性调用） | 与现有 `cancel()`/KeyboardInterrupt 分支一致，可接受；测试可 monkeypatch 常量 |
+| grace 让超时延迟：正常路径 ≤ timeout + 2×grace；组内残员阶段（SIGTERM 后组未退、SIGKILL 后组未退、§6.5 防御性收尾）各可能再加 ≤ 2×grace | 与现有 `cancel()`/KeyboardInterrupt 分支一致，可接受；测试可 monkeypatch 常量 |
 | 超时真正生效后，原本"永久 running"的挂死 CR 变成 `timeout`，并按 #202 计入 failure guard 冷却 | 这是 #202 的原设计意图；PR 描述写明行为变化 |
 | 外部 cancel 路径的 status 仍为 FAILED（rc=-15） | 已知边界（非目标）；其账本由 `_cancel_requested` 标 `partial`/`cancelled`；status 语义如需统一另开 issue |
 | 强杀（SIGKILL）下 pi 可能来不及刷盘最后一个 turn | 账本标 `partial` 正是为此；D6 的 grace 给 SIGTERM 路径刷盘机会 |

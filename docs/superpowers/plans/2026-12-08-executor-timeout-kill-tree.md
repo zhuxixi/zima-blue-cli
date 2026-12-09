@@ -2034,3 +2034,61 @@ git -C <WT> commit -m "chore: gate fixes for #244"
 | U3 | — | optional Windows manual check; CI windows-latest covers the code path |
 
 Every implementation task maps to at least one acceptance ID, and every automated acceptance ID maps to a task. U1–U3 are user-run by design (spec §9/§10) and are tracked in the PR description, not in code.
+
+---
+
+## Fix wave after final review (2026-12-09)
+
+The whole-branch review (3 Important + several Minor findings) was addressed in
+one wave on top of `cd07773`; all fixes are TDD'd (RED → fix → GREEN):
+
+1. **D10 was unreachable in production** — `terminate_process` computed
+   `process.poll()` before `_posix_target(pid, tree)`; `poll()` reaps the
+   zombie direct child, a reaped pid no longer answers `os.getpgid`, so a dead
+   child with live grandchildren degraded to a pid-only no-op that returned
+   `"exited"`. The POSIX branch now resolves the group target **before**
+   `poll()` (a zombie still answers `getpgid`), and a `ProcessLookupError`
+   from `getpgid` falls back to `("pgid", pid)` under the `tree=True`
+   contract (`pid == os.getpgrp()` still returns `("pid", pid)`). Tests:
+   `test_posix_target_reaped_pid_falls_back_to_pgid`,
+   `test_posix_target_reaped_pid_in_our_own_group_falls_back_to_pid`,
+   `test_posix_target_generic_oserror_falls_back_to_pid`,
+   `test_already_reaped_child_with_live_group_still_signals_group`
+   (`tests/unit/test_process_control.py`) and
+   `test_dead_child_with_grandchild_holding_stdout_is_tree_killed`
+   (`tests/unit/test_executor_run_command.py`, real processes).
+2. **Unexpected exception after Popen left the agent alive** — everything after
+   `self._current_process = process` in `_run_command` is now wrapped in
+   `except BaseException: terminate_process(process); raise` (the stdin-handle
+   `finally` stays outermost), so the docstring's "child reaped on return or
+   raise" holds even when a reader thread fails to start. Test:
+   `test_unexpected_error_after_popen_kills_the_child`
+   (`tests/unit/test_executor_run_command.py`).
+3. **Timeout/cancel output stayed diagnostic only** (spec §2 non-goal) —
+   captured output on TIMEOUT/CANCELLED no longer opens the postExec
+   `requireReview` gate (`has_review_signal=False`) and no longer feeds the
+   failure guard (`classify_execution_result` sees `stdout=""`). Tests:
+   `test_timeout_output_is_not_a_review_signal_for_postexec`,
+   `test_timeout_output_is_not_a_review_signal_for_failure_guard`
+   (`tests/unit/test_executor_timeout.py`).
+4. **Pump deadline postponed by a fast producer** — after a successful
+   `q.get(...)` past the deadline, the item is put back and
+   `_pump_streams` returns `PumpHandle(True, ...)` instead of consuming the
+   queue forever. Test: `test_deadline_trips_even_when_output_keeps_flowing`
+   (`tests/unit/test_executor_pump.py`).
+5. **Windows-safe timing** — `_windows_taskkill` caps `taskkill` at
+   `timeout=10` and swallows its `TimeoutExpired`; elapsed budgets widened
+   from `timeout + 2*grace + 2` to `timeout + 4*grace + 6` in the three
+   scenario tests + the D10 regression test (`test_executor_run_command.py`)
+   and the two E2E tests (`test_issue244_timeout_kill.py`). Test:
+   `test_windows_taskkill_swallows_timeout_expired`
+   (`tests/unit/test_process_control.py`).
+6. **E2E hardening** — the #244 integration tests kill the parsed agent pid
+   in a `finally` when an assertion fails (SIGTERM; SIGKILL for the
+   `stream-stubborn` variant, which ignores SIGTERM), the grandchild unit
+   tests do the same for child + grandchild, and
+   `test_hanging_agent_killed_at_timeout_with_partial_ledger` now asserts
+   `~/.zima/temp/pjobs/hang-pjob-<execution_id>` does not exist (spec §9 A6).
+
+Spec §5 D6, §6.1 and §11 were aligned with the implemented ordering and
+latency budget (see the spec's 2026-12-09 wording).
