@@ -822,10 +822,8 @@ from __future__ import annotations
 import queue
 import subprocess
 import sys
-import threading
 import time
-
-import pytest
+from collections import Counter
 
 from zima.execution.executor import (
     PumpHandle,
@@ -854,7 +852,7 @@ def _reap(proc: subprocess.Popen) -> None:
             stream.close()
 
 
-def test_both_streams_eof_before_deadline_returns_not_timed_out_in_order():
+def test_both_streams_eof_before_deadline_returns_not_timed_out_in_per_stream_order():
     proc = _spawn(
         "import sys\n"
         "print('a', flush=True)\n"
@@ -863,10 +861,19 @@ def test_both_streams_eof_before_deadline_returns_not_timed_out_in_order():
     )
     try:
         emitted: list[tuple[str, str]] = []
-        handle = _pump_streams(proc, lambda tag, line: emitted.append((tag, line)), time.monotonic() + 10)
+        handle = _pump_streams(
+            proc, lambda tag, line: emitted.append((tag, line)), time.monotonic() + 10
+        )
         assert handle.timed_out is False
         assert len(handle.readers) == 2
-        assert emitted == [("stdout", "a\n"), ("stderr", "b\n"), ("stdout", "c\n")]
+        # Contract: per-stream order is preserved; cross-stream order depends on
+        # the two reader threads' scheduling, so only compare per-stream order
+        # and the exact multiset of (tag, line) pairs.
+        assert [line for tag, line in emitted if tag == "stdout"] == ["a\n", "c\n"]
+        assert [line for tag, line in emitted if tag == "stderr"] == ["b\n"]
+        assert Counter(emitted) == Counter(
+            [("stdout", "a\n"), ("stderr", "b\n"), ("stdout", "c\n")]
+        )
         assert proc.wait(timeout=5) == 0
     finally:
         _reap(proc)
@@ -962,8 +969,6 @@ def test_remaining_none_past_and_future():
 
 
 def test_console_emit_appends_and_guards_write_errors(monkeypatch, capsys):
-    import io
-
     sinks = {"stdout": [], "stderr": []}
     _console_emit("stdout", "hello\n", sinks)
     assert sinks["stdout"] == ["hello\n"]
@@ -988,7 +993,7 @@ Expected: FAIL at import — `ImportError: cannot import name 'PumpHandle' from 
 
 - [ ] **Step 3: Implement in `zima/execution/executor.py`**
 
-Add to the top-level imports (alphabetical, after `import os`): `import queue`, `import subprocess` (exists), `import sys`, `import threading`, `import time`; extend `from typing import Optional` to `from typing import Callable, Optional, Tuple`; add `from zima.execution.process_control import terminate_process` next to the other `zima.execution` imports.
+Add to the top-level imports (alphabetical, after `import os`): `import queue`, `import subprocess` (exists), `import sys`, `import threading`, `import time`; extend `from typing import Optional` to `from typing import Callable, Optional, Tuple`. (Do **not** import `terminate_process` in this task — nothing uses it until Task 4, and an unused import fails the lint step.)
 
 Insert the following **after** the `ExecutionResult` class (before `class ExecutionStatus` or wherever `ExecutionResult` ends — keep module-level order: dataclasses first, helpers after):
 
@@ -1319,7 +1324,7 @@ Expected: the three scenario tests hang until pytest's collection… — avoid t
 
 - [ ] **Step 3: Replace `_run_command`'s body**
 
-In `zima/execution/executor.py`, replace the whole `_run_command` method (from `def _run_command(` through the `finally:` block that closes `stdin_handle`) with:
+In `zima/execution/executor.py`, first add `from zima.execution.process_control import terminate_process` next to the other `zima.execution` imports (Task 3 deliberately left it out because it was unused there). Then replace the whole `_run_command` method (from `def _run_command(` through the `finally:` block that closes `stdin_handle`) with:
 
 ```python
     def _run_command(
