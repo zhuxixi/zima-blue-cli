@@ -535,3 +535,100 @@ class TestFormatUsageLine:
         assert format_usage_line(usage) == (
             "Usage:  in 0 / out 0  ·  est. $0.00  ·  parent 0% / children 0%"
         )
+
+
+class TestPartialFlag:
+    """#244: ledgers collected after zima terminated the agent are marked partial."""
+
+    @staticmethod
+    def _session_dir_with_one_message(tmp_path):
+        session_dir = tmp_path / "pi-sessions"
+        session_dir.mkdir()
+        (session_dir / "s.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "provider": "fake",
+                        "model": "fake",
+                        "usage": {
+                            "input": 120,
+                            "output": 30,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "totalTokens": 150,
+                            "cost": {"total": 0.0001},
+                        },
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return session_dir
+
+    def test_partial_reason_adds_flag_and_reason(self, tmp_path):
+        usage = collect_usage(
+            self._session_dir_with_one_message(tmp_path), partial_reason="timeout"
+        )
+        assert usage["collected"] is True
+        assert usage["partial"] is True
+        assert usage["partial_reason"] == "timeout"
+        assert usage["totals"]["total_tokens"] == 150
+
+    def test_cancelled_reason_is_accepted(self, tmp_path):
+        usage = collect_usage(
+            self._session_dir_with_one_message(tmp_path), partial_reason="cancelled"
+        )
+        assert usage["partial"] is True and usage["partial_reason"] == "cancelled"
+
+    def test_default_is_not_partial_and_has_no_reason_key(self, tmp_path):
+        usage = collect_usage(self._session_dir_with_one_message(tmp_path))
+        assert usage["partial"] is False
+        assert "partial_reason" not in usage
+
+    @pytest.mark.parametrize(
+        "call, reason",
+        [
+            (lambda d: collect_usage(None), "no_session_dir"),
+            (lambda d: collect_usage(d / "absent"), "no_session_dir"),
+            (lambda d: collect_usage(d / "empty-dir"), "empty"),
+            (lambda d: collect_usage(d, agent_type="claude"), "unsupported_agent_type"),
+        ],
+    )
+    def test_failed_shapes_gain_no_partial_key(self, tmp_path, call, reason):
+        (tmp_path / "empty-dir").mkdir()
+        usage = call(tmp_path)
+        assert usage == {"collected": False, "reason": reason}
+
+    def test_parse_error_shape_has_no_partial_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("zima.execution.usage_collector.merge_usage", lambda p, c: 1 / 0)
+        usage = collect_usage(
+            self._session_dir_with_one_message(tmp_path), partial_reason="timeout"
+        )
+        assert usage == {"collected": False, "reason": "parse_error"}
+
+    def test_format_usage_line_renders_partial_with_reason(self):
+        usage = {
+            "collected": True,
+            "partial": True,
+            "partial_reason": "timeout",
+            "totals": {"input": 120, "output": 30, "total_tokens": 150, "cost_usd": 0.0001},
+            "by_role": {"parent": {"total_tokens": 150}},
+        }
+        line = format_usage_line(usage)
+        assert line.startswith("Usage:")
+        assert line.endswith("  ·  partial (timeout)")
+
+    def test_format_usage_line_partial_without_reason_falls_back(self):
+        usage = {"collected": True, "partial": True, "totals": {}, "by_role": {}}
+        assert format_usage_line(usage).endswith("  ·  partial (terminated)")
+
+    def test_format_usage_line_legacy_record_without_partial_key_is_unchanged(self):
+        usage = {
+            "collected": True,
+            "totals": {"input": 120, "output": 30, "total_tokens": 150, "cost_usd": 0.0001},
+            "by_role": {"parent": {"total_tokens": 150}},
+        }
+        assert "partial" not in format_usage_line(usage)
