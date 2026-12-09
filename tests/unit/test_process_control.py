@@ -309,7 +309,7 @@ def win32(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     state = {"calls": [], "hook": None}
 
-    def fake_run(argv, capture_output, check):
+    def fake_run(argv, capture_output, check, timeout=None):
         state["calls"].append(list(argv))
         if state["hook"] is not None:
             state["hook"](list(argv))
@@ -352,7 +352,7 @@ def test_windows_tree_false_uses_terminate_then_kill(win32):
 def test_windows_taskkill_argv_and_swallows_oserror(monkeypatch):
     seen: list[list[str]] = []
 
-    def fake_run(argv, capture_output, check):
+    def fake_run(argv, capture_output, check, timeout=None):
         seen.append(list(argv))
         raise OSError("no taskkill")
 
@@ -365,6 +365,19 @@ def test_windows_taskkill_argv_and_swallows_oserror(monkeypatch):
         ["taskkill", "/T", "/PID", str(PID)],
         ["taskkill", "/F", "/T", "/PID", str(PID)],
     ]
+
+
+def test_windows_taskkill_swallows_timeout_expired(monkeypatch):
+    """A taskkill stuck past its own timeout must not escape the helper (#244)."""
+
+    def fake_run(argv, capture_output, check, timeout=None):
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+
+    from zima.execution import process_control as pc
+
+    monkeypatch.setattr(pc.subprocess, "run", fake_run)
+    _windows_taskkill(PID, force=False)  # must not raise
+    _windows_taskkill(PID, force=True)  # must not raise
 
 
 def test_never_raises_when_signal_raises_oserror(posix):

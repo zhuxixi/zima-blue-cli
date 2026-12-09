@@ -116,8 +116,8 @@ def _windows_taskkill(pid: int, *, force: bool) -> None:
     if force:
         argv.insert(1, "/F")
     try:
-        subprocess.run(argv, capture_output=True, check=False)
-    except OSError:
+        subprocess.run(argv, capture_output=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 

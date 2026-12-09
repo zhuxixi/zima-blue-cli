@@ -7,6 +7,7 @@ B = silent agent, C = agent closed stdio but stayed alive.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -57,7 +58,9 @@ def _run_expecting_timeout(
 def test_scenario_a_streaming_agent_times_out_and_is_killed(monkeypatch):
     monkeypatch.setattr("zima.execution.process_control.TERMINATE_GRACE_SECONDS", 0.5)
     stub, exc, elapsed = _run_expecting_timeout(STREAMING, timeout=1)
-    assert elapsed < 1 + 2 * 0.5 + 2
+    # Windows taskkill /T without /F is refused for console apps, so each
+    # Windows timeout costs about +5 s plus two taskkill spawns.
+    assert elapsed < 1 + 4 * 0.5 + 6
     assert exc.timeout == 1
     assert "tick" in (exc.stdout or "")
     pid = stub._current_process.pid
@@ -68,7 +71,9 @@ def test_scenario_a_streaming_agent_times_out_and_is_killed(monkeypatch):
 def test_scenario_b_silent_agent_times_out_and_is_killed(monkeypatch):
     monkeypatch.setattr("zima.execution.process_control.TERMINATE_GRACE_SECONDS", 0.5)
     stub, exc, elapsed = _run_expecting_timeout(SILENT, timeout=1)
-    assert elapsed < 1 + 2 * 0.5 + 2
+    # Windows taskkill /T without /F is refused for console apps, so each
+    # Windows timeout costs about +5 s plus two taskkill spawns.
+    assert elapsed < 1 + 4 * 0.5 + 6
     assert exc.stdout == ""
     _assert_dead(stub._current_process.pid)
 
@@ -84,7 +89,9 @@ def test_scenario_c_closed_stdio_but_alive_times_out(monkeypatch):
         "time.sleep(30)\n"
     )
     stub, exc, elapsed = _run_expecting_timeout(code, timeout=1)
-    assert elapsed < 1 + 2 * 0.5 + 2
+    # Windows taskkill /T without /F is refused for console apps, so each
+    # Windows timeout costs about +5 s plus two taskkill spawns.
+    assert elapsed < 1 + 4 * 0.5 + 6
     assert exc.stdout == "done\n"
     _assert_dead(stub._current_process.pid)
 
@@ -104,8 +111,15 @@ def test_grandchild_is_killed_with_the_tree(monkeypatch):
     grandchild = int(
         next(line for line in exc.stdout.splitlines() if line.startswith("GRANDCHILD")).split()[1]
     )
-    _assert_dead(stub._current_process.pid)
-    _assert_dead(grandchild)
+    child_pid = stub._current_process.pid
+    try:
+        _assert_dead(child_pid)
+        _assert_dead(grandchild)
+    finally:
+        # A failed tree-kill must not leave a 300-s sleeper behind.
+        for pid in (child_pid, grandchild):
+            if _is_pid_alive(pid):
+                os.kill(pid, signal.SIGTERM)
 
 
 @POSIX_ONLY
@@ -121,14 +135,22 @@ def test_dead_child_with_grandchild_holding_stdout_is_tree_killed(monkeypatch):
         "sys.exit(0)\n"
     )
     stub, exc, elapsed = _run_expecting_timeout(code, timeout=1)
-    assert elapsed < 1 + 2 * 0.5 + 6
+    # Windows taskkill /T without /F is refused for console apps, so each
+    # Windows timeout costs about +5 s plus two taskkill spawns.
+    assert elapsed < 1 + 4 * 0.5 + 6
     child_pid = stub._current_process.pid
     grandchild = int(
         next(line for line in exc.stdout.splitlines() if line.startswith("GRANDCHILD")).split()[1]
     )
-    assert child_pid != grandchild
-    _assert_dead(child_pid)
-    _assert_dead(grandchild)
+    try:
+        assert child_pid != grandchild
+        _assert_dead(child_pid)
+        _assert_dead(grandchild)
+    finally:
+        # A failed tree-kill must not leave a 300-s sleeper behind.
+        for pid in (child_pid, grandchild):
+            if _is_pid_alive(pid):
+                os.kill(pid, signal.SIGTERM)
 
 
 @POSIX_ONLY
