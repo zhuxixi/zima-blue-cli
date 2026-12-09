@@ -275,6 +275,24 @@ def _console_emit(tag: str, line: str, sinks: dict) -> None:
         pass
 
 
+#: Closed set of reasons a ledger can be marked partial with (#244).
+PARTIAL_REASON_TIMEOUT = "timeout"
+PARTIAL_REASON_CANCELLED = "cancelled"
+
+
+def _partial_reason(status: "ExecutionStatus", cancelled: bool = False) -> Optional[str]:
+    """Return why the usage ledger of this execution is partial, or None.
+
+    ``cancelled`` is the executor's own flag (set by :meth:`PJobExecutor.cancel`),
+    which also covers the external cancel path whose status ends up FAILED (rc=-15).
+    """
+    if status == ExecutionStatus.TIMEOUT:
+        return PARTIAL_REASON_TIMEOUT
+    if status == ExecutionStatus.CANCELLED or cancelled:
+        return PARTIAL_REASON_CANCELLED
+    return None
+
+
 def _friendly_error(exc: Exception) -> str:
     """Convert an exception to a user-friendly error message."""
     msg = str(exc)
@@ -321,6 +339,7 @@ class PJobExecutor:
         """Initialize executor."""
         self.config_manager = ConfigManager()
         self._current_process: Optional[subprocess.Popen] = None
+        self._cancel_requested: bool = False
         self._history = ExecutionHistory()
         self._actions_runner = ActionsRunner(
             history=self._history,
@@ -776,6 +795,7 @@ class PJobExecutor:
             # 10. Run main command
             result.status = ExecutionStatus.RUNNING
             self._current_process = None
+            self._cancel_requested = False
 
             # For Claude Code, pipe the prompt file as stdin
             stdin_file = prompt_file if bundle.agent.needs_stdin_pipe else None
@@ -801,22 +821,23 @@ class PJobExecutor:
             if pjob.spec.output.save_to:
                 self._save_output(result, pjob.spec.output)
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             result.status = ExecutionStatus.TIMEOUT
             result.returncode = 124
-            result.stderr = "Execution timed out"
+            result.stdout = exc.stdout or ""
+            result.stderr = exc.stderr or "Execution timed out"
             result.error_detail = f"Timeout after {pjob.spec.execution.timeout}s"
+            # _run_command already killed the tree; idempotent safety net for
+            # other callers/mocks (returns "exited" immediately when nothing lives).
+            if self._current_process is not None:
+                terminate_process(self._current_process)
         except KeyboardInterrupt:
             result.status = ExecutionStatus.CANCELLED
             result.returncode = 130
             result.stderr = "Execution cancelled by user (Ctrl+C)"
-            # Attempt to terminate subprocess gracefully
-            if self._current_process and self._current_process.poll() is None:
-                self._current_process.terminate()
-                try:
-                    self._current_process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._current_process.kill()
+            # Ctrl+C may land before Popen: guard like every other terminate site.
+            if self._current_process is not None:
+                terminate_process(self._current_process)
         except Exception as e:
             import traceback
 
@@ -980,6 +1001,7 @@ class PJobExecutor:
                     result.usage = collect_usage(
                         (temp_dir / "pi-sessions") if temp_dir else None,
                         agent_type=getattr(getattr(_bundle_for_usage, "agent", None), "type", ""),
+                        partial_reason=_partial_reason(result.status, self._cancel_requested),
                     )
                 except Exception:  # noqa: BLE001 - observability must not fail the run
                     result.usage = {"collected": False, "reason": "parse_error"}
@@ -1371,15 +1393,15 @@ class PJobExecutor:
         """
         Cancel the current execution.
 
+        Sets ``_cancel_requested`` so the usage ledger is marked partial even
+        though the status ends up FAILED (rc=-15) on this external-cancel path.
+
         Returns:
-            True if cancelled successfully
+            True if a live subprocess was terminated
         """
-        if self._current_process and self._current_process.poll() is None:
-            self._current_process.terminate()
-            try:
-                self._current_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._current_process.kill()
+        if self._current_process is not None and self._current_process.poll() is None:
+            self._cancel_requested = True
+            terminate_process(self._current_process)
             return True
         return False
 
