@@ -1760,7 +1760,7 @@ def _partial_reason(status: "ExecutionStatus", cancelled: bool = False) -> Optio
 - [ ] **Step 4: Run to verify pass**
 
 Run: `uv run --project <WT> pytest tests/unit/test_executor_timeout.py -q`
-Expected: 11 passed.
+Expected: 10 passed.
 
 - [ ] **Step 5: Regression + lint + commit**
 
