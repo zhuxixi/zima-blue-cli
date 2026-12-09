@@ -109,6 +109,29 @@ def test_grandchild_is_killed_with_the_tree(monkeypatch):
 
 
 @POSIX_ONLY
+def test_dead_child_with_grandchild_holding_stdout_is_tree_killed(monkeypatch):
+    """D10 regression: the direct child dies (and becomes a zombie) while a
+    grandchild holding stdout keeps the group alive.  The group target must be
+    resolved BEFORE poll() reaps the zombie, or the group is never signalled."""
+    monkeypatch.setattr("zima.execution.process_control.TERMINATE_GRACE_SECONDS", 0.5)
+    code = (
+        "import subprocess, sys\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        "print('GRANDCHILD', g.pid, flush=True)\n"
+        "sys.exit(0)\n"
+    )
+    stub, exc, elapsed = _run_expecting_timeout(code, timeout=1)
+    assert elapsed < 1 + 2 * 0.5 + 6
+    child_pid = stub._current_process.pid
+    grandchild = int(
+        next(line for line in exc.stdout.splitlines() if line.startswith("GRANDCHILD")).split()[1]
+    )
+    assert child_pid != grandchild
+    _assert_dead(child_pid)
+    _assert_dead(grandchild)
+
+
+@POSIX_ONLY
 def test_child_leads_its_own_process_group():
     stub = _Stub()
     rc, out, err, pid = PJobExecutor._run_command(

@@ -38,12 +38,22 @@ def _posix_target(pid: int, tree: bool) -> Tuple[str, int]:
 
     A group target is only used when the child leads its own process group
     (``Popen(start_new_session=True)``).  We never signal our own group.
+
+    A ``ProcessLookupError`` from ``os.getpgid`` means the pid was already
+    reaped elsewhere; under the ``tree=True`` contract (``start_new_session``
+    makes pgid == pid) the group is still addressable, so the fallback is
+    ``("pgid", pid)`` — unless that pid leads our own group.  Any other
+    ``OSError`` keeps the pid-only fallback.
     """
     if not tree:
         return "pid", pid
     try:
         pgid = os.getpgid(pid)
-    except (ProcessLookupError, OSError):
+    except ProcessLookupError:
+        if pid == os.getpgrp():
+            return "pid", pid
+        return "pgid", pid
+    except OSError:
         return "pid", pid
     if pgid == os.getpgrp():
         return "pid", pid
@@ -142,9 +152,10 @@ def terminate_process(
     """
     grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
     pid = process.pid
-    child_alive = process.poll() is None
 
     if sys.platform == "win32":
+        # os.getpgid does not exist on Windows, so poll() first is safe here.
+        child_alive = process.poll() is None
         if not child_alive:
             # taskkill /T enumerates children through their parent; with the parent
             # gone there is nothing left to walk.
@@ -168,7 +179,13 @@ def terminate_process(
         _wait(process, grace)
         return OUTCOME_KILLED
 
+    # POSIX: resolve the group target BEFORE reaping the direct child. poll()
+    # reaps a zombie, and a reaped pid no longer answers os.getpgid, so
+    # resolving the target after poll() would degrade a dead direct child
+    # (whose descendants still live in its group) to a pid-only no-op — the
+    # exact scenario the tree contract exists for (#244).
     target = _posix_target(pid, tree)
+    child_alive = process.poll() is None
     kind, value = target
     if kind == "pgid":
         if not child_alive and _group_gone(value):

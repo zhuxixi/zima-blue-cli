@@ -122,8 +122,27 @@ def test_posix_target_pid_when_tree_disabled(posix):
     assert _posix_target(PID, tree=False) == ("pid", PID)
 
 
-def test_posix_target_pid_when_getpgid_fails(posix):
+def test_posix_target_reaped_pid_falls_back_to_pgid(posix):
+    """ProcessLookupError from getpgid means the pid was reaped elsewhere.
+
+    Under the tree=True contract (start_new_session=True) pgid == pid, so the
+    group is still addressable and descendants in it must still be signalled
+    (D10); only our own group stays off-limits.
+    """
     posix.setattr(os, "getpgid", _raising(ProcessLookupError(PID)), raising=False)
+    assert _posix_target(PID, tree=True) == ("pgid", PID)
+
+
+def test_posix_target_reaped_pid_in_our_own_group_falls_back_to_pid(posix):
+    """A reaped pid that IS our own group leader must never be signalled as a group."""
+    posix.setattr(os, "getpgid", _raising(ProcessLookupError(PID)), raising=False)
+    posix.setattr(os, "getpgrp", lambda: PID, raising=False)
+    assert _posix_target(PID, tree=True) == ("pid", PID)
+
+
+def test_posix_target_generic_oserror_falls_back_to_pid(posix):
+    """Any other OSError (e.g. EPERM) keeps the pid-only fallback."""
+    posix.setattr(os, "getpgid", _raising(OSError("boom")), raising=False)
     assert _posix_target(PID, tree=True) == ("pid", PID)
 
 
@@ -212,6 +231,29 @@ def test_child_exited_but_group_alive_still_signals_group(posix):
     posix.setattr(os, "killpg", killpg, raising=False)
     assert terminate_process(proc, grace_seconds=0.01) == OUTCOME_KILLED
     assert sigs == [signal.SIGTERM, signal.SIGKILL]
+
+
+def test_already_reaped_child_with_live_group_still_signals_group(posix):
+    """D10 in production: the child was reaped elsewhere (getpgid raises), but
+    live descendants keep its group alive -> the group is still signalled
+    through the pgid == pid fallback."""
+    posix.setattr(os, "getpgid", _raising(ProcessLookupError(PID)), raising=False)
+    proc = FakeProcess(alive=False)
+    sigs: list[tuple[int, int]] = []
+    group_alive = [True]  # a grandchild keeps the group alive
+
+    def killpg(pgid, sig):
+        if sig == 0:
+            if not group_alive[0]:
+                raise ProcessLookupError(pgid)
+            return
+        sigs.append((pgid, sig))
+        if sig == signal.SIGKILL:
+            group_alive[0] = False  # the grandchild ignores SIGTERM, not SIGKILL
+
+    posix.setattr(os, "killpg", killpg, raising=False)
+    assert terminate_process(proc, grace_seconds=0.01) == OUTCOME_KILLED
+    assert sigs == [(PGID, signal.SIGTERM), (PGID, signal.SIGKILL)]
 
 
 def test_same_group_falls_back_to_single_pid(posix):
