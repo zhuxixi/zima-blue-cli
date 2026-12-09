@@ -1253,7 +1253,9 @@ def test_grandchild_is_killed_with_the_tree(monkeypatch):
         "    time.sleep(0.05)\n"
     )
     stub, exc, _ = _run_expecting_timeout(code, timeout=1)
-    grandchild = int(next(l for l in exc.stdout.splitlines() if l.startswith("GRANDCHILD")).split()[1])
+    grandchild = int(
+        next(line for line in exc.stdout.splitlines() if line.startswith("GRANDCHILD")).split()[1]
+    )
     _assert_dead(stub._current_process.pid)
     _assert_dead(grandchild)
 
