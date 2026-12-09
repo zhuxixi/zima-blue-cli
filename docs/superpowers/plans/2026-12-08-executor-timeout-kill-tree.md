@@ -988,7 +988,7 @@ Expected: FAIL at import — `ImportError: cannot import name 'PumpHandle' from 
 
 - [ ] **Step 3: Implement in `zima/execution/executor.py`**
 
-Add to the top-level imports (alphabetical, after `import os`): `import queue`, `import subprocess` (exists), `import threading`, `import time`; extend `from typing import Optional` to `from typing import Callable, Optional, Tuple`; add `from zima.execution.process_control import terminate_process` next to the other `zima.execution` imports.
+Add to the top-level imports (alphabetical, after `import os`): `import queue`, `import subprocess` (exists), `import sys`, `import threading`, `import time`; extend `from typing import Optional` to `from typing import Callable, Optional, Tuple`; add `from zima.execution.process_control import terminate_process` next to the other `zima.execution` imports.
 
 Insert the following **after** the `ExecutionResult` class (before `class ExecutionStatus` or wherever `ExecutionResult` ends — keep module-level order: dataclasses first, helpers after):
 
@@ -1105,8 +1105,6 @@ def _console_emit(tag: str, line: str, sinks: dict) -> None:
     """
     sinks[tag].append(line)
     try:
-        import sys
-
         stream = sys.stdout if tag == "stdout" else sys.stderr
         stream.write(line)
         stream.flush()
@@ -1417,7 +1415,7 @@ In `zima/execution/executor.py`, replace the whole `_run_command` method (from `
                     pass
 ```
 
-Remove the now-unused `import sys` line that lived inside the old method body (the `sys` import moved into `_console_emit`).
+Remove the now-unused `import sys` line that lived inside the old method body (the module imports `sys` at the top since Task 3).
 
 - [ ] **Step 4: Run to verify pass**
 
