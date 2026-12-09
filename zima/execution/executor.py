@@ -943,10 +943,18 @@ class PJobExecutor:
                 and _fg_spr.get("pr_number")
             ):
                 try:
+                    # Timeout/cancel output is diagnostic only, never a review
+                    # signal: a review signal would win over the timeout status
+                    # and wrongly clear the failure-guard streak (#244 spec §2).
+                    _fg_stdout = (
+                        ""
+                        if result.status in (ExecutionStatus.TIMEOUT, ExecutionStatus.CANCELLED)
+                        else result.stdout
+                    )
                     _fg_outcome = classify_execution_result(
                         status=result.status.value,
                         returncode=result.returncode,
-                        stdout=result.stdout,
+                        stdout=_fg_stdout,
                         expect_review_verdict=True,
                     )
                     _fg_target = normalize_target(
@@ -1232,8 +1240,11 @@ class PJobExecutor:
                 # requireReview gate (#201): pass whether agent stdout carried
                 # a valid review signal (Status line / zima-review XML); actions
                 # with require_review=True are skipped when no review happened
-                # (e.g. E2BIG startup failure must not label needs-fix).
-                has_review_signal=has_valid_review_signal(result.stdout or ""),
+                # (e.g. E2BIG startup failure must not label needs-fix). Output
+                # captured on timeout/cancel is diagnostic only — the agent
+                # never finished, so it is never a review signal (#244).
+                has_review_signal=(not is_timeout_or_cancel)
+                and has_valid_review_signal(result.stdout or ""),
             )
             result.action_errors.extend(action_errors)
         except Exception as e:

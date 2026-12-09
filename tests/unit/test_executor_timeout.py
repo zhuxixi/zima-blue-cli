@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import subprocess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from zima.config.manager import ConfigManager
 from zima.execution.executor import ExecutionStatus, PJobExecutor, _partial_reason
+from zima.models.actions import ActionsConfig, PostExecAction, PreExecAction
 from zima.models.agent import AgentConfig
 from zima.models.pjob import PJobConfig
 from zima.models.workflow import WorkflowConfig
@@ -41,6 +42,42 @@ def pi_pjob(isolated_zima_home):
     workflow = WorkflowConfig.create(code="wf", name="WF", template="say hi")
     manager.save_config("workflow", "wf", workflow.to_dict())
     pjob = PJobConfig.create(code="pi-pjob", name="Pi PJob", agent="pi-agent", workflow="wf")
+    manager.save_config("pjob", "pi-pjob", pjob.to_dict())
+    return "pi-pjob"
+
+
+# Output that carries a complete review verdict; captured on a TIMEOUT it is
+# diagnostic evidence only, never a review signal (#244 spec §2 non-goal).
+REVIEW_SIGNAL_OUTPUT = (
+    "<zima-review><verdict>needs_fix</verdict></zima-review>\nStatus: needs_fix\n"
+)
+
+
+@pytest.fixture
+def pi_review_pjob(isolated_zima_home):
+    """A pi PJob with scan_pr preExec and a requireReview failure action.
+
+    Pins that timeout-captured output never acts as a review signal for the
+    postExec requireReview gate or the failure guard.
+    """
+    manager = ConfigManager()
+    agent = AgentConfig.create(code="pi-agent", name="Pi Agent", agent_type="pi", parameters={})
+    manager.save_config("agent", "pi-agent", agent.to_dict())
+    workflow = WorkflowConfig.create(code="wf", name="WF", template="say hi")
+    manager.save_config("workflow", "wf", workflow.to_dict())
+    pjob = PJobConfig.create(code="pi-pjob", name="Pi PJob", agent="pi-agent", workflow="wf")
+    pjob.spec.actions = ActionsConfig(
+        provider="github",
+        pre_exec=[PreExecAction(type="scan_pr", repo="o/r", label="zima:needs-review")],
+        post_exec=[
+            PostExecAction(
+                condition="failure",
+                type="add_label",
+                add_labels=["zima:needs-fix"],
+                require_review=True,
+            )
+        ],
+    )
     manager.save_config("pjob", "pi-pjob", pjob.to_dict())
     return "pi-pjob"
 
@@ -218,3 +255,55 @@ def test_cancel_flag_is_reset_per_execution(pi_pjob):
     ):
         executor.execute("pi-pjob")
     assert spy.calls[-1]["partial_reason"] is None
+
+
+def _timeout_with_review_output() -> subprocess.TimeoutExpired:
+    return subprocess.TimeoutExpired(cmd=["pi"], timeout=1, output=REVIEW_SIGNAL_OUTPUT, stderr="")
+
+
+def _actions_runner_stub() -> Mock:
+    """ActionsRunner stand-in: scan returns a target, run records its kwargs."""
+    runner = Mock()
+    runner.run_pre.return_value = {"repo": "o/r", "pr_number": "1"}
+    runner.run.return_value = []
+    return runner
+
+
+def test_timeout_output_is_not_a_review_signal_for_postexec(pi_review_pjob):
+    """Spec §2 non-goal: postExec trigger conditions stay unchanged, so output
+    captured on a TIMEOUT must not open the requireReview gate."""
+    executor = PJobExecutor()
+    runner = _actions_runner_stub()
+    with (
+        patch.object(executor, "_actions_runner", runner),
+        patch.object(executor, "_run_command", side_effect=_timeout_with_review_output()),
+        patch("zima.execution.executor.collect_usage", _UsageSpy()),
+    ):
+        result = executor.execute("pi-pjob")
+    assert result.status == ExecutionStatus.TIMEOUT
+    assert result.stdout == REVIEW_SIGNAL_OUTPUT  # kept as diagnostic evidence
+    assert runner.run.call_count == 1
+    assert runner.run.call_args.kwargs["has_review_signal"] is False
+
+
+def test_timeout_output_is_not_a_review_signal_for_failure_guard(pi_review_pjob):
+    """Spec §2 non-goal: the failure-guard mapping stays unchanged, so output
+    captured on a TIMEOUT must not classify as a valid review."""
+    from zima.execution.failure_guard import GuardOutcome
+
+    executor = PJobExecutor()
+    runner = _actions_runner_stub()
+    recorder = Mock(
+        return_value=GuardOutcome("invalid_timeout", countable_failure=True, clears_streak=False)
+    )
+    with (
+        patch.object(executor, "_actions_runner", runner),
+        patch.object(executor, "_run_command", side_effect=_timeout_with_review_output()),
+        patch("zima.execution.executor.classify_execution_result", recorder),
+        patch("zima.execution.executor.collect_usage", _UsageSpy()),
+    ):
+        result = executor.execute("pi-pjob")
+    assert result.status == ExecutionStatus.TIMEOUT
+    assert recorder.call_count == 1
+    assert recorder.call_args.kwargs["status"] == "timeout"
+    assert recorder.call_args.kwargs["stdout"] == ""
