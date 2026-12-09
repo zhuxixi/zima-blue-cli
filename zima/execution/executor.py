@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import copy
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Tuple
 
 from zima.config.manager import ConfigManager
 from zima.execution.actions_runner import (
@@ -149,6 +153,125 @@ class ExecutionResult:
             return (end - start).total_seconds()
         except Exception:
             return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Deadline-aware stdout/stderr pumping (#244)
+#
+# The old _run_command read stdout to EOF, then stderr to EOF, and only then
+# called wait(timeout=...) -- so the timeout never fired for a streaming or a
+# silent agent, and a chatty stderr could deadlock the sequential reads.  The
+# pump below reads both pipes concurrently on daemon threads while the caller's
+# thread consumes lines with a deadline.
+# ---------------------------------------------------------------------------
+
+#: Queued as ``line`` when a stream reaches EOF.
+_STREAM_EOF: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PumpHandle:
+    """Result of :func:`_pump_streams`: deadline verdict plus readers and queue.
+
+    ``readers``/``queue`` are handed back so the caller can drain whatever was
+    buffered before the deadline tripped (see :func:`drain_streams`).
+    """
+
+    timed_out: bool
+    readers: Tuple[threading.Thread, ...]
+    queue: "queue.Queue[Tuple[str, Optional[str]]]"
+
+
+def _reader(tag: str, stream, q: "queue.Queue") -> None:
+    """Thread body: copy lines from ``stream`` into ``q``; always announce EOF."""
+    try:
+        for line in stream:
+            q.put((tag, line))
+    except (OSError, ValueError):
+        pass
+    finally:
+        q.put((tag, _STREAM_EOF))
+
+
+def _pump_streams(
+    process: subprocess.Popen,
+    emit: Callable[[str, str], None],
+    deadline: Optional[float],
+) -> PumpHandle:
+    """Consume stdout and stderr until both reach EOF or ``deadline`` passes.
+
+    ``emit(tag, line)`` always runs on the caller's thread (console/log writes
+    stay single-threaded, as before).  Reader threads blocked by a descendant
+    that still holds a pipe are daemon threads and are simply abandoned.
+    """
+    q: "queue.Queue[Tuple[str, Optional[str]]]" = queue.Queue()
+    readers: list[threading.Thread] = []
+    pending: set[str] = set()
+    for tag, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        pending.add(tag)
+        if stream is None:
+            q.put((tag, _STREAM_EOF))
+            continue
+        thread = threading.Thread(
+            target=_reader, args=(tag, stream, q), name=f"zima-pump-{tag}", daemon=True
+        )
+        thread.start()
+        readers.append(thread)
+
+    while pending:
+        if deadline is None:
+            tag, line = q.get()
+        else:
+            remaining = deadline - time.monotonic()
+            try:
+                tag, line = q.get(timeout=max(0.0, remaining))
+            except queue.Empty:
+                return PumpHandle(True, tuple(readers), q)
+        if line is _STREAM_EOF:
+            pending.discard(tag)
+        else:
+            emit(tag, line)
+    return PumpHandle(False, tuple(readers), q)
+
+
+def drain_streams(
+    handle: PumpHandle,
+    emit: Callable[[str, str], None],
+    *,
+    settle_seconds: float = 1.0,
+) -> None:
+    """After termination: join readers briefly and emit whatever is still queued."""
+    for thread in handle.readers:
+        thread.join(timeout=settle_seconds)
+    while True:
+        try:
+            tag, line = handle.queue.get_nowait()
+        except queue.Empty:
+            return
+        if line is not _STREAM_EOF:
+            emit(tag, line)
+
+
+def _remaining(deadline: Optional[float]) -> Optional[float]:
+    """Seconds left until ``deadline`` (0.0 if passed); None when there is no deadline."""
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _console_emit(tag: str, line: str, sinks: dict) -> None:
+    """Append ``line`` to ``sinks[tag]`` and mirror it to sys.stdout/stderr.
+
+    The mirror is best-effort: Windows can raise ``OSError`` for some output,
+    and a lost console line must never fail the execution.
+    """
+    sinks[tag].append(line)
+    try:
+        stream = sys.stdout if tag == "stdout" else sys.stderr
+        stream.write(line)
+        stream.flush()
+    except (OSError, IOError):
+        pass
 
 
 def _friendly_error(exc: Exception) -> str:
