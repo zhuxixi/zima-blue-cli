@@ -1427,7 +1427,7 @@ Remove the now-unused `import sys` line that lived inside the old method body (t
 - [ ] **Step 4: Run to verify pass**
 
 Run: `uv run --project <WT> timeout 120 pytest tests/unit/test_executor_run_command.py -q`
-Expected: 8 passed (1 skipped on Windows).
+Expected: 8 passed (3 skipped on Windows: scenario C, grandchild, own-process-group).
 
 - [ ] **Step 5: Regression + lint + commit**
 
