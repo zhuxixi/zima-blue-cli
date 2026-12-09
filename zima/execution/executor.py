@@ -1300,34 +1300,48 @@ class PJobExecutor:
             )
             self._current_process = process
 
-            deadline = time.monotonic() + timeout if timeout > 0 else None
-            sinks: dict[str, list[str]] = {"stdout": [], "stderr": []}
+            try:
+                deadline = time.monotonic() + timeout if timeout > 0 else None
+                sinks: dict[str, list[str]] = {"stdout": [], "stderr": []}
 
-            def emit(tag: str, line: str) -> None:
-                _console_emit(tag, line, sinks)
+                def emit(tag: str, line: str) -> None:
+                    _console_emit(tag, line, sinks)
 
-            handle = _pump_streams(process, emit, deadline)
-            timed_out = handle.timed_out
-            returncode: Optional[int] = None
-            if not timed_out:
-                try:
-                    returncode = process.wait(timeout=_remaining(deadline))
-                except subprocess.TimeoutExpired:
-                    # Both pipes hit EOF but the child lingers (scenario C).
-                    timed_out = True
+                handle = _pump_streams(process, emit, deadline)
+                timed_out = handle.timed_out
+                returncode: Optional[int] = None
+                if not timed_out:
+                    try:
+                        returncode = process.wait(timeout=_remaining(deadline))
+                    except subprocess.TimeoutExpired:
+                        # Both pipes hit EOF but the child lingers (scenario C).
+                        timed_out = True
 
-            if timed_out:
-                terminate_process(process)
-                drain_streams(handle, emit)
-                raise subprocess.TimeoutExpired(
-                    command,
-                    timeout,
-                    output="".join(sinks["stdout"]),
-                    stderr="".join(sinks["stderr"]),
+                if timed_out:
+                    terminate_process(process)
+                    drain_streams(handle, emit)
+                    raise subprocess.TimeoutExpired(
+                        command,
+                        timeout,
+                        output="".join(sinks["stdout"]),
+                        stderr="".join(sinks["stderr"]),
+                    )
+
+                assert returncode is not None
+                return (
+                    returncode,
+                    "".join(sinks["stdout"]),
+                    "".join(sinks["stderr"]),
+                    process.pid,
                 )
-
-            assert returncode is not None
-            return returncode, "".join(sinks["stdout"]), "".join(sinks["stderr"]), process.pid
+            except BaseException:
+                # An unexpected error (e.g. a reader thread failing to start) must
+                # not leave the agent running under execute()'s finally block.
+                # The timeout path lands here too, with the child already reaped
+                # by terminate_process(), so the poll() guard is a no-op there.
+                if process.poll() is None:
+                    terminate_process(process)
+                raise
         finally:
             # Ensure stdin file handle is closed
             if stdin_handle:

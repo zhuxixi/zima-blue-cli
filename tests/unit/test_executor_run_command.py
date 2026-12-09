@@ -145,6 +145,28 @@ def test_child_leads_its_own_process_group():
     assert rc == 0 and out.strip() == "True"
 
 
+def test_unexpected_error_after_popen_kills_the_child(monkeypatch):
+    """An unexpected exception after Popen must not leave the agent running
+    under execute()'s finally block — the child is reaped before re-raising."""
+
+    def boom(process, emit, deadline):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("zima.execution.executor._pump_streams", boom)
+    stub = _Stub()
+    with pytest.raises(RuntimeError, match="boom"):
+        PJobExecutor._run_command(
+            stub,
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            env=dict(os.environ),
+            work_dir=str(Path.home()),
+            timeout=10,
+            stdin_file=None,
+        )
+    assert stub._current_process.poll() is not None  # direct child reaped
+    _assert_dead(stub._current_process.pid)
+
+
 def test_timeout_zero_means_no_deadline():
     stub = _Stub()
     rc, out, err, pid = PJobExecutor._run_command(
