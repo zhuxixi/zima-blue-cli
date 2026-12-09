@@ -127,6 +127,31 @@ def test_no_deadline_blocks_until_both_eof():
         _reap(proc)
 
 
+def test_deadline_trips_even_when_output_keeps_flowing():
+    """A producer faster than emit must not postpone the deadline indefinitely.
+
+    Without re-checking the deadline after a successful get(), a flood of
+    queued lines keeps the loop busy far past the deadline (200 lines * 20 ms
+    of emit time would pump for ~4 s past a 0.1 s deadline).
+    """
+
+    class FakeProc:
+        """Only .stdout/.stderr are needed; both are plain iterators."""
+
+        def __init__(self):
+            self.stdout = iter(f"line {i}\n" for i in range(200))
+            self.stderr = iter(())
+
+    def emit(tag, line):
+        time.sleep(0.02)
+
+    start = time.monotonic()
+    handle = _pump_streams(FakeProc(), emit, start + 0.1)
+    elapsed = time.monotonic() - start
+    assert handle.timed_out is True
+    assert elapsed < 2.0
+
+
 class _FakeThread:
     def __init__(self):
         self.joined_with = None
