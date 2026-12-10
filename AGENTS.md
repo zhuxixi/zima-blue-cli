@@ -209,6 +209,7 @@ PR reviews use three independent APIs. Different CR tools submit via different e
 - Daemon threading lock: use `RLock` not `Lock` (nested call chains will deadlock)
 - Windows taskkill: add `/T` to kill entire process tree (PJob child processes don't die with daemon)
 - Runtime paths must use `get_zima_home()` not `Path.home() / ".zima"` (respects ZIMA_HOME env var)
+- Agent subprocesses are started with `start_new_session=True` (own process group). Terminate them only through `zima.execution.process_control.terminate_process` (POSIX `killpg` / Windows `taskkill /T`); never hand-write terminate→wait→kill. Check liveness only via `history._is_pid_alive` (never `os.kill(pid, 0)` — on Windows it kills the target).
 
 ## Documentation
 

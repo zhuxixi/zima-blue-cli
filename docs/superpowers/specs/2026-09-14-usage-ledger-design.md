@@ -84,6 +84,8 @@ pi 会自行递归创建 `--session-dir` 指向的目录（实测 `--session-dir
 }
 ```
 
+**增量（#244）**：当 zima 自己终止了 agent（超时 / 取消）后再采集，账本额外带 `"partial": true` 与 `"partial_reason": "timeout" | "cancelled"`；正常完成的记录带 `"partial": false`，不带 `partial_reason`。失败形态 `{"collected": false, "reason": ...}` 不含这两个键。
+
 失败（fail-open）：
 
 ```json
@@ -111,6 +113,7 @@ Usage:  in 6.55M / out 10.7K  ·  est. $0.49  ·  parent 3% / children 97%
 （无数据时）  Usage:  unknown (no_session_dir)
 （非 pi 时）  Usage:  unknown (unsupported_agent_type)
 （老记录/执行中）  Usage:  unknown (not_collected)
+（被 zima 终止）  Usage:  in 150 / out 30  ·  est. $0.00  ·  parent 100% / children 0%  ·  partial (timeout)
 ```
 
 数值用人类可读单位（K/M）保留两位小数；`parent/children` 占比按 `total_tokens` 算。

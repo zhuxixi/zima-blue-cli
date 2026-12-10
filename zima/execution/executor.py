@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import copy
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Tuple
 
 from zima.config.manager import ConfigManager
 from zima.execution.actions_runner import (
@@ -30,6 +34,7 @@ from zima.execution.failure_guard import (
     normalize_target,
 )
 from zima.execution.history import ExecutionHistory
+from zima.execution.process_control import terminate_process
 from zima.execution.usage_collector import collect_usage
 from zima.models.config_bundle import ConfigBundle
 from zima.models.pjob import Overrides, PJobConfig
@@ -151,6 +156,148 @@ class ExecutionResult:
             return 0.0
 
 
+# ---------------------------------------------------------------------------
+# Deadline-aware stdout/stderr pumping (#244)
+#
+# The old _run_command read stdout to EOF, then stderr to EOF, and only then
+# called wait(timeout=...) -- so the timeout never fired for a streaming or a
+# silent agent, and a chatty stderr could deadlock the sequential reads.  The
+# pump below reads both pipes concurrently on daemon threads while the caller's
+# thread consumes lines with a deadline.
+# ---------------------------------------------------------------------------
+
+#: Queued as ``line`` when a stream reaches EOF.
+_STREAM_EOF: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PumpHandle:
+    """Result of :func:`_pump_streams`: deadline verdict plus readers and queue.
+
+    ``readers``/``queue`` are handed back so the caller can drain whatever was
+    buffered before the deadline tripped (see :func:`drain_streams`).
+    """
+
+    timed_out: bool
+    readers: Tuple[threading.Thread, ...]
+    queue: "queue.Queue[Tuple[str, Optional[str]]]"
+
+
+def _reader(tag: str, stream, q: "queue.Queue") -> None:
+    """Thread body: copy lines from ``stream`` into ``q``; always announce EOF."""
+    try:
+        for line in stream:
+            q.put((tag, line))
+    except (OSError, ValueError):
+        pass
+    finally:
+        q.put((tag, _STREAM_EOF))
+
+
+def _pump_streams(
+    process: subprocess.Popen,
+    emit: Callable[[str, str], None],
+    deadline: Optional[float],
+) -> PumpHandle:
+    """Consume stdout and stderr until both reach EOF or ``deadline`` passes.
+
+    ``emit(tag, line)`` always runs on the caller's thread (console/log writes
+    stay single-threaded, as before).  Reader threads blocked by a descendant
+    that still holds a pipe are daemon threads and are simply abandoned.
+    """
+    q: "queue.Queue[Tuple[str, Optional[str]]]" = queue.Queue()
+    readers: list[threading.Thread] = []
+    pending: set[str] = set()
+    for tag, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+        pending.add(tag)
+        if stream is None:
+            q.put((tag, _STREAM_EOF))
+            continue
+        thread = threading.Thread(
+            target=_reader, args=(tag, stream, q), name=f"zima-pump-{tag}", daemon=True
+        )
+        thread.start()
+        readers.append(thread)
+
+    while pending:
+        if deadline is None:
+            tag, line = q.get()
+        else:
+            remaining = deadline - time.monotonic()
+            try:
+                tag, line = q.get(timeout=max(0.0, remaining))
+            except queue.Empty:
+                return PumpHandle(True, tuple(readers), q)
+            if time.monotonic() >= deadline:
+                # A producer faster than emit must not postpone the deadline
+                # indefinitely: put the unconsumed item back and stop pumping.
+                q.put((tag, line))
+                return PumpHandle(True, tuple(readers), q)
+        if line is _STREAM_EOF:
+            pending.discard(tag)
+        else:
+            emit(tag, line)
+    return PumpHandle(False, tuple(readers), q)
+
+
+def drain_streams(
+    handle: PumpHandle,
+    emit: Callable[[str, str], None],
+    *,
+    settle_seconds: float = 1.0,
+) -> None:
+    """After termination: join readers briefly and emit whatever is still queued."""
+    for thread in handle.readers:
+        thread.join(timeout=settle_seconds)
+    while True:
+        try:
+            tag, line = handle.queue.get_nowait()
+        except queue.Empty:
+            return
+        if line is not _STREAM_EOF:
+            emit(tag, line)
+
+
+def _remaining(deadline: Optional[float]) -> Optional[float]:
+    """Seconds left until ``deadline`` (0.0 if passed); None when there is no deadline."""
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _console_emit(tag: str, line: str, sinks: dict) -> None:
+    """Append ``line`` to ``sinks[tag]`` and mirror it to sys.stdout/stderr.
+
+    The mirror is best-effort: Windows can raise ``OSError`` for some output,
+    and a lost console line must never fail the execution.
+    """
+    sinks[tag].append(line)
+    try:
+        stream = sys.stdout if tag == "stdout" else sys.stderr
+        stream.write(line)
+        stream.flush()
+    except (OSError, IOError):
+        pass
+
+
+#: Closed set of reasons a ledger can be marked partial with (#244).
+PARTIAL_REASON_TIMEOUT = "timeout"
+PARTIAL_REASON_CANCELLED = "cancelled"
+
+
+def _partial_reason(status: "ExecutionStatus", cancelled: bool = False) -> Optional[str]:
+    """Return why the usage ledger of this execution is partial, or None.
+
+    ``cancelled`` is the executor's own flag (set by :meth:`PJobExecutor.cancel`),
+    which also covers the external cancel path whose status ends up FAILED (rc=-15).
+    """
+    if status == ExecutionStatus.TIMEOUT:
+        return PARTIAL_REASON_TIMEOUT
+    if status == ExecutionStatus.CANCELLED or cancelled:
+        return PARTIAL_REASON_CANCELLED
+    return None
+
+
 def _friendly_error(exc: Exception) -> str:
     """Convert an exception to a user-friendly error message."""
     msg = str(exc)
@@ -197,6 +344,7 @@ class PJobExecutor:
         """Initialize executor."""
         self.config_manager = ConfigManager()
         self._current_process: Optional[subprocess.Popen] = None
+        self._cancel_requested: bool = False
         self._history = ExecutionHistory()
         self._actions_runner = ActionsRunner(
             history=self._history,
@@ -652,6 +800,7 @@ class PJobExecutor:
             # 10. Run main command
             result.status = ExecutionStatus.RUNNING
             self._current_process = None
+            self._cancel_requested = False
 
             # For Claude Code, pipe the prompt file as stdin
             stdin_file = prompt_file if bundle.agent.needs_stdin_pipe else None
@@ -677,22 +826,23 @@ class PJobExecutor:
             if pjob.spec.output.save_to:
                 self._save_output(result, pjob.spec.output)
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             result.status = ExecutionStatus.TIMEOUT
             result.returncode = 124
-            result.stderr = "Execution timed out"
+            result.stdout = exc.stdout or ""
+            result.stderr = exc.stderr or "Execution timed out"
             result.error_detail = f"Timeout after {pjob.spec.execution.timeout}s"
+            # _run_command already killed the tree; idempotent safety net for
+            # other callers/mocks (returns "exited" immediately when nothing lives).
+            if self._current_process is not None:
+                terminate_process(self._current_process)
         except KeyboardInterrupt:
             result.status = ExecutionStatus.CANCELLED
             result.returncode = 130
             result.stderr = "Execution cancelled by user (Ctrl+C)"
-            # Attempt to terminate subprocess gracefully
-            if self._current_process and self._current_process.poll() is None:
-                self._current_process.terminate()
-                try:
-                    self._current_process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._current_process.kill()
+            # Ctrl+C may land before Popen: guard like every other terminate site.
+            if self._current_process is not None:
+                terminate_process(self._current_process)
         except Exception as e:
             import traceback
 
@@ -798,10 +948,18 @@ class PJobExecutor:
                 and _fg_spr.get("pr_number")
             ):
                 try:
+                    # Timeout/cancel output is diagnostic only, never a review
+                    # signal: a review signal would win over the timeout status
+                    # and wrongly clear the failure-guard streak (#244 spec §2).
+                    _fg_stdout = (
+                        ""
+                        if result.status in (ExecutionStatus.TIMEOUT, ExecutionStatus.CANCELLED)
+                        else result.stdout
+                    )
                     _fg_outcome = classify_execution_result(
                         status=result.status.value,
                         returncode=result.returncode,
-                        stdout=result.stdout,
+                        stdout=_fg_stdout,
                         expect_review_verdict=True,
                     )
                     _fg_target = normalize_target(
@@ -856,6 +1014,7 @@ class PJobExecutor:
                     result.usage = collect_usage(
                         (temp_dir / "pi-sessions") if temp_dir else None,
                         agent_type=getattr(getattr(_bundle_for_usage, "agent", None), "type", ""),
+                        partial_reason=_partial_reason(result.status, self._cancel_requested),
                     )
                 except Exception:  # noqa: BLE001 - observability must not fail the run
                     result.usage = {"collected": False, "reason": "parse_error"}
@@ -1086,8 +1245,11 @@ class PJobExecutor:
                 # requireReview gate (#201): pass whether agent stdout carried
                 # a valid review signal (Status line / zima-review XML); actions
                 # with require_review=True are skipped when no review happened
-                # (e.g. E2BIG startup failure must not label needs-fix).
-                has_review_signal=has_valid_review_signal(result.stdout or ""),
+                # (e.g. E2BIG startup failure must not label needs-fix). Output
+                # captured on timeout/cancel is diagnostic only — the agent
+                # never finished, so it is never a review signal (#244).
+                has_review_signal=(not is_timeout_or_cancel)
+                and has_valid_review_signal(result.stdout or ""),
             )
             result.action_errors.extend(action_errors)
         except Exception as e:
@@ -1107,7 +1269,14 @@ class PJobExecutor:
         stdin_file: Optional[Path] = None,
     ) -> tuple[int, str, str, int]:
         """
-        Run the main agent command.
+        Run the main agent command under a real deadline.
+
+        The deadline covers the *reading* phase, not only the final ``wait()``:
+        a streaming or a silent agent is terminated at ``timeout`` seconds (#244).
+        On timeout the whole process tree is killed before
+        :class:`subprocess.TimeoutExpired` is raised, carrying the output captured
+        so far in ``output``/``stderr``.  On return or raise, the direct child has
+        been reaped.
 
         Args:
             command: Command arguments
@@ -1118,9 +1287,10 @@ class PJobExecutor:
 
         Returns:
             Tuple of (returncode, stdout, stderr, pid)
-        """
-        import sys
 
+        Raises:
+            subprocess.TimeoutExpired: If the deadline passed; the child tree is dead.
+        """
         cwd = work_dir if work_dir else None
         if cwd:
             Path(cwd).mkdir(parents=True, exist_ok=True)
@@ -1131,7 +1301,6 @@ class PJobExecutor:
             stdin_handle = open(stdin_file, "r", encoding="utf-8")
 
         try:
-            # Run command with real-time output
             process = subprocess.Popen(
                 command,
                 env=env,
@@ -1142,39 +1311,53 @@ class PJobExecutor:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # Own process group so terminate_process() can kill the whole tree.
+                start_new_session=True,
             )
-
             self._current_process = process
 
-            stdout_lines = []
-            stderr_lines = []
+            try:
+                deadline = time.monotonic() + timeout if timeout > 0 else None
+                sinks: dict[str, list[str]] = {"stdout": [], "stderr": []}
 
-            # Stream output in real-time with error protection
-            if process.stdout:
-                for line in process.stdout:
-                    stdout_lines.append(line)
+                def emit(tag: str, line: str) -> None:
+                    _console_emit(tag, line, sinks)
+
+                handle = _pump_streams(process, emit, deadline)
+                timed_out = handle.timed_out
+                returncode: Optional[int] = None
+                if not timed_out:
                     try:
-                        sys.stdout.write(line)
-                        sys.stdout.flush()
-                    except (OSError, IOError):
-                        # Windows may raise [Errno 22] Invalid argument for certain output
-                        # Continue execution without real-time display
-                        pass
+                        returncode = process.wait(timeout=_remaining(deadline))
+                    except subprocess.TimeoutExpired:
+                        # Both pipes hit EOF but the child lingers (scenario C).
+                        timed_out = True
 
-            if process.stderr:
-                for line in process.stderr:
-                    stderr_lines.append(line)
-                    try:
-                        sys.stderr.write(line)
-                        sys.stderr.flush()
-                    except (OSError, IOError):
-                        # Windows may raise [Errno 22] Invalid argument for certain output
-                        # Continue execution without real-time display
-                        pass
+                if timed_out:
+                    terminate_process(process)
+                    drain_streams(handle, emit)
+                    raise subprocess.TimeoutExpired(
+                        command,
+                        timeout,
+                        output="".join(sinks["stdout"]),
+                        stderr="".join(sinks["stderr"]),
+                    )
 
-            returncode = process.wait(timeout=timeout if timeout > 0 else None)
-
-            return returncode, "".join(stdout_lines), "".join(stderr_lines), process.pid
+                assert returncode is not None
+                return (
+                    returncode,
+                    "".join(sinks["stdout"]),
+                    "".join(sinks["stderr"]),
+                    process.pid,
+                )
+            except BaseException:
+                # An unexpected error (e.g. a reader thread failing to start) must
+                # not leave the agent running under execute()'s finally block.
+                # The timeout path lands here too, with the child already reaped
+                # by terminate_process(), so the poll() guard is a no-op there.
+                if process.poll() is None:
+                    terminate_process(process)
+                raise
         finally:
             # Ensure stdin file handle is closed
             if stdin_handle:
@@ -1240,15 +1423,15 @@ class PJobExecutor:
         """
         Cancel the current execution.
 
+        Sets ``_cancel_requested`` so the usage ledger is marked partial even
+        though the status ends up FAILED (rc=-15) on this external-cancel path.
+
         Returns:
-            True if cancelled successfully
+            True if a live subprocess was terminated
         """
-        if self._current_process and self._current_process.poll() is None:
-            self._current_process.terminate()
-            try:
-                self._current_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._current_process.kill()
+        if self._current_process is not None and self._current_process.poll() is None:
+            self._cancel_requested = True
+            terminate_process(self._current_process)
             return True
         return False
 
