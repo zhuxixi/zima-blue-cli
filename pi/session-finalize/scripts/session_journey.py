@@ -40,7 +40,7 @@ _SLUG_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+)(?![A-Za-z0-9_])"
 )
 _BARE_REF_RE = re.compile(r"(?<![A-Za-z0-9_&])#(\d+)(?![A-Za-z0-9_])")
-_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 _GH_QUERY_RE = re.compile(r"\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*(issue|pr|api)\b")
 _GH_REPO_FLAG_RE = re.compile(
     r"(?:^|\s)(?:-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b"
@@ -516,7 +516,43 @@ _TSV_ISSUE_RE = re.compile(r"^(\d+)\t(OPEN|CLOSED|MERGED)\t([^\t\r\n]+)", re.M)
 _TSV_PR_RE = re.compile(r"^(\d+)\t([^\t\r\n]+)\t[^\t\r\n]+\t(OPEN|CLOSED|MERGED|DRAFT)\b", re.M)
 _TRUNC_NUM_RE = re.compile(r'(?<!\\)"number"\s*:\s*(\d+)')
 _TRUNC_TITLE_RE = re.compile(r'(?<!\\)"title"\s*:\s*"((?:[^"\\]|\\.)*)"')
-_MILESTONE_OBJ_RE = re.compile(r'"milestone"\s*:\s*\{[^{}]*')
+_MILESTONE_KEY_RE = re.compile(r'(?<!\\)"milestone"\s*:\s*\{')
+
+
+def _find_milestone_spans(scan: str, decoder: json.JSONDecoder) -> list[tuple[int, int]]:
+    """Locate character spans `(start, end)` of nested `"milestone": { ... }` objects."""
+    spans: list[tuple[int, int]] = []
+    for match in _MILESTONE_KEY_RE.finditer(scan):
+        brace_start = match.end() - 1
+        try:
+            _, end = decoder.raw_decode(scan, brace_start)
+        except json.JSONDecodeError:
+            end = len(scan)
+        spans.append((brace_start, end))
+    return spans
+
+
+def _span_end_for(offset: int, spans: list[tuple[int, int]]) -> int | None:
+    for start, end in spans:
+        if start <= offset < end:
+            return end
+    return None
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if end <= cursor:
+            continue
+        seg_start = max(start, cursor)
+        parts.append(text[cursor:seg_start])
+        parts.append("{}")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _normalize_title(value: str) -> str:
@@ -606,6 +642,7 @@ def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]
 
     # Layer 1: embedded JSON objects / arrays via bounded raw_decode scan
     decoder = json.JSONDecoder()
+    milestone_spans = _find_milestone_spans(scan, decoder)
     pos = 0
     attempts = 0
     length = len(scan)
@@ -620,6 +657,10 @@ def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]
             start = brace
         else:
             start = min(brace, bracket)
+        milestone_end = _span_end_for(start, milestone_spans)
+        if milestone_end is not None:
+            pos = max(milestone_end, start + 1)
+            continue
         attempts += 1
         try:
             obj, end = decoder.raw_decode(scan, start)
@@ -670,19 +711,17 @@ def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]
             entries.append({"number": number, "title": title, "kind": "pr", "repo": default_repo})
             captured_numbers.add(number)
 
-    # Layer 4: truncated JSON regex fallback (for numbers not captured in layer 1)
-    milestone_numbers = {
-        int(num_match.group(1))
-        for m_obj in _MILESTONE_OBJ_RE.finditer(scan)
-        for num_match in _TRUNC_NUM_RE.finditer(m_obj.group(0))
-    }
-    num_matches = list(_TRUNC_NUM_RE.finditer(scan))
+    # Layer 4: truncated JSON regex fallback (for numbers not captured in layer 1).
+    # Mask milestone spans first so neither milestone numbers nor milestone titles
+    # bleed into the outer issue's regex window, even when issue and milestone share a number.
+    masked_scan = _mask_spans(scan, milestone_spans)
+    num_matches = list(_TRUNC_NUM_RE.finditer(masked_scan))
     for idx, nmatch in enumerate(num_matches):
         number = int(nmatch.group(1))
-        if number <= 0 or number in captured_numbers or number in milestone_numbers:
+        if number <= 0 or number in captured_numbers:
             continue
-        seg_end = num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(scan)
-        segment = scan[nmatch.end() : seg_end]
+        seg_end = num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(masked_scan)
+        segment = masked_scan[nmatch.end() : seg_end]
         tmatch = _TRUNC_TITLE_RE.search(segment)
         if tmatch is None:
             continue
@@ -895,20 +934,28 @@ def extract_stage_refs(
     asst_ordered = asst_url_candidates + [item for _, _, item in frequent_bare]
 
     selected: list[dict[str, Any]] = []
-    seen_numbers: set[int] = set()
+    selected_by_num: dict[int, dict[str, Any]] = {}
 
     def _add(candidates: list[dict[str, Any]], cap: int | None = None) -> None:
         added = 0
         for cand in candidates:
-            if len(selected) >= MAX_REFS:
-                return
-            if cap is not None and added >= cap:
-                return
             num = cand["number"]
-            if num in seen_numbers:
+            existing = selected_by_num.get(num)
+            if existing is not None:
+                if existing["repo"] is None and cand["repo"] is not None:
+                    existing["repo"] = cand["repo"]
+                if cand["kind"] == "pr":
+                    existing["kind"] = "pr"
+                elif existing["kind"] is None and cand["kind"] is not None:
+                    existing["kind"] = cand["kind"]
                 continue
-            seen_numbers.add(num)
-            selected.append(cand)
+            if len(selected) >= MAX_REFS:
+                continue
+            if cap is not None and added >= cap:
+                continue
+            entry_copy = dict(cand)
+            selected_by_num[num] = entry_copy
+            selected.append(entry_copy)
             added += 1
 
     _add(user_candidates)

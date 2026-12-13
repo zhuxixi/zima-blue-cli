@@ -642,6 +642,11 @@ def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
     assert c10["is_gh_query"] is True
     assert [(r["number"], r["kind"], r["repo"]) for r in c10["refs"]] == [(244, "issue", None)]
 
+    # Bash here-strings (<<<) must not trigger heredoc stripping on later lines.
+    c11 = journey.parse_gh_command('grep -q x <<< "hello"\ngh issue view 244 --json title')
+    assert c11["is_gh_query"] is True
+    assert [(r["number"], r["kind"], r["repo"]) for r in c11["refs"]] == [(244, "issue", None)]
+
 
 def _tool_result(rid, call_id, text, *, tool_name="bash", is_error=False, parent=None):
     record = {
@@ -764,6 +769,22 @@ def test_parse_gh_titles_plain_view_tsv_list_and_truncated_json():
     )
     assert journey.parse_gh_titles(truncated, cmd_trunc) == [
         {"number": 244, "title": "real title", "kind": "issue", "repo": None}
+    ]
+
+    # Truncated JSON with GraphQL milestone (no url/html_url) must neither leak
+    # the milestone via Layer 1 nor drop a same-numbered real issue via Layer 4.
+    cmd_ms_trunc = journey.parse_gh_command("gh issue view 1 --json number,title,milestone")
+    truncated_graphql_ms = (
+        '{"milestone":{"number":5,"title":"v0.10.0"},' '"number":244,"title":"real issue","tail":'
+    )
+    assert journey.parse_gh_titles(truncated_graphql_ms, cmd_ms_trunc) == [
+        {"number": 244, "title": "real issue", "kind": "issue", "repo": None}
+    ]
+    truncated_same_num_ms = (
+        '{"number":1,"milestone":{"number":1,"title":"v1.0"},' '"title":"real issue one","tail":'
+    )
+    assert journey.parse_gh_titles(truncated_same_num_ms, cmd_ms_trunc) == [
+        {"number": 1, "title": "real issue one", "kind": "issue", "repo": None}
     ]
 
 
@@ -913,6 +934,27 @@ def test_extract_stage_refs_priority_assistant_threshold_and_caps():
     ]
     refs_slug = journey.extract_stage_refs(stage_records_slug, title_index)
     assert [(r["number"], r["source"]) for r in refs_slug] == [(888, "assistant")]
+
+    # Deduplicating a bare user #N against a same-stage gh command must merge
+    # missing kind ('pr') and repo hints while keeping source='user' and ref='#N'.
+    multi_repo_index = {
+        ("repo-a", 7): {"title": "repo A issue 7", "kind": "issue", "repo": "repo-a"},
+        ("repo-b", 7): {"title": "repo B issue 7", "kind": "issue", "repo": "repo-b"},
+    }
+    stage_records_merge = [
+        _message("u4", "user", "合并 #294 并看 #7"),
+        _assistant_call("a5", "c5", "bash", {"command": "gh pr merge 294 --squash"}),
+        _assistant_call(
+            "a6", "c6", "bash", {"command": "cd /r/repo-a && gh issue view 7 --json number,title"}
+        ),
+    ]
+    refs_merge = journey.extract_stage_refs(stage_records_merge, multi_repo_index)
+    assert [
+        (r["number"], r["ref"], r["source"], r["kind"], r["repo"], r["title"]) for r in refs_merge
+    ] == [
+        (294, "#294", "user", "pr", None, None),
+        (7, "#7", "user", "issue", "repo-a", "repo A issue 7"),
+    ]
 
 
 def test_build_journey_populates_stage_refs_across_merges_and_leading_turns():
