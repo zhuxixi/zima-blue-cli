@@ -790,3 +790,277 @@ def test_lookup_title_priority_and_cross_repo_ambiguity():
     # 6) Prefix-compatible cross-repo titles return longest
     hit4 = journey.lookup_title(index, 4, None)
     assert hit4 is not None and hit4["title"] == "shared prefix full title" and hit4["repo"] == "b"
+
+
+def test_extract_stage_refs_priority_assistant_threshold_and_caps():
+    title_index = {
+        (None, 244): {"title": "fix: timeout kill", "kind": "issue", "repo": None},
+        (None, 294): {"title": "feat: pr fix", "kind": "pr", "repo": None},
+        (None, 282): {"title": "fix: time stats", "kind": "issue", "repo": None},
+    }
+    stage_records = [
+        _message("u1", "user", '<skill name="s">#309</skill>\n看 #244 和 #101 和 #102'),
+        _assistant_call(
+            "a1",
+            "c1",
+            "bash",
+            {"command": "gh pr view 294 --json title"},
+            text="参考 #213，另外 #282 提了两次，再提一次 #282，还有 #103 #103，以及 https://github.com/o/r/issues/306",
+        ),
+        {
+            "id": "a2",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:03Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "internal #999 #999 #999"},
+                    {"type": "text", "text": "继续讨论 #244"},
+                ],
+            },
+        },
+    ]
+    refs = journey.extract_stage_refs(stage_records, title_index)
+    assert len(refs) == 5
+    assert [(r["number"], r["source"], r["kind"], r["title"]) for r in refs] == [
+        (244, "user", "issue", "fix: timeout kill"),
+        (101, "user", "issue", None),
+        (102, "user", "issue", None),
+        (294, "command", "pr", "feat: pr fix"),
+        (306, "assistant", "issue", None),
+    ]
+    # Verify assistant >=2 threshold and thinking exclusion when under cap
+    stage_records_small = [
+        _message("u2", "user", "继续"),
+        {
+            "id": "a3",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:04Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "#999 #999"},
+                    {"type": "text", "text": "提一次 #213，提两次 #282 和 #282"},
+                ],
+            },
+        },
+    ]
+    refs_small = journey.extract_stage_refs(stage_records_small, title_index)
+    assert [(r["number"], r["source"], r["title"]) for r in refs_small] == [
+        (282, "assistant", "fix: time stats")
+    ]
+
+
+def test_build_journey_populates_stage_refs_across_merges_and_leading_turns():
+    # Case 1: leading assistant turn + cross-stage reuse + stage with no refs
+    records = [
+        _message("a0", "assistant", "boot #500 #500"),
+        _message("u1", "user", "#244 帮我看一下"),
+        _assistant_call("a1", "c1", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t1", "c1", '{"number":244,"title":"fix: timeout kill"}'),
+        _message("u2", "user", "继续修 #244"),
+        _message("u3", "user", "纯闲聊无编号"),
+    ]
+    payload = journey.build_journey(records, {"records": len(records)})
+    assert [r["number"] for r in payload["stages"][0]["refs"]] == [500]
+    assert payload["stages"][1]["refs"][0]["title"] == "fix: timeout kill"
+    assert payload["stages"][2]["refs"][0]["title"] == "fix: timeout kill"
+    assert payload["stages"][3]["refs"] == []
+    assert payload["meta"]["user_turns"] == 3
+
+    # Case 2: 10 user turns merged to max_stages=8 preserves union of refs
+    merged_records = []
+    for i in range(1, 11):
+        text = f"#{i}" if i <= 2 else f"longer prompt for turn {i} with padding"
+        merged_records.append(_message(f"u{i}", "user", text, ts=f"2026-01-01T00:0{i % 10}:00Z"))
+    merged_payload = journey.build_journey(
+        merged_records, {"records": len(merged_records)}, max_stages=8
+    )
+    assert len(merged_payload["stages"]) == 8
+    first_nums = [r["number"] for r in merged_payload["stages"][0]["refs"]]
+    assert first_nums == [1, 2]
+
+    # Case 3: missing record["id"] falls back to ts without crashing
+    no_id_records = [
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "看 #77"}]},
+        }
+    ]
+    no_id_payload = journey.build_journey(no_id_records, {"records": 1})
+    assert [r["number"] for r in no_id_payload["stages"][0]["refs"]] == [77]
+
+
+def test_render_markdown_renders_resolved_refs_in_heading_only():
+    meta = {
+        "user_turns": 1,
+        "changed_files": 0,
+        "duration_human": "1m00s",
+        "active_human": "1m00s",
+        "first_ts_display": "2026-12-13 10:00:00+0800",
+        "last_ts_display": "2026-12-13 10:01:00+0800",
+    }
+    long_title = "a" * 80
+    stages = [
+        journey.Stage(
+            index=1,
+            user_text="#244",
+            turns=(journey.Turn("user", "", "#244"),),
+            refs=(
+                {
+                    "ref": "#244",
+                    "kind": "issue",
+                    "number": 244,
+                    "repo": None,
+                    "title": "fix: timeout kill",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=2,
+            user_text="合并",
+            turns=(journey.Turn("user", "", "合并"),),
+            refs=(
+                {
+                    "ref": "#294",
+                    "kind": "pr",
+                    "number": 294,
+                    "repo": None,
+                    "title": long_title,
+                    "source": "command",
+                },
+                {
+                    "ref": "#244",
+                    "kind": "issue",
+                    "number": 244,
+                    "repo": None,
+                    "title": "second title",
+                    "source": "user",
+                },
+                {
+                    "ref": "#999",
+                    "kind": "issue",
+                    "number": 999,
+                    "repo": None,
+                    "title": "third omitted",
+                    "source": "assistant",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=3,
+            user_text="跨仓",
+            turns=(journey.Turn("user", "", "跨仓"),),
+            refs=(
+                {
+                    "ref": "o/vocabo-desktop#5",
+                    "kind": "issue",
+                    "number": 5,
+                    "repo": "vocabo-desktop",
+                    "title": "slug issue title",
+                    "source": "user",
+                },
+                {
+                    "ref": "o/vocabo-desktop#6",
+                    "kind": "pr",
+                    "number": 6,
+                    "repo": "vocabo-desktop",
+                    "title": "slug pr title",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=4,
+            user_text="兜底",
+            turns=(journey.Turn("user", "", "兜底"),),
+            refs=(
+                {
+                    "ref": "#132",
+                    "kind": "issue",
+                    "number": 132,
+                    "repo": "boktionary",
+                    "title": "fallback repo title",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=5,
+            user_text="无标题 #88",
+            turns=(journey.Turn("user", "", "无标题 #88"),),
+            refs=(
+                {
+                    "ref": "#88",
+                    "kind": "issue",
+                    "number": 88,
+                    "repo": None,
+                    "title": None,
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=6,
+            user_text="旧 stage",
+            turns=(journey.Turn("user", "", "旧 stage"),),
+        ),
+    ]
+    md = journey.render_markdown(stages, meta)
+    headings = [line for line in md.splitlines() if line.startswith("### ")]
+    assert headings[0] == "### 阶段 1 — #244（#244 fix: timeout kill）"
+    assert headings[1].startswith(
+        "### 阶段 2 — 合并（PR #294 " + "a" * 59 + "…；#244 second title）"
+    )
+    assert "third omitted" not in headings[1]
+    assert (
+        headings[2]
+        == "### 阶段 3 — 跨仓（vocabo-desktop#5 slug issue title；vocabo-desktop PR #6 slug pr title）"
+    )
+    assert headings[3] == "### 阶段 4 — 兜底（boktionary#132 fallback repo title）"
+    assert headings[4] == "### 阶段 5 — 无标题 #88"
+    assert headings[5] == "### 阶段 6 — 旧 stage"
+    bullets = [line for line in md.splitlines() if line.startswith("- ")]
+    assert len(bullets) == len(stages) * 3
+    assert all(len(line) <= 130 for line in bullets)
+
+
+def test_main_json_and_text_include_resolved_refs(tmp_path, capsys):
+    path = tmp_path / "refs.jsonl"
+    _write_session(
+        path,
+        [
+            _message("u1", "user", "#244 帮我看一下", ts="2026-12-08T00:21:55Z"),
+            _assistant_call(
+                "a1",
+                "c1",
+                "bash",
+                {"command": "gh issue view 244 --json number,title,state"},
+                parent="u1",
+            ),
+            _tool_result(
+                "t1",
+                "c1",
+                'exit=0\n---\n{"number":244,"state":"OPEN","title":"fix(executor): 超时不杀子进程"}\n',
+                parent="a1",
+            ),
+            _message(
+                "u2",
+                "user",
+                '<skill name="github-issue-driven">\n例：issue #309\n</skill>\n#244 开始处理',
+                parent="t1",
+                ts="2026-12-08T00:25:00Z",
+            ),
+        ],
+    )
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stages"][0]["refs"][0]["title"] == "fix(executor): 超时不杀子进程"
+    assert [r["number"] for r in payload["stages"][1]["refs"]] == [244]
+    assert all(r["number"] != 309 for stage in payload["stages"] for r in stage["refs"])
+
+    assert journey.main(["--file", str(path)]) == 0
+    md = capsys.readouterr().out
+    assert "### 阶段 1 — #244 帮我看一下（#244 fix(executor): 超时不杀子进程）" in md

@@ -12,7 +12,7 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterable
@@ -67,6 +67,7 @@ class Turn:
     timestamp: str
     text: str
     tool_calls: tuple[ToolCall, ...] = ()
+    record_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,14 @@ class Stage:
     index: int
     user_text: str
     turns: tuple[Turn, ...] = ()
+    refs: tuple[dict[str, Any], ...] = ()
+
+
+def _record_key(record: dict) -> str:
+    rid = record.get("id")
+    if isinstance(rid, str) and rid:
+        return rid
+    return f"ts:{record.get('timestamp') or ''}"
 
 
 def load_records(path: Path) -> tuple[list[dict], int]:
@@ -750,9 +759,167 @@ def load_turns(records: Iterable[dict]) -> list[Turn]:
                 timestamp=str(record.get("timestamp") or ""),
                 text=text,
                 tool_calls=calls,
+                record_id=_record_key(record),
             )
         )
     return turns
+
+
+def group_records_by_stage(records: Iterable[dict]) -> dict[str, list[dict]]:
+    """Bucket activity-branch records by qualifying non-empty user message boundary."""
+    buckets: dict[str, list[dict]] = {}
+    current_key = ""
+    for record in records:
+        if record.get("type") == "message":
+            message = record.get("message")
+            if isinstance(message, dict) and message.get("role") == "user":
+                if _block_text(message.get("content")).strip():
+                    current_key = _record_key(record)
+        buckets.setdefault(current_key, []).append(record)
+    return buckets
+
+
+def extract_stage_refs(
+    stage_records: Iterable[dict],
+    title_index: dict[tuple[str | None, int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Discover per-stage issue/PR refs by priority (user > command > assistant) and resolve titles."""
+    user_candidates: list[dict[str, Any]] = []
+    cmd_candidates: list[dict[str, Any]] = []
+    asst_url_candidates: list[dict[str, Any]] = []
+    asst_bare_counts: dict[int, int] = {}
+    asst_bare_first: dict[int, tuple[int, dict[str, Any]]] = {}
+    asst_seq = 0
+
+    for record in stage_records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "user":
+            stripped = strip_skill_blocks(_block_text(content))
+            for item in extract_text_refs(stripped):
+                user_candidates.append({**item, "source": "user"})
+        elif role == "assistant":
+            text = _block_text(content)
+            for item in extract_text_refs(text):
+                if "/" in item["ref"]:
+                    asst_url_candidates.append({**item, "source": "assistant"})
+                else:
+                    num = item["number"]
+                    asst_bare_counts[num] = asst_bare_counts.get(num, 0) + 1
+                    if num not in asst_bare_first:
+                        asst_bare_first[num] = (asst_seq, {**item, "source": "assistant"})
+                        asst_seq += 1
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "toolCall":
+                        continue
+                    name = block.get("name")
+                    args = block.get("arguments")
+                    if not isinstance(args, dict):
+                        continue
+                    if name == "bash" and isinstance(args.get("command"), str):
+                        cmd_info = parse_gh_command(args["command"])
+                        for item in cmd_info["refs"]:
+                            cmd_candidates.append({**item, "source": "command"})
+                    url_val = args.get("url")
+                    if isinstance(url_val, str):
+                        for item in extract_text_refs(url_val):
+                            if "/" in item["ref"]:
+                                cmd_candidates.append({**item, "source": "command"})
+                    urls_val = args.get("urls")
+                    if isinstance(urls_val, list):
+                        for entry in urls_val:
+                            if isinstance(entry, str):
+                                for item in extract_text_refs(entry):
+                                    if "/" in item["ref"]:
+                                        cmd_candidates.append({**item, "source": "command"})
+
+    frequent_bare = sorted(
+        (
+            (-asst_bare_counts[num], first_idx, item)
+            for num, (first_idx, item) in asst_bare_first.items()
+            if asst_bare_counts[num] >= 2
+        ),
+        key=lambda row: (row[0], row[1]),
+    )
+    asst_ordered = asst_url_candidates + [item for _, _, item in frequent_bare]
+
+    selected: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
+
+    def _add(candidates: list[dict[str, Any]], cap: int | None = None) -> None:
+        added = 0
+        for cand in candidates:
+            if len(selected) >= MAX_REFS:
+                return
+            if cap is not None and added >= cap:
+                return
+            num = cand["number"]
+            if num in seen_numbers:
+                continue
+            seen_numbers.add(num)
+            selected.append(cand)
+            added += 1
+
+    _add(user_candidates)
+    _add(cmd_candidates)
+    _add(asst_ordered, cap=MAX_ASSISTANT_REFS)
+
+    resolved: list[dict[str, Any]] = []
+    for item in selected:
+        number = item["number"]
+        repo_hint = item["repo"]
+        kind_hint = item["kind"]
+        entry = lookup_title(title_index, number, repo_hint)
+        title = entry["title"] if entry is not None else None
+        final_repo = repo_hint if repo_hint is not None else (entry["repo"] if entry else None)
+        if kind_hint == "pr":
+            final_kind = "pr"
+        elif entry is not None and entry.get("kind") in ("issue", "pr"):
+            final_kind = entry["kind"]
+        else:
+            final_kind = kind_hint or "issue"
+        resolved.append(
+            {
+                "ref": item["ref"],
+                "kind": final_kind,
+                "number": number,
+                "repo": final_repo,
+                "title": title,
+                "source": item["source"],
+            }
+        )
+    return resolved
+
+
+def build_stages(records: Iterable[dict], max_stages: int = MAX_STAGES) -> list[Stage]:
+    """Segment activity-branch records into stages and attach resolved per-stage refs."""
+    record_list = list(records)
+    turns = load_turns(record_list)
+    stages = segment_stages(turns, max_stages=max_stages)
+    if not stages:
+        return []
+    title_index = extract_title_index(record_list)
+    buckets = group_records_by_stage(record_list)
+    has_leading = bool(turns and turns[0].role != "user")
+    enriched: list[Stage] = []
+    for stage in stages:
+        stage_records: list[dict] = []
+        if has_leading and stage.index == 1 and "" in buckets:
+            stage_records.extend(buckets[""])
+        seen_keys: set[str] = set()
+        for turn in stage.turns:
+            if turn.role == "user" and turn.record_id and turn.record_id not in seen_keys:
+                seen_keys.add(turn.record_id)
+                stage_records.extend(buckets.get(turn.record_id, ()))
+        refs = extract_stage_refs(stage_records, title_index)
+        enriched.append(replace(stage, refs=tuple(refs)))
+    return enriched
 
 
 def segment_stages(turns: list[Turn], max_stages: int = MAX_STAGES) -> list[Stage]:
@@ -792,7 +959,20 @@ def stage_summary(stage: Stage) -> dict:
         "tool_counts": tool_counts,
         "written_files": written[:MAX_FILES],
         "last_assistant_text": last_text,
+        "refs": [dict(item) for item in stage.refs],
     }
+
+
+def _format_heading_ref(item: dict[str, Any]) -> str:
+    number = item["number"]
+    repo = item.get("repo")
+    is_pr = item.get("kind") == "pr"
+    if repo:
+        prefix = f"{repo} PR #{number}" if is_pr else f"{repo}#{number}"
+    else:
+        prefix = f"PR #{number}" if is_pr else f"#{number}"
+    short_title = _truncate(str(item["title"]), MAX_REF_TITLE)
+    return f"{prefix} {short_title}"
 
 
 def render_markdown(stages: list[Stage], meta: dict) -> str:
@@ -814,10 +994,16 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
         detail = actions or "无工具调用"
         if summary["written_files"]:
             detail += "；写入 " + " / ".join(summary["written_files"])
+        resolved_refs = [item for item in summary.get("refs", []) if item.get("title")][
+            :MAX_HEADING_REFS
+        ]
+        heading = f"### 阶段 {stage.index} — {request}"
+        if resolved_refs:
+            heading += "（" + "；".join(_format_heading_ref(item) for item in resolved_refs) + "）"
         lines.extend(
             [
                 "",
-                f"### 阶段 {stage.index} — {request}",
+                heading,
                 f"- 诉求：{request}",
                 f"- 动作：{detail}",
                 f"- 结论：{summary['last_assistant_text'] or '（无）'}",
@@ -827,8 +1013,9 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
 
 
 def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
-    turns = load_turns(records)
-    stages = segment_stages(turns, max_stages=max_stages)
+    record_list = list(records)
+    turns = load_turns(record_list)
+    stages = build_stages(record_list, max_stages=max_stages)
     summaries = [stage_summary(stage) for stage in stages]
     written = {
         call.target for turn in turns for call in turn.tool_calls if call.is_write and call.target
@@ -885,7 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        stages = segment_stages(load_turns(branch), args.max_stages)
+        stages = build_stages(branch, args.max_stages)
         print(render_markdown(stages, payload["meta"]), end="")
     return 0
 
