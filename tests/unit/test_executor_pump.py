@@ -152,6 +152,35 @@ def test_deadline_trips_even_when_output_keeps_flowing():
     assert elapsed < 2.0
 
 
+def test_timed_out_handle_drains_every_line_in_stream_order():
+    """Tripping the deadline must not reorder captured output (#244 CR round-1).
+
+    Re-queueing the dequeued line at the tail of the queue puts it after later
+    lines of the same stream, so ``drain_streams`` would replay it last.  The
+    queue must stay untouched after the deadline instead.
+    """
+    lines = [f"out-{i:02d}\n" for i in range(50)]
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = iter(lines)
+            self.stderr = iter(())
+
+    emitted: list[tuple[str, str]] = []
+
+    def emit(tag, line):
+        emitted.append((tag, line))
+        time.sleep(0.002)
+
+    handle = _pump_streams(FakeProc(), emit, time.monotonic() + 0.02)
+    assert handle.timed_out is True
+
+    drain_streams(handle, emit, settle_seconds=5.0)
+
+    # Pump-emitted prefix + drained remainder must be the contiguous full order.
+    assert [line for tag, line in emitted if tag == "stdout"] == lines
+
+
 class _FakeThread:
     def __init__(self):
         self.joined_with = None

@@ -224,14 +224,16 @@ def _pump_streams(
             tag, line = q.get()
         else:
             remaining = deadline - time.monotonic()
-            try:
-                tag, line = q.get(timeout=max(0.0, remaining))
-            except queue.Empty:
+            if remaining <= 0:
+                # Deadline passed: leave the queue untouched so drain_streams
+                # replays every line in arrival order.  Checking before the
+                # get (instead of putting an item back) keeps per-stream order
+                # intact and still stops a producer faster than emit from
+                # postponing the deadline (#244 CR round-1 issue-2).
                 return PumpHandle(True, tuple(readers), q)
-            if time.monotonic() >= deadline:
-                # A producer faster than emit must not postpone the deadline
-                # indefinitely: put the unconsumed item back and stop pumping.
-                q.put((tag, line))
+            try:
+                tag, line = q.get(timeout=remaining)
+            except queue.Empty:
                 return PumpHandle(True, tuple(readers), q)
         if line is _STREAM_EOF:
             pending.discard(tag)
