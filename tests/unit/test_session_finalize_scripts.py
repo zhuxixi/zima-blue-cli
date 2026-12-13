@@ -568,6 +568,19 @@ def test_extract_text_refs_handles_urls_slugs_and_filters_noise():
         (306, "o/r#306", "issue", "r"),
     ]
 
+    # A GitHub URL followed by Chinese punctuation or an ASCII comma must not
+    # swallow the subsequent #N ref: the URL tail is bounded to URL characters.
+    punct = "https://github.com/o/r/pull/294（关联#244）"
+    assert [(item["number"], item["ref"]) for item in journey.extract_text_refs(punct)] == [
+        (294, "o/r#294"),
+        (244, "#244"),
+    ]
+    comma = "https://github.com/o/r/issues/10,#20"
+    assert [(item["number"], item["ref"]) for item in journey.extract_text_refs(comma)] == [
+        (10, "o/r#10"),
+        (20, "#20"),
+    ]
+
 
 def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
     c1 = journey.parse_gh_command("cd /a/zima-blue-cli && gh issue view 244 --json title")
@@ -618,6 +631,16 @@ def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
 
     c8 = journey.parse_gh_command("echo hello")
     assert c8 == {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+
+    # Bare owner/repo#N slugs are not GitHub URLs: they must not turn a
+    # non-gh command into a gh query, nor leak into gh command refs.
+    c9 = journey.parse_gh_command('git commit -m "fix zhuxixi/zima-blue-cli#295"')
+    assert c9["is_gh_query"] is False
+    assert c9["refs"] == []
+
+    c10 = journey.parse_gh_command('gh issue comment 244 -b "see o/r#213"')
+    assert c10["is_gh_query"] is True
+    assert [(r["number"], r["kind"], r["repo"]) for r in c10["refs"]] == [(244, "issue", None)]
 
 
 def _tool_result(rid, call_id, text, *, tool_name="bash", is_error=False, parent=None):
@@ -688,6 +711,25 @@ def test_parse_gh_titles_json_single_array_nested_and_missing_number():
     nested = '{"data":{"item":{"number":11,"title":"feat: api nested","html_url":"https://github.com/o/r/pull/11"}}}'
     assert journey.parse_gh_titles(nested, cmd_api) == [
         {"number": 11, "title": "feat: api nested", "kind": "pr", "repo": "r"}
+    ]
+
+    # A null pull_request must not flip the kind, and a nested milestone
+    # object must never contribute its own (number, title) as an issue/PR.
+    cmd_milestone = journey.parse_gh_command(
+        "gh issue view 244 --json number,title,pull_request,milestone"
+    )
+    milestone_json = (
+        '{"number":244,"title":"fix(executor): 超时不杀子进程","pull_request":null,'
+        '"milestone":{"number":5,"title":"v0.10.0",'
+        '"html_url":"https://github.com/o/r/milestone/5"}}'
+    )
+    assert journey.parse_gh_titles(milestone_json, cmd_milestone) == [
+        {
+            "number": 244,
+            "title": "fix(executor): 超时不杀子进程",
+            "kind": "issue",
+            "repo": None,
+        }
     ]
 
 
@@ -849,6 +891,28 @@ def test_extract_stage_refs_priority_assistant_threshold_and_caps():
     assert [(r["number"], r["source"], r["title"]) for r in refs_small] == [
         (282, "assistant", "fix: time stats")
     ]
+
+    # A single assistant slug mention (owner/repo#N) must pass the >= 2
+    # threshold exactly like bare #N; only a genuine GitHub URL bypasses it.
+    stage_records_slug = [
+        _message("u3", "user", "再看看"),
+        {
+            "id": "a4",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:05Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "顺带一提 o/r#777，详见 https://github.com/o/r/issues/888",
+                    },
+                ],
+            },
+        },
+    ]
+    refs_slug = journey.extract_stage_refs(stage_records_slug, title_index)
+    assert [(r["number"], r["source"]) for r in refs_slug] == [(888, "assistant")]
 
 
 def test_build_journey_populates_stage_refs_across_merges_and_leading_turns():

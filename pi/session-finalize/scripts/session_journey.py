@@ -32,7 +32,8 @@ MAX_JSON_DECODES = 2_000
 _SKILL_CLOSED_RE = re.compile(r"<skill\b[^>]*>.*?</skill\s*>", re.S)
 _SKILL_UNCLOSED_RE = re.compile(r"<skill\b[^>]*>.*\Z", re.S)
 _GITHUB_URL_RE = re.compile(
-    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[^\s)\]}>\"']*)",
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)"
+    r"(?:[/?#][A-Za-z0-9._~:/?#@!$&*+;=%-]*)?",
     re.I,
 )
 _SLUG_REF_RE = re.compile(
@@ -395,6 +396,31 @@ def extract_text_refs(text: str) -> list[dict[str, Any]]:
     return [item for _, item in hits]
 
 
+def _extract_github_url_refs(text: str) -> list[dict[str, Any]]:
+    """Refs that come from genuine github.com issue/PR URLs only.
+
+    Unlike `extract_text_refs` this never yields bare `#N` or `owner/repo#N`
+    slug refs, so callers can treat a hit as proof the author pasted a real
+    URL (e.g. to bypass the assistant mention threshold).
+    """
+    refs: list[dict[str, Any]] = []
+    for match in _GITHUB_URL_RE.finditer(text):
+        owner, repo, kind_raw, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0:
+            continue
+        kind = "pr" if kind_raw.lower() == "pull" else "issue"
+        refs.append(
+            {
+                "ref": f"{owner}/{repo}#{number}",
+                "kind": kind,
+                "number": number,
+                "repo": repo.lower(),
+            }
+        )
+    return refs
+
+
 def _strip_heredoc_bodies(command: str) -> str:
     """Drop heredoc body lines so example commands or issue bodies are not parsed as shell ops."""
     if "<<" not in command:
@@ -437,7 +463,7 @@ def parse_gh_command(command: str) -> dict[str, Any]:
         return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
     cleaned = _strip_heredoc_bodies(command)
     gh_match = _GH_QUERY_RE.search(cleaned)
-    url_refs = [item for item in extract_text_refs(cleaned) if "/" in item["ref"]]
+    url_refs = _extract_github_url_refs(cleaned)
     if gh_match is None and not url_refs:
         return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
 
@@ -490,6 +516,7 @@ _TSV_ISSUE_RE = re.compile(r"^(\d+)\t(OPEN|CLOSED|MERGED)\t([^\t\r\n]+)", re.M)
 _TSV_PR_RE = re.compile(r"^(\d+)\t([^\t\r\n]+)\t[^\t\r\n]+\t(OPEN|CLOSED|MERGED|DRAFT)\b", re.M)
 _TRUNC_NUM_RE = re.compile(r'(?<!\\)"number"\s*:\s*(\d+)')
 _TRUNC_TITLE_RE = re.compile(r'(?<!\\)"title"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_MILESTONE_OBJ_RE = re.compile(r'"milestone"\s*:\s*\{[^{}]*')
 
 
 def _normalize_title(value: str) -> str:
@@ -517,9 +544,18 @@ def _infer_json_kind_and_repo(
                 repo = match.group(2).lower()
                 kind = "pr" if match.group(3).lower() == "pull" else "issue"
                 return kind, repo
-    if "pull_request" in obj:
+    if obj.get("pull_request"):
         kind = "pr"
     return kind, repo
+
+
+def _is_milestone_object(node: dict[str, Any]) -> bool:
+    """True when the object's own url/html_url points at a GitHub milestone."""
+    for key in ("url", "html_url"):
+        val = node.get(key)
+        if isinstance(val, str) and "/milestone" in val.lower():
+            return True
+    return False
 
 
 def _walk_json_titles(
@@ -542,14 +578,17 @@ def _walk_json_titles(
         number = raw_num
     elif fallback_number is not None and isinstance(raw_title, str) and raw_title.strip():
         number = fallback_number
-    if number is not None and isinstance(raw_title, str):
+    if number is not None and isinstance(raw_title, str) and not _is_milestone_object(node):
         title = _normalize_title(raw_title)
         if title:
             kind, repo = _infer_json_kind_and_repo(node, default_kind, default_repo)
             results.append({"number": number, "title": title, "kind": kind, "repo": repo})
-    for value in node.values():
-        if isinstance(value, (dict, list)):
-            _walk_json_titles(value, default_kind, default_repo, None, results)
+    for key, value in node.items():
+        # Milestone objects carry their own number/title pair; recursing into
+        # them would misreport the milestone as an issue/PR.
+        if key == "milestone" or not isinstance(value, (dict, list)):
+            continue
+        _walk_json_titles(value, default_kind, default_repo, None, results)
 
 
 def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -632,10 +671,15 @@ def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]
             captured_numbers.add(number)
 
     # Layer 4: truncated JSON regex fallback (for numbers not captured in layer 1)
+    milestone_numbers = {
+        int(num_match.group(1))
+        for m_obj in _MILESTONE_OBJ_RE.finditer(scan)
+        for num_match in _TRUNC_NUM_RE.finditer(m_obj.group(0))
+    }
     num_matches = list(_TRUNC_NUM_RE.finditer(scan))
     for idx, nmatch in enumerate(num_matches):
         number = int(nmatch.group(1))
-        if number <= 0 or number in captured_numbers:
+        if number <= 0 or number in captured_numbers or number in milestone_numbers:
             continue
         seg_end = num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(scan)
         segment = scan[nmatch.end() : seg_end]
@@ -805,15 +849,18 @@ def extract_stage_refs(
                 user_candidates.append({**item, "source": "user"})
         elif role == "assistant":
             text = _block_text(content)
+            for item in _extract_github_url_refs(text):
+                asst_url_candidates.append({**item, "source": "assistant"})
             for item in extract_text_refs(text):
-                if "/" in item["ref"]:
-                    asst_url_candidates.append({**item, "source": "assistant"})
-                else:
-                    num = item["number"]
-                    asst_bare_counts[num] = asst_bare_counts.get(num, 0) + 1
-                    if num not in asst_bare_first:
-                        asst_bare_first[num] = (asst_seq, {**item, "source": "assistant"})
-                        asst_seq += 1
+                if item["kind"] is not None:
+                    # Genuine github.com URL (slug/bare refs carry kind=None);
+                    # already captured above, so do not double count it.
+                    continue
+                num = item["number"]
+                asst_bare_counts[num] = asst_bare_counts.get(num, 0) + 1
+                if num not in asst_bare_first:
+                    asst_bare_first[num] = (asst_seq, {**item, "source": "assistant"})
+                    asst_seq += 1
             if isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict) or block.get("type") != "toolCall":
@@ -828,16 +875,14 @@ def extract_stage_refs(
                             cmd_candidates.append({**item, "source": "command"})
                     url_val = args.get("url")
                     if isinstance(url_val, str):
-                        for item in extract_text_refs(url_val):
-                            if "/" in item["ref"]:
-                                cmd_candidates.append({**item, "source": "command"})
+                        for item in _extract_github_url_refs(url_val):
+                            cmd_candidates.append({**item, "source": "command"})
                     urls_val = args.get("urls")
                     if isinstance(urls_val, list):
                         for entry in urls_val:
                             if isinstance(entry, str):
-                                for item in extract_text_refs(entry):
-                                    if "/" in item["ref"]:
-                                        cmd_candidates.append({**item, "source": "command"})
+                                for item in _extract_github_url_refs(entry):
+                                    cmd_candidates.append({**item, "source": "command"})
 
     frequent_bare = sorted(
         (
@@ -1012,10 +1057,20 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
+def _build_journey_with_stages(
+    records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES
+) -> tuple[dict, list[Stage]]:
+    """Build the JSON payload and the enriched stage list with a single scan.
+
+    ``main`` needs both the payload and the stages it renders, so sharing one
+    computation here avoids a second full ``build_stages`` pass (which would
+    re-scan every record and rebuild the title index). Turn stats are derived
+    from the stages themselves: every turn lands in exactly one stage, so no
+    separate ``load_turns`` pass is needed.
+    """
     record_list = list(records)
-    turns = load_turns(record_list)
     stages = build_stages(record_list, max_stages=max_stages)
+    turns = [turn for stage in stages for turn in stage.turns]
     summaries = [stage_summary(stage) for stage in stages]
     written = {
         call.target for turn in turns for call in turn.tool_calls if call.is_write and call.target
@@ -1023,7 +1078,11 @@ def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STA
     payload_meta = dict(meta)
     payload_meta["user_turns"] = sum(1 for turn in turns if turn.role == "user")
     payload_meta["changed_files"] = len(written)
-    return {"meta": payload_meta, "stages": summaries}
+    return {"meta": payload_meta, "stages": summaries}, stages
+
+
+def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
+    return _build_journey_with_stages(records, meta, max_stages=max_stages)[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1068,11 +1127,10 @@ def main(argv: list[str] | None = None) -> int:
             "last_ts_display": display_timestamp(meta["last_ts"], tz),
         }
     )
-    payload = build_journey(branch, meta, args.max_stages)
+    payload, stages = _build_journey_with_stages(branch, meta, args.max_stages)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        stages = build_stages(branch, args.max_stages)
         print(render_markdown(stages, payload["meta"]), end="")
     return 0
 
