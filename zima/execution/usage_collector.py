@@ -268,7 +268,12 @@ def merge_usage(parent: dict, children: dict) -> dict:
     }
 
 
-def collect_usage(session_dir: Optional[Path], agent_type: str = "pi") -> dict:
+def collect_usage(
+    session_dir: Optional[Path],
+    agent_type: str = "pi",
+    *,
+    partial_reason: Optional[str] = None,
+) -> dict:
     """Collect the usage ledger for one execution. Never raises.
 
     This is the fail-open boundary of the module: parse and merge helpers may
@@ -281,6 +286,10 @@ def collect_usage(session_dir: Optional[Path], agent_type: str = "pi") -> dict:
             via ``--session-dir``.
         agent_type: Agent type of the executed PJob (only ``"pi"`` is
             supported; anything else reports ``unsupported_agent_type``).
+        partial_reason: Set when zima itself terminated the agent before this
+            collection (``"timeout"`` or ``"cancelled"``). The collected payload then
+            carries ``partial: True`` and ``partial_reason``; the failed shape never
+            gains these keys.
 
     Returns:
         Either the merged ``usage`` payload (``collected: True``) or
@@ -309,6 +318,9 @@ def collect_usage(session_dir: Optional[Path], agent_type: str = "pi") -> dict:
 
         if merged["totals"]["total_tokens"] <= 0:
             return {"collected": False, "reason": "empty"}
+        merged["partial"] = partial_reason is not None
+        if partial_reason is not None:
+            merged["partial_reason"] = partial_reason
         return merged
     except Exception:
         # Fail-open by design: observability must never break an execution.
@@ -341,7 +353,7 @@ def _human_count(value: float) -> str:
 
 
 def format_usage_line(usage: Optional[dict]) -> str:
-    """Render one human-readable usage summary line.
+    """Render one human-readable usage summary line (with an optional partial note).
 
     Handles three states: collected, failed collection (with reason), and
     missing/legacy records (``not_collected``). A missing or unreadable
@@ -375,9 +387,14 @@ def format_usage_line(usage: Optional[dict]) -> str:
         child_pct = 0
     cost = _safe_float(totals.get("cost_usd"))
 
+    partial_note = ""
+    if usage.get("partial"):
+        partial_note = f"  ·  partial ({usage.get('partial_reason') or 'terminated'})"
+
     return (
         f"Usage:  in {_human_count(totals.get('input'))}"
         f" / out {_human_count(totals.get('output'))}"
         f"  ·  est. ${cost:.2f}"
         f"  ·  parent {parent_pct}% / children {child_pct}%"
+        f"{partial_note}"
     )

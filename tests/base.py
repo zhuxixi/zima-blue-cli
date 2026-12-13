@@ -1,12 +1,18 @@
 """Test base classes and utilities."""
 
 import shutil
+import time
 import uuid
 from pathlib import Path
 
 import pytest
 
 from zima.utils import ensure_dir
+
+#: Bounded retries for rmtree: on Windows a just-exited child process can hold
+#: directory handles for a moment after its state file was written (#244 CI).
+_CLEANUP_TIMEOUT_SECONDS = 5.0
+_CLEANUP_RETRY_SECONDS = 0.2
 
 
 class TestIsolator:
@@ -61,9 +67,22 @@ class TestIsolator:
         self._cleanup()
 
     def _cleanup(self):
-        """Clean up test data."""
-        if self.temp_dir.exists():
+        """Clean up test data, retrying briefly for transiently held handles.
+
+        ``rmtree(ignore_errors=True)`` leaves the directory behind whenever a
+        file is still open.  On Windows a subprocess that just wrote its state
+        file (e.g. the background runner) keeps its redirected log handle for a
+        moment, so a single attempt can race its exit.  Retrying is bounded and
+        the assertion still fails if the directory survives the budget.
+        """
+        deadline = time.monotonic() + _CLEANUP_TIMEOUT_SECONDS
+        while True:
+            if not self.temp_dir.exists():
+                return
             shutil.rmtree(self.temp_dir, ignore_errors=True)
+            if not self.temp_dir.exists() or time.monotonic() >= deadline:
+                break
+            time.sleep(_CLEANUP_RETRY_SECONDS)
 
         # Verify cleanup
         assert not self.temp_dir.exists(), f"Failed to cleanup: {self.temp_dir}"
