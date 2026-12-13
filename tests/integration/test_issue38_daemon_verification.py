@@ -207,6 +207,20 @@ class TestIssue38MockVerification(TestIsolator):
         assert final_state["returncode"] == 0
         assert final_state["pjob_code"] == pjob_code
 
+        # The status file is written just before the background runner exits;
+        # wait for that process so the isolator teardown cannot race a still
+        # held log handle on Windows (#244 CI).
+        from zima.execution.history import _is_pid_alive
+
+        runner_pid = final_state.get("pid")
+        wait_deadline = time.monotonic() + 10.0
+        while (
+            runner_pid is not None
+            and _is_pid_alive(runner_pid)
+            and time.monotonic() < wait_deadline
+        ):
+            time.sleep(0.1)
+
     def test_daemon_start_and_state(self):
         """AC #2 + #4: Start daemon with schedule, verify PID and state."""
         agent_code, wf_code, pjob_code, schedule_code = self._setup_all()
