@@ -686,3 +686,691 @@ def test_antigravity_explicit_format_and_empty_conversational_rejected(tmp_path)
     pi_file = tmp_path / "pi.jsonl"
     _write_session(pi_file, [_message("u1", "user", "hi")])
     assert journey.main(["--file", str(pi_file), "--format", "antigravity"]) == 2
+
+
+def test_antigravity_stage_refs_and_offline_gh_titles(tmp_path, capsys):
+    path = tmp_path / "transcript-refs.jsonl"
+    records = [
+        _agy_user(
+            0, "检查 zhuxixi/zima-blue-cli#296 并确认 PR #298 状态", ts="2026-12-13T12:00:00Z"
+        ),
+        _agy_planner(
+            1,
+            tool_calls=[
+                (
+                    "run_command",
+                    {
+                        "CommandLine": "gh issue view 296 --repo zhuxixi/zima-blue-cli --json number,title"
+                    },
+                ),
+                (
+                    "run_command",
+                    {
+                        "CommandLine": "gh pr view 298 --repo zhuxixi/zima-blue-cli --json number,title"
+                    },
+                ),
+            ],
+            ts="2026-12-13T12:00:05Z",
+        ),
+        _agy_generic(
+            2,
+            '{"number": 296, "title": "feat(workflow): Antigravity lightweight loop"}',
+            ts="2026-12-13T12:00:06Z",
+        ),
+        _agy_generic(
+            3,
+            '{"number": 298, "title": "feat(workflow): add Antigravity loop (#296)"}',
+            ts="2026-12-13T12:00:07Z",
+        ),
+        _agy_planner(4, content="已核对 #296 与 PR #298。", ts="2026-12-13T12:00:10Z"),
+    ]
+    _write_session(path, records)
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    refs = payload["stages"][0]["refs"]
+    by_num = {item["number"]: item for item in refs}
+    assert 296 in by_num
+    assert by_num[296]["title"] == "feat(workflow): Antigravity lightweight loop"
+    assert by_num[296]["repo"] == "zima-blue-cli"
+    assert 298 in by_num
+    assert by_num[298]["title"] == "feat(workflow): add Antigravity loop (#296)"
+    assert by_num[298]["kind"] == "pr"
+
+
+def test_strip_skill_blocks_removes_closed_unclosed_and_keeps_plain():
+    assert journey.strip_skill_blocks('<skill name="a">#309</skill>\n#244').strip() == "#244"
+    multiline = (
+        '<skill name="github-issue-driven" location="/x">\nline1\n#309\nline2\n</skill>\n#244'
+    )
+    assert journey.strip_skill_blocks(multiline).strip() == "#244"
+    multi_block = '<skill name="a">#111</skill> middle <skill name="b">\n#222\n</skill> #244'
+    assert journey.strip_skill_blocks(multi_block).strip() == "middle  #244"
+    unclosed = 'keep #10 <skill name="x">\nline1\n#309'
+    assert journey.strip_skill_blocks(unclosed).strip() == "keep #10"
+    plain = "plain text #244 without skill tags"
+    assert journey.strip_skill_blocks(plain) == plain
+
+
+def test_extract_text_refs_handles_urls_slugs_and_filters_noise():
+    text = (
+        "先看 #244，还有看#245 和 #246帮我查，范围 #2–#10，"
+        "跨仓 zhuxixi/zima-blue-cli#295，"
+        "PR https://github.com/o/r/pull/294，"
+        "评论 https://github.com/o/r/issues/306#issuecomment-75。\n"
+        "### 标题\n"
+        "颜色 #0969DA 和 #fff，标识符 foo#123，实体 &#123;，行号 #L107-L109。"
+    )
+    refs = journey.extract_text_refs(text)
+    assert [(item["number"], item["ref"], item["kind"], item["repo"]) for item in refs] == [
+        (244, "#244", None, None),
+        (245, "#245", None, None),
+        (246, "#246", None, None),
+        (2, "#2", None, None),
+        (10, "#10", None, None),
+        (295, "zhuxixi/zima-blue-cli#295", None, "zima-blue-cli"),
+        (294, "o/r#294", "pr", "r"),
+        (306, "o/r#306", "issue", "r"),
+    ]
+
+    # A GitHub URL followed by Chinese punctuation or an ASCII comma must not
+    # swallow the subsequent #N ref: the URL tail is bounded to URL characters.
+    punct = "https://github.com/o/r/pull/294（关联#244）"
+    assert [(item["number"], item["ref"]) for item in journey.extract_text_refs(punct)] == [
+        (294, "o/r#294"),
+        (244, "#244"),
+    ]
+    comma = "https://github.com/o/r/issues/10,#20"
+    assert [(item["number"], item["ref"]) for item in journey.extract_text_refs(comma)] == [
+        (10, "o/r#10"),
+        (20, "#20"),
+    ]
+
+
+def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
+    c1 = journey.parse_gh_command("cd /a/zima-blue-cli && gh issue view 244 --json title")
+    assert c1["is_gh_query"] is True
+    assert c1["repo"] == "zima-blue-cli"
+    assert c1["kind"] == "issue"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c1["refs"]] == [
+        (244, "issue", "zima-blue-cli")
+    ]
+
+    c2 = journey.parse_gh_command(
+        "cd /a/zima-blue-cli/.pi/worktrees/issue-295-slug && gh pr view 294"
+    )
+    assert c2["is_gh_query"] is True
+    assert c2["repo"] == "zima-blue-cli"
+    assert c2["kind"] == "pr"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c2["refs"]] == [
+        (294, "pr", "zima-blue-cli")
+    ]
+
+    c3 = journey.parse_gh_command("cd .pi/worktrees/issue-295-slug && gh pr view 294")
+    assert c3["is_gh_query"] is True
+    assert c3["repo"] is None
+    assert [(r["number"], r["kind"], r["repo"]) for r in c3["refs"]] == [(294, "pr", None)]
+
+    c4 = journey.parse_gh_command("gh -R o/r pr merge 294 --squash")
+    assert c4["is_gh_query"] is True
+    assert c4["repo"] == "r"
+    assert c4["kind"] == "pr"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c4["refs"]] == [(294, "pr", "r")]
+
+    c5 = journey.parse_gh_command("gh pr view 323 --repo=o/r")
+    assert c5["is_gh_query"] is True
+    assert c5["repo"] == "r"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c5["refs"]] == [(323, "pr", "r")]
+
+    c6 = journey.parse_gh_command(
+        "cd \"$WT\" && gh issue comment 244 --body-file - <<'EOF'\n#213\ngh issue view 999\nEOF"
+    )
+    assert c6["is_gh_query"] is True
+    assert c6["repo"] is None
+    assert [(r["number"], r["kind"], r["repo"]) for r in c6["refs"]] == [(244, "issue", None)]
+
+    c7 = journey.parse_gh_command("gh issue list --limit 20")
+    assert c7["is_gh_query"] is True
+    assert c7["kind"] == "issue"
+    assert c7["refs"] == []
+
+    c8 = journey.parse_gh_command("echo hello")
+    assert c8 == {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+
+    # Bare owner/repo#N slugs are not GitHub URLs: they must not turn a
+    # non-gh command into a gh query, nor leak into gh command refs.
+    c9 = journey.parse_gh_command('git commit -m "fix zhuxixi/zima-blue-cli#295"')
+    assert c9["is_gh_query"] is False
+    assert c9["refs"] == []
+
+    c10 = journey.parse_gh_command('gh issue comment 244 -b "see o/r#213"')
+    assert c10["is_gh_query"] is True
+    assert [(r["number"], r["kind"], r["repo"]) for r in c10["refs"]] == [(244, "issue", None)]
+
+    # Bash here-strings (<<<) must not trigger heredoc stripping on later lines.
+    c11 = journey.parse_gh_command('grep -q x <<< "hello"\ngh issue view 244 --json title')
+    assert c11["is_gh_query"] is True
+    assert [(r["number"], r["kind"], r["repo"]) for r in c11["refs"]] == [(244, "issue", None)]
+
+
+def _tool_result(rid, call_id, text, *, tool_name="bash", is_error=False, parent=None):
+    record = {
+        "id": rid,
+        "type": "message",
+        "timestamp": "2026-01-01T00:00:05Z",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": tool_name,
+            "isError": is_error,
+            "content": [{"type": "text", "text": text}],
+        },
+    }
+    if parent is not None:
+        record["parentId"] = parent
+    return record
+
+
+def _assistant_call(rid, call_id, name, arguments, *, text="", parent=None):
+    content = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.append({"type": "toolCall", "id": call_id, "name": name, "arguments": arguments})
+    record = {
+        "id": rid,
+        "type": "message",
+        "timestamp": "2026-01-01T00:00:02Z",
+        "message": {"role": "assistant", "content": content},
+    }
+    if parent is not None:
+        record["parentId"] = parent
+    return record
+
+
+def test_parse_gh_titles_json_single_array_nested_and_missing_number():
+    cmd_issue = journey.parse_gh_command("gh issue view 244 --json number,title,state")
+    mixed = (
+        'exit=0\n---\n{"number":244,"state":"OPEN",'
+        '"title":"fix(executor): 超时不杀子进程"}\nexit=0\n'
+    )
+    assert journey.parse_gh_titles(mixed, cmd_issue) == [
+        {
+            "number": 244,
+            "title": "fix(executor): 超时不杀子进程",
+            "kind": "issue",
+            "repo": None,
+        }
+    ]
+
+    cmd_pr_no_num = journey.parse_gh_command("gh pr view 323 --json title,body")
+    no_num_json = '{"title":"feat: decode data frames","body":"details"}'
+    assert journey.parse_gh_titles(no_num_json, cmd_pr_no_num) == [
+        {"number": 323, "title": "feat: decode data frames", "kind": "pr", "repo": None}
+    ]
+
+    cmd_list = journey.parse_gh_command("gh issue list --json number,title")
+    arr_json = '[{"number":282,"title":"fix: time stats"},{"number":279,"title":"feat: finalize"}]'
+    assert [
+        (x["number"], x["title"], x["kind"]) for x in journey.parse_gh_titles(arr_json, cmd_list)
+    ] == [
+        (282, "fix: time stats", "issue"),
+        (279, "feat: finalize", "issue"),
+    ]
+
+    cmd_api = journey.parse_gh_command("gh api repos/o/r/pulls/11")
+    nested = '{"data":{"item":{"number":11,"title":"feat: api nested","html_url":"https://github.com/o/r/pull/11"}}}'
+    assert journey.parse_gh_titles(nested, cmd_api) == [
+        {"number": 11, "title": "feat: api nested", "kind": "pr", "repo": "r"}
+    ]
+
+    # A null pull_request must not flip the kind, and a nested milestone
+    # object must never contribute its own (number, title) as an issue/PR.
+    cmd_milestone = journey.parse_gh_command(
+        "gh issue view 244 --json number,title,pull_request,milestone"
+    )
+    milestone_json = (
+        '{"number":244,"title":"fix(executor): 超时不杀子进程","pull_request":null,'
+        '"milestone":{"number":5,"title":"v0.10.0",'
+        '"html_url":"https://github.com/o/r/milestone/5"}}'
+    )
+    assert journey.parse_gh_titles(milestone_json, cmd_milestone) == [
+        {
+            "number": 244,
+            "title": "fix(executor): 超时不杀子进程",
+            "kind": "issue",
+            "repo": None,
+        }
+    ]
+
+
+def test_parse_gh_titles_plain_view_tsv_list_and_truncated_json():
+    cmd_plain = journey.parse_gh_command("cd /work/vocabo-desktop && gh issue view 2")
+    plain_text = "title:\t[A3] api.rs 数据源切换\nstate:\tOPEN\nauthor:\tzhuxixi\n"
+    assert journey.parse_gh_titles(plain_text, cmd_plain) == [
+        {
+            "number": 2,
+            "title": "[A3] api.rs 数据源切换",
+            "kind": "issue",
+            "repo": "vocabo-desktop",
+        }
+    ]
+
+    cmd_ilist = journey.parse_gh_command("gh issue list --limit 20")
+    tsv_issues = "10\tOPEN\t[C4] 窗口状态\tenhancement\t2026-12-06T08:59:58Z\n"
+    assert journey.parse_gh_titles(tsv_issues, cmd_ilist) == [
+        {"number": 10, "title": "[C4] 窗口状态", "kind": "issue", "repo": None}
+    ]
+
+    cmd_plist = journey.parse_gh_command("gh pr list --limit 5")
+    tsv_prs = "11\tfeat: dict schema\tissue-1-schema\tMERGED\t2026-12-07T00:15:37Z\n"
+    assert journey.parse_gh_titles(tsv_prs, cmd_plist) == [
+        {"number": 11, "title": "feat: dict schema", "kind": "pr", "repo": None}
+    ]
+
+    cmd_trunc = journey.parse_gh_command("gh issue view 244 --json body,number,state,title")
+    truncated = (
+        '{"body":"quoted \\"title\\":\\"fake\\" inside body",'
+        '"number":244,"state":"OPEN","title":"real title","tail":'
+    )
+    assert journey.parse_gh_titles(truncated, cmd_trunc) == [
+        {"number": 244, "title": "real title", "kind": "issue", "repo": None}
+    ]
+
+    # Truncated JSON with GraphQL milestone (no url/html_url) must neither leak
+    # the milestone via Layer 1 nor drop a same-numbered real issue via Layer 4.
+    cmd_ms_trunc = journey.parse_gh_command("gh issue view 1 --json number,title,milestone")
+    truncated_graphql_ms = (
+        '{"milestone":{"number":5,"title":"v0.10.0"},' '"number":244,"title":"real issue","tail":'
+    )
+    assert journey.parse_gh_titles(truncated_graphql_ms, cmd_ms_trunc) == [
+        {"number": 244, "title": "real issue", "kind": "issue", "repo": None}
+    ]
+    truncated_same_num_ms = (
+        '{"number":1,"milestone":{"number":1,"title":"v1.0"},' '"title":"real issue one","tail":'
+    )
+    assert journey.parse_gh_titles(truncated_same_num_ms, cmd_ms_trunc) == [
+        {"number": 1, "title": "real issue one", "kind": "issue", "repo": None}
+    ]
+
+
+def test_extract_title_index_merges_longest_skips_errors_and_bounds_scan():
+    records = [
+        _assistant_call("a1", "c1", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t1", "c1", '{"number":244,"title":"fix(executor): full title"}'),
+        # Truncated compatible title later must not overwrite longer full title
+        _assistant_call("a2", "c2", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t2", "c2", '{"number":244,"title":"fix(executor): full…"}'),
+        # isError=True must be skipped
+        _assistant_call("a3", "c3", "bash", {"command": "gh issue view 500 --json number,title"}),
+        _tool_result("t3", "c3", '{"number":500,"title":"should skip"}', is_error=True),
+        # Rename (incompatible title) must pick latest
+        _assistant_call("a4", "c4", "bash", {"command": "gh issue view 10 --json number,title"}),
+        _tool_result("t4", "c4", '{"number":10,"title":"old title"}'),
+        _assistant_call("a5", "c5", "bash", {"command": "gh issue view 10 --json number,title"}),
+        _tool_result("t5", "c5", '{"number":10,"title":"renamed title"}'),
+        # Cross-repo separation for same number
+        _assistant_call(
+            "a6", "c6", "bash", {"command": "cd /r/repo-a && gh issue view 7 --json number,title"}
+        ),
+        _tool_result("t6", "c6", '{"number":7,"title":"repo A issue 7"}'),
+        _assistant_call(
+            "a7", "c7", "bash", {"command": "cd /r/repo-b && gh issue view 7 --json number,title"}
+        ),
+        _tool_result("t7", "c7", '{"number":7,"title":"repo B issue 7"}'),
+        # Non-gh command must be ignored
+        _assistant_call("a8", "c8", "bash", {"command": "cat payload.json"}),
+        _tool_result("t8", "c8", '{"number":88,"title":"not from gh"}'),
+        # Oversized text > 200KB is bounded safely
+        _assistant_call("a9", "c9", "bash", {"command": "gh issue view 99 --json number,title"}),
+        _tool_result("t9", "c9", ("{" * 250_000) + '{"number":99,"title":"past limit"}'),
+    ]
+    index = journey.extract_title_index(records)
+    assert index[(None, 244)]["title"] == "fix(executor): full title"
+    assert (None, 500) not in index
+    assert index[(None, 10)]["title"] == "renamed title"
+    assert index[("repo-a", 7)]["title"] == "repo A issue 7"
+    assert index[("repo-b", 7)]["title"] == "repo B issue 7"
+    assert (None, 88) not in index
+    assert (None, 99) not in index
+
+
+def test_lookup_title_priority_and_cross_repo_ambiguity():
+    index = {
+        (None, 1): {"title": "default #1", "kind": "issue", "repo": None},
+        ("a", 1): {"title": "repo-a #1", "kind": "issue", "repo": "a"},
+        ("a", 2): {"title": "repo-a #2", "kind": "pr", "repo": "a"},
+        ("a", 3): {"title": "alpha title", "kind": "issue", "repo": "a"},
+        ("b", 3): {"title": "beta title", "kind": "issue", "repo": "b"},
+        ("a", 4): {"title": "shared prefix…", "kind": "issue", "repo": "a"},
+        ("b", 4): {"title": "shared prefix full title", "kind": "issue", "repo": "b"},
+    }
+    # 1) Exact (repo, number) wins over (None, number)
+    assert journey.lookup_title(index, 1, "a")["title"] == "repo-a #1"
+    # 2) Explicit repo falls back to (None, number)
+    assert journey.lookup_title(index, 1, "other")["title"] == "default #1"
+    # 3) repo=None uses cross-repo unique fallback
+    hit2 = journey.lookup_title(index, 2, None)
+    assert hit2 is not None and hit2["title"] == "repo-a #2" and hit2["repo"] == "a"
+    # 4) Explicit repo="c" must NOT borrow ("a", 2)
+    assert journey.lookup_title(index, 2, "c") is None
+    # 5) Incompatible cross-repo titles return None (fail-closed)
+    assert journey.lookup_title(index, 3, None) is None
+    # 6) Prefix-compatible cross-repo titles return longest
+    hit4 = journey.lookup_title(index, 4, None)
+    assert hit4 is not None and hit4["title"] == "shared prefix full title" and hit4["repo"] == "b"
+
+
+def test_extract_stage_refs_priority_assistant_threshold_and_caps():
+    title_index = {
+        (None, 244): {"title": "fix: timeout kill", "kind": "issue", "repo": None},
+        (None, 294): {"title": "feat: pr fix", "kind": "pr", "repo": None},
+        (None, 282): {"title": "fix: time stats", "kind": "issue", "repo": None},
+    }
+    stage_records = [
+        _message("u1", "user", '<skill name="s">#309</skill>\n看 #244 和 #101 和 #102'),
+        _assistant_call(
+            "a1",
+            "c1",
+            "bash",
+            {"command": "gh pr view 294 --json title"},
+            text="参考 #213，另外 #282 提了两次，再提一次 #282，还有 #103 #103，以及 https://github.com/o/r/issues/306",
+        ),
+        {
+            "id": "a2",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:03Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "internal #999 #999 #999"},
+                    {"type": "text", "text": "继续讨论 #244"},
+                ],
+            },
+        },
+    ]
+    refs = journey.extract_stage_refs(stage_records, title_index)
+    assert len(refs) == 5
+    assert [(r["number"], r["source"], r["kind"], r["title"]) for r in refs] == [
+        (244, "user", "issue", "fix: timeout kill"),
+        (101, "user", "issue", None),
+        (102, "user", "issue", None),
+        (294, "command", "pr", "feat: pr fix"),
+        (306, "assistant", "issue", None),
+    ]
+    # Verify assistant >=2 threshold and thinking exclusion when under cap
+    stage_records_small = [
+        _message("u2", "user", "继续"),
+        {
+            "id": "a3",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:04Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "#999 #999"},
+                    {"type": "text", "text": "提一次 #213，提两次 #282 和 #282"},
+                ],
+            },
+        },
+    ]
+    refs_small = journey.extract_stage_refs(stage_records_small, title_index)
+    assert [(r["number"], r["source"], r["title"]) for r in refs_small] == [
+        (282, "assistant", "fix: time stats")
+    ]
+
+    # A single assistant slug mention (owner/repo#N) must pass the >= 2
+    # threshold exactly like bare #N; only a genuine GitHub URL bypasses it.
+    stage_records_slug = [
+        _message("u3", "user", "再看看"),
+        {
+            "id": "a4",
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:05Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "顺带一提 o/r#777，详见 https://github.com/o/r/issues/888",
+                    },
+                ],
+            },
+        },
+    ]
+    refs_slug = journey.extract_stage_refs(stage_records_slug, title_index)
+    assert [(r["number"], r["source"]) for r in refs_slug] == [(888, "assistant")]
+
+    # Deduplicating a bare user #N against a same-stage gh command must merge
+    # missing kind ('pr') and repo hints while keeping source='user' and ref='#N'.
+    multi_repo_index = {
+        ("repo-a", 7): {"title": "repo A issue 7", "kind": "issue", "repo": "repo-a"},
+        ("repo-b", 7): {"title": "repo B issue 7", "kind": "issue", "repo": "repo-b"},
+    }
+    stage_records_merge = [
+        _message("u4", "user", "合并 #294 并看 #7"),
+        _assistant_call("a5", "c5", "bash", {"command": "gh pr merge 294 --squash"}),
+        _assistant_call(
+            "a6", "c6", "bash", {"command": "cd /r/repo-a && gh issue view 7 --json number,title"}
+        ),
+    ]
+    refs_merge = journey.extract_stage_refs(stage_records_merge, multi_repo_index)
+    assert [
+        (r["number"], r["ref"], r["source"], r["kind"], r["repo"], r["title"]) for r in refs_merge
+    ] == [
+        (294, "#294", "user", "pr", None, None),
+        (7, "#7", "user", "issue", "repo-a", "repo A issue 7"),
+    ]
+
+
+def test_build_journey_populates_stage_refs_across_merges_and_leading_turns():
+    # Case 1: leading assistant turn + cross-stage reuse + stage with no refs
+    records = [
+        _message("a0", "assistant", "boot #500 #500"),
+        _message("u1", "user", "#244 帮我看一下"),
+        _assistant_call("a1", "c1", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t1", "c1", '{"number":244,"title":"fix: timeout kill"}'),
+        _message("u2", "user", "继续修 #244"),
+        _message("u3", "user", "纯闲聊无编号"),
+    ]
+    payload = journey.build_journey(records, {"records": len(records)})
+    assert [r["number"] for r in payload["stages"][0]["refs"]] == [500]
+    assert payload["stages"][1]["refs"][0]["title"] == "fix: timeout kill"
+    assert payload["stages"][2]["refs"][0]["title"] == "fix: timeout kill"
+    assert payload["stages"][3]["refs"] == []
+    assert payload["meta"]["user_turns"] == 3
+
+    # Case 2: 10 user turns merged to max_stages=8 preserves union of refs
+    merged_records = []
+    for i in range(1, 11):
+        text = f"#{i}" if i <= 2 else f"longer prompt for turn {i} with padding"
+        merged_records.append(_message(f"u{i}", "user", text, ts=f"2026-01-01T00:0{i % 10}:00Z"))
+    merged_payload = journey.build_journey(
+        merged_records, {"records": len(merged_records)}, max_stages=8
+    )
+    assert len(merged_payload["stages"]) == 8
+    first_nums = [r["number"] for r in merged_payload["stages"][0]["refs"]]
+    assert first_nums == [1, 2]
+
+    # Case 3: missing record["id"] falls back to ts without crashing
+    no_id_records = [
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "看 #77"}]},
+        }
+    ]
+    no_id_payload = journey.build_journey(no_id_records, {"records": 1})
+    assert [r["number"] for r in no_id_payload["stages"][0]["refs"]] == [77]
+
+
+def test_render_markdown_renders_resolved_refs_in_heading_only():
+    meta = {
+        "user_turns": 1,
+        "changed_files": 0,
+        "duration_human": "1m00s",
+        "active_human": "1m00s",
+        "first_ts_display": "2026-12-13 10:00:00+0800",
+        "last_ts_display": "2026-12-13 10:01:00+0800",
+    }
+    long_title = "a" * 80
+    stages = [
+        journey.Stage(
+            index=1,
+            user_text="#244",
+            turns=(journey.Turn("user", "", "#244"),),
+            refs=(
+                {
+                    "ref": "#244",
+                    "kind": "issue",
+                    "number": 244,
+                    "repo": None,
+                    "title": "fix: timeout kill",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=2,
+            user_text="合并",
+            turns=(journey.Turn("user", "", "合并"),),
+            refs=(
+                {
+                    "ref": "#294",
+                    "kind": "pr",
+                    "number": 294,
+                    "repo": None,
+                    "title": long_title,
+                    "source": "command",
+                },
+                {
+                    "ref": "#244",
+                    "kind": "issue",
+                    "number": 244,
+                    "repo": None,
+                    "title": "second title",
+                    "source": "user",
+                },
+                {
+                    "ref": "#999",
+                    "kind": "issue",
+                    "number": 999,
+                    "repo": None,
+                    "title": "third omitted",
+                    "source": "assistant",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=3,
+            user_text="跨仓",
+            turns=(journey.Turn("user", "", "跨仓"),),
+            refs=(
+                {
+                    "ref": "o/vocabo-desktop#5",
+                    "kind": "issue",
+                    "number": 5,
+                    "repo": "vocabo-desktop",
+                    "title": "slug issue title",
+                    "source": "user",
+                },
+                {
+                    "ref": "o/vocabo-desktop#6",
+                    "kind": "pr",
+                    "number": 6,
+                    "repo": "vocabo-desktop",
+                    "title": "slug pr title",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=4,
+            user_text="兜底",
+            turns=(journey.Turn("user", "", "兜底"),),
+            refs=(
+                {
+                    "ref": "#132",
+                    "kind": "issue",
+                    "number": 132,
+                    "repo": "boktionary",
+                    "title": "fallback repo title",
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=5,
+            user_text="无标题 #88",
+            turns=(journey.Turn("user", "", "无标题 #88"),),
+            refs=(
+                {
+                    "ref": "#88",
+                    "kind": "issue",
+                    "number": 88,
+                    "repo": None,
+                    "title": None,
+                    "source": "user",
+                },
+            ),
+        ),
+        journey.Stage(
+            index=6,
+            user_text="旧 stage",
+            turns=(journey.Turn("user", "", "旧 stage"),),
+        ),
+    ]
+    md = journey.render_markdown(stages, meta)
+    headings = [line for line in md.splitlines() if line.startswith("### ")]
+    assert headings[0] == "### 阶段 1 — #244（#244 fix: timeout kill）"
+    assert headings[1].startswith(
+        "### 阶段 2 — 合并（PR #294 " + "a" * 59 + "…；#244 second title）"
+    )
+    assert "third omitted" not in headings[1]
+    assert (
+        headings[2]
+        == "### 阶段 3 — 跨仓（vocabo-desktop#5 slug issue title；vocabo-desktop PR #6 slug pr title）"
+    )
+    assert headings[3] == "### 阶段 4 — 兜底（boktionary#132 fallback repo title）"
+    assert headings[4] == "### 阶段 5 — 无标题 #88"
+    assert headings[5] == "### 阶段 6 — 旧 stage"
+    bullets = [line for line in md.splitlines() if line.startswith("- ")]
+    assert len(bullets) == len(stages) * 3
+    assert all(len(line) <= 130 for line in bullets)
+
+
+def test_main_json_and_text_include_resolved_refs(tmp_path, capsys):
+    path = tmp_path / "refs.jsonl"
+    _write_session(
+        path,
+        [
+            _message("u1", "user", "#244 帮我看一下", ts="2026-12-08T00:21:55Z"),
+            _assistant_call(
+                "a1",
+                "c1",
+                "bash",
+                {"command": "gh issue view 244 --json number,title,state"},
+                parent="u1",
+            ),
+            _tool_result(
+                "t1",
+                "c1",
+                'exit=0\n---\n{"number":244,"state":"OPEN","title":"fix(executor): 超时不杀子进程"}\n',
+                parent="a1",
+            ),
+            _message(
+                "u2",
+                "user",
+                '<skill name="github-issue-driven">\n例：issue #309\n</skill>\n#244 开始处理',
+                parent="t1",
+                ts="2026-12-08T00:25:00Z",
+            ),
+        ],
+    )
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stages"][0]["refs"][0]["title"] == "fix(executor): 超时不杀子进程"
+    assert [r["number"] for r in payload["stages"][1]["refs"]] == [244]
+    assert all(r["number"] != 309 for stage in payload["stages"] for r in stage["refs"])
+
+    assert journey.main(["--file", str(path)]) == 0
+    md = capsys.readouterr().out
+    assert "### 阶段 1 — #244 帮我看一下（#244 fix(executor): 超时不杀子进程）" in md

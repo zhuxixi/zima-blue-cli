@@ -50,7 +50,7 @@ python3 <skill-dir>/scripts/session_journey.py --file "<session-file>" --json
 ```markdown
 本会话共 <N> 轮、跨 <duration_human>（活跃 <active_human>），<first_ts_display> → <last_ts_display>，改动 <M> 个文件。
 
-### 阶段 1 — <一句话诉求>
+### 阶段 1 — <一句话诉求>（<话题：引用编号 + 要解决的问题>）
 - 诉求：<用户原话摘要>
 - 动作：bash ×12、read ×8、edit ×5；写入 a.py / b.md
 - 结论：<该阶段最后一条 assistant 叙述>
@@ -60,6 +60,7 @@ python3 <skill-dir>/scripts/session_journey.py --file "<session-file>" --json
 
 - 只呈现「用户在推动什么、做了什么、落到哪里」，不复述 toolResult，不读 `thinking`。
 - 阶段划分以用户消息为边界；脚本已按「合并最短相邻对」处理超过 8 个阶段的情况。
+- **话题必须可读**：阶段标题不能只留裸编号、裸 URL 或「这个问题」之类的无实质指代。脚本为每个阶段给出 `stages[i].refs`（含 `ref` / `kind` / `number` / `repo` / `title` / `source`）；有 `title` 的引用直接采用，写成「编号 + 要解决的问题」（标题过长可压成一句，不得改变原意）。该阶段没有带标题的 `refs`、但用户原话或上下文明确指向某个 issue / PR 时，先从当前会话上下文提炼它要解决的问题；上下文因压缩丢失原文时，只做一次只读核对（`gh issue view <N> --json title` 或 `gh pr view <N> --json title`），仍取不到就如实写「#N（标题未取到）」。**不得编造标题**；`title` 为 `null` 的 `refs` 只是线索（可能是枚举 `#1` 等噪音），是否采纳由上下文决定。
 - 每阶段最多 3 条 bullet，单条不超过 120 字。
 - 首行的轮数、时长、时间范围直接取 `meta.user_turns` / `meta.duration_human` / `meta.active_human` / `meta.first_ts_display` / `meta.last_ts_display`；**不要**用 `meta.first_ts` / `meta.last_ts` 自行相减或换算——它们是 UTC 原文，只供机器对账。
 - 「跨」是墙钟跨度（含离开的空档），「活跃」是扣除空闲后的时长：相邻两条消息记录间隔 ≤ 600 秒计活跃、超过的整段计空闲；两者差距大时可用 `meta.max_gap_human` 说明「其中离开了多久」。

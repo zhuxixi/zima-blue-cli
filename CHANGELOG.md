@@ -73,6 +73,10 @@
   removed via `--idle-threshold`, default 600s) / `first_user_ts` / `last_user_ts` / `max_gap_*` and
   renders timestamps in local time by default (`--tz local|utc`); the SKILL.md journey template reads
   these fields instead of having the model subtract raw UTC timestamps (#282)
+- **skill (session-finalize)**: `session_journey.py` now extracts per-stage issue/PR `refs` and
+  offline titles from `gh` tool results (JSON, plain `title:`, TSV lists, and truncated JSON) while
+  stripping injected `<skill>` blocks and rendering resolved titles in Markdown stage headings;
+  `SKILL.md` requires readable topic headings instead of bare issue numbers (#295)
 
 ## [0.8.2] - 2026-09-04
 
