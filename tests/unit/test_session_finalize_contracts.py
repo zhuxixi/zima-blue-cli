@@ -115,3 +115,20 @@ def test_changelog_registers_issue_282_fix():
     fixes = unreleased.split("### Fixes", 1)[1]
     assert "#282" in fixes
     assert "session-finalize" in fixes
+
+
+def test_journey_template_requires_readable_ref_topics():
+    text = _text(SKILL)
+    section = text.split("## 第 1 段：旅程回放", 1)[1].split("## 第 2 段：主线判定", 1)[0]
+    assert "stages[i].refs" in section
+    assert "裸编号" in section
+    assert "不得编造" in section
+    assert "标题未取到" in section
+    assert "### 阶段 1 — <一句话诉求>（<话题：引用编号 + 要解决的问题>）" in section
+
+
+def test_changelog_registers_issue_295_fix():
+    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
+    fixes = unreleased.split("### Fixes", 1)[1]
+    assert "#295" in fixes
+    assert "session-finalize" in fixes

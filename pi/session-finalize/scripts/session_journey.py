@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,6 +22,37 @@ MAX_STAGES = 8
 MAX_FILES = 5
 DEFAULT_IDLE_THRESHOLD = 600
 WRITE_TOOLS = frozenset({"write", "edit"})
+MAX_REFS = 5
+MAX_ASSISTANT_REFS = 3
+MAX_HEADING_REFS = 2
+MAX_REF_TITLE = 60
+MAX_SCAN_CHARS = 200_000
+MAX_JSON_DECODES = 2_000
+
+_SKILL_CLOSED_RE = re.compile(r"<skill\b[^>]*>.*?</skill\s*>", re.S)
+_SKILL_UNCLOSED_RE = re.compile(r"<skill\b[^>]*>.*\Z", re.S)
+_GITHUB_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)"
+    r"(?:[/?#][A-Za-z0-9._~:/?#@!$&*+;=%-]*)?",
+    re.I,
+)
+_SLUG_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+)(?![A-Za-z0-9_])"
+)
+_BARE_REF_RE = re.compile(r"(?<![A-Za-z0-9_&])#(\d+)(?![A-Za-z0-9_])")
+_HEREDOC_START_RE = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_GH_QUERY_RE = re.compile(r"\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*(issue|pr|api)\b")
+_GH_REPO_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b"
+)
+_CD_RE = re.compile(r"(?:^|[;&\n])\s*cd\s+([^\s;&|\n]+)")
+_SAFE_CD_PATH_RE = re.compile(r"^[~A-Za-z0-9_./-]+$")
+_GH_SUBCMD_RE = re.compile(
+    r"\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*"
+    r"(?:(issue)\s+(?:view|edit|comment|close|reopen|develop|pin|unpin|lock|unlock|transfer)"
+    r"|(pr)\s+(?:view|edit|comment|close|reopen|merge|checkout|checks|diff|ready|review))"
+    r"(?:\s+(?:-R|--repo)(?:=|\s+)\S+)*\s+(\d+)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +68,7 @@ class Turn:
     timestamp: str
     text: str
     tool_calls: tuple[ToolCall, ...] = ()
+    record_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,6 +76,14 @@ class Stage:
     index: int
     user_text: str
     turns: tuple[Turn, ...] = ()
+    refs: tuple[dict[str, Any], ...] = ()
+
+
+def _record_key(record: dict) -> str:
+    rid = record.get("id")
+    if isinstance(rid, str) and rid:
+        return rid
+    return f"ts:{record.get('timestamp') or ''}"
 
 
 def load_records(path: Path) -> tuple[list[dict], int]:
@@ -276,6 +317,509 @@ def _tool_calls(content: Any) -> tuple[ToolCall, ...]:
     return tuple(calls)
 
 
+def strip_skill_blocks(text: str) -> str:
+    """Remove injected `<skill ...>...</skill>` blocks (closed or unclosed, multiline)."""
+    if not text or "<skill" not in text:
+        return text
+    cleaned = _SKILL_CLOSED_RE.sub("", text)
+    return _SKILL_UNCLOSED_RE.sub("", cleaned)
+
+
+def extract_text_refs(text: str) -> list[dict[str, Any]]:
+    """Extract GitHub issue/PR references from text while filtering noise."""
+    if not text:
+        return []
+    hits: list[tuple[int, dict[str, Any]]] = []
+    occupied: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(s < end and start < e for s, e in occupied)
+
+    for match in _GITHUB_URL_RE.finditer(text):
+        owner, repo, kind_raw, num_str = match.groups()
+        kind = "pr" if kind_raw.lower() == "pull" else "issue"
+        number = int(num_str)
+        if number <= 0:
+            continue
+        occupied.append(match.span())
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"{owner}/{repo}#{number}",
+                    "kind": kind,
+                    "number": number,
+                    "repo": repo.lower(),
+                },
+            )
+        )
+
+    for match in _SLUG_REF_RE.finditer(text):
+        if _overlaps(*match.span()):
+            continue
+        owner, repo, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0:
+            continue
+        occupied.append(match.span())
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"{owner}/{repo}#{number}",
+                    "kind": None,
+                    "number": number,
+                    "repo": repo.lower(),
+                },
+            )
+        )
+
+    for match in _BARE_REF_RE.finditer(text):
+        if _overlaps(*match.span()):
+            continue
+        number = int(match.group(1))
+        if number <= 0:
+            continue
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"#{number}",
+                    "kind": None,
+                    "number": number,
+                    "repo": None,
+                },
+            )
+        )
+
+    hits.sort(key=lambda pair: pair[0])
+    return [item for _, item in hits]
+
+
+def _extract_github_url_refs(text: str) -> list[dict[str, Any]]:
+    """Refs that come from genuine github.com issue/PR URLs only.
+
+    Unlike `extract_text_refs` this never yields bare `#N` or `owner/repo#N`
+    slug refs, so callers can treat a hit as proof the author pasted a real
+    URL (e.g. to bypass the assistant mention threshold).
+    """
+    refs: list[dict[str, Any]] = []
+    for match in _GITHUB_URL_RE.finditer(text):
+        owner, repo, kind_raw, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0:
+            continue
+        kind = "pr" if kind_raw.lower() == "pull" else "issue"
+        refs.append(
+            {
+                "ref": f"{owner}/{repo}#{number}",
+                "kind": kind,
+                "number": number,
+                "repo": repo.lower(),
+            }
+        )
+    return refs
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Drop heredoc body lines so example commands or issue bodies are not parsed as shell ops."""
+    if "<<" not in command:
+        return command
+    kept: list[str] = []
+    delimiter: str | None = None
+    for line in command.splitlines():
+        if delimiter is not None:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        kept.append(line)
+        match = _HEREDOC_START_RE.search(line)
+        if match:
+            delimiter = match.group(1)
+    return "\n".join(kept)
+
+
+def _repo_from_cd_path(path_text: str) -> str | None:
+    """Extract lowercase repo short name from a plain `cd <path>` target."""
+    if not _SAFE_CD_PATH_RE.match(path_text):
+        return None
+    normalized = path_text.rstrip("/")
+    if not normalized or normalized in (".", "..", "~"):
+        return None
+    wt_parts = re.split(r"(?:^|/)\.pi/worktrees(?:/|$)", normalized, maxsplit=1)
+    if len(wt_parts) == 2:
+        prefix = wt_parts[0].rstrip("/")
+        if not prefix or prefix in (".", "..", "~"):
+            return None
+        name = prefix.rsplit("/", 1)[-1].lower()
+        return name if name not in ("", ".", "..", "~") else None
+    name = normalized.rsplit("/", 1)[-1].lower()
+    return name if name not in ("", ".", "..", "~") else None
+
+
+def parse_gh_command(command: str) -> dict[str, Any]:
+    """Parse a shell command for `gh` query intent, repo hint, kind, and single-ref ops."""
+    if not isinstance(command, str) or not command.strip():
+        return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+    cleaned = _strip_heredoc_bodies(command)
+    gh_match = _GH_QUERY_RE.search(cleaned)
+    url_refs = _extract_github_url_refs(cleaned)
+    if gh_match is None and not url_refs:
+        return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+
+    cmd_kind: str | None = None
+    if gh_match is not None:
+        token = gh_match.group(1).lower()
+        if token in ("issue", "pr"):
+            cmd_kind = token
+        elif token == "api":
+            if "/pulls" in cleaned:
+                cmd_kind = "pr"
+            elif "/issues" in cleaned:
+                cmd_kind = "issue"
+    elif url_refs:
+        cmd_kind = url_refs[0]["kind"]
+
+    repo: str | None = None
+    flag_match = _GH_REPO_FLAG_RE.search(cleaned)
+    if flag_match is not None:
+        repo = flag_match.group(1).rsplit("/", 1)[-1].lower()
+    elif url_refs and url_refs[0]["repo"]:
+        repo = url_refs[0]["repo"]
+    elif gh_match is not None:
+        prefix = cleaned[: gh_match.start()]
+        cd_matches = list(_CD_RE.finditer(prefix))
+        if cd_matches:
+            repo = _repo_from_cd_path(cd_matches[-1].group(1))
+
+    refs: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
+    for match in _GH_SUBCMD_RE.finditer(cleaned):
+        issue_kw, pr_kw, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0 or number in seen_numbers:
+            continue
+        seen_numbers.add(number)
+        kind = "pr" if pr_kw else "issue"
+        refs.append({"ref": f"#{number}", "kind": kind, "number": number, "repo": repo})
+    for item in url_refs:
+        if item["number"] in seen_numbers:
+            continue
+        seen_numbers.add(item["number"])
+        refs.append(item)
+
+    return {"is_gh_query": True, "repo": repo, "kind": cmd_kind, "refs": refs}
+
+
+_PLAIN_TITLE_RE = re.compile(r"^title:\t(.+)$", re.M)
+_TSV_ISSUE_RE = re.compile(r"^(\d+)\t(OPEN|CLOSED|MERGED)\t([^\t\r\n]+)", re.M)
+_TSV_PR_RE = re.compile(r"^(\d+)\t([^\t\r\n]+)\t[^\t\r\n]+\t(OPEN|CLOSED|MERGED|DRAFT)\b", re.M)
+_TRUNC_NUM_RE = re.compile(r'(?<!\\)"number"\s*:\s*(\d+)')
+_TRUNC_TITLE_RE = re.compile(r'(?<!\\)"title"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_MILESTONE_KEY_RE = re.compile(r'(?<!\\)"milestone"\s*:\s*\{')
+
+
+def _find_milestone_spans(scan: str, decoder: json.JSONDecoder) -> list[tuple[int, int]]:
+    """Locate character spans `(start, end)` of nested `"milestone": { ... }` objects."""
+    spans: list[tuple[int, int]] = []
+    for match in _MILESTONE_KEY_RE.finditer(scan):
+        brace_start = match.end() - 1
+        try:
+            _, end = decoder.raw_decode(scan, brace_start)
+        except json.JSONDecodeError:
+            end = len(scan)
+        spans.append((brace_start, end))
+    return spans
+
+
+def _span_end_for(offset: int, spans: list[tuple[int, int]]) -> int | None:
+    for start, end in spans:
+        if start <= offset < end:
+            return end
+    return None
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if end <= cursor:
+            continue
+        seg_start = max(start, cursor)
+        parts.append(text[cursor:seg_start])
+        parts.append("{}")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _normalize_title(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _titles_compatible(first: str, second: str) -> bool:
+    a = first.strip().rstrip("…").rstrip(".").strip()
+    b = second.strip().rstrip("…").rstrip(".").strip()
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def _infer_json_kind_and_repo(
+    obj: dict[str, Any], default_kind: str, default_repo: str | None
+) -> tuple[str, str | None]:
+    kind = default_kind
+    repo = default_repo
+    for key in ("html_url", "url"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            match = _GITHUB_URL_RE.search(val)
+            if match:
+                repo = match.group(2).lower()
+                kind = "pr" if match.group(3).lower() == "pull" else "issue"
+                return kind, repo
+    if obj.get("pull_request"):
+        kind = "pr"
+    return kind, repo
+
+
+def _is_milestone_object(node: dict[str, Any]) -> bool:
+    """True when the object's own url/html_url points at a GitHub milestone."""
+    for key in ("url", "html_url"):
+        val = node.get(key)
+        if isinstance(val, str) and "/milestone" in val.lower():
+            return True
+    return False
+
+
+def _walk_json_titles(
+    node: Any,
+    default_kind: str,
+    default_repo: str | None,
+    fallback_number: int | None,
+    results: list[dict[str, Any]],
+) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _walk_json_titles(item, default_kind, default_repo, None, results)
+        return
+    if not isinstance(node, dict):
+        return
+    raw_title = node.get("title")
+    raw_num = node.get("number")
+    number: int | None = None
+    if isinstance(raw_num, int) and not isinstance(raw_num, bool) and raw_num > 0:
+        number = raw_num
+    elif fallback_number is not None and isinstance(raw_title, str) and raw_title.strip():
+        number = fallback_number
+    if number is not None and isinstance(raw_title, str) and not _is_milestone_object(node):
+        title = _normalize_title(raw_title)
+        if title:
+            kind, repo = _infer_json_kind_and_repo(node, default_kind, default_repo)
+            results.append({"number": number, "title": title, "kind": kind, "repo": repo})
+    for key, value in node.items():
+        # Milestone objects carry their own number/title pair; recursing into
+        # them would misreport the milestone as an issue/PR.
+        if key == "milestone" or not isinstance(value, (dict, list)):
+            continue
+        _walk_json_titles(value, default_kind, default_repo, None, results)
+
+
+def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse issue/PR titles from a single `gh` toolResult across 4 offline formats."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    scan = text[:MAX_SCAN_CHARS]
+    default_kind = cmd_info.get("kind") or "issue"
+    default_repo = cmd_info.get("repo")
+    cmd_refs = cmd_info.get("refs") or []
+    fallback_number = cmd_refs[0]["number"] if len(cmd_refs) == 1 else None
+
+    entries: list[dict[str, Any]] = []
+    captured_numbers: set[int] = set()
+
+    # Layer 1: embedded JSON objects / arrays via bounded raw_decode scan
+    decoder = json.JSONDecoder()
+    milestone_spans = _find_milestone_spans(scan, decoder)
+    pos = 0
+    attempts = 0
+    length = len(scan)
+    while pos < length and attempts < MAX_JSON_DECODES:
+        brace = scan.find("{", pos)
+        bracket = scan.find("[", pos)
+        if brace == -1 and bracket == -1:
+            break
+        if brace == -1:
+            start = bracket
+        elif bracket == -1:
+            start = brace
+        else:
+            start = min(brace, bracket)
+        milestone_end = _span_end_for(start, milestone_spans)
+        if milestone_end is not None:
+            pos = max(milestone_end, start + 1)
+            continue
+        attempts += 1
+        try:
+            obj, end = decoder.raw_decode(scan, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        found: list[dict[str, Any]] = []
+        _walk_json_titles(obj, default_kind, default_repo, fallback_number, found)
+        for item in found:
+            entries.append(item)
+            captured_numbers.add(item["number"])
+        pos = max(end, start + 1)
+
+    # Layer 2: `gh issue/pr view` plain text (`title:\t...`)
+    if fallback_number is not None and fallback_number not in captured_numbers:
+        plain_match = _PLAIN_TITLE_RE.search(scan)
+        if plain_match is not None:
+            title = _normalize_title(plain_match.group(1))
+            if title:
+                entries.append(
+                    {
+                        "number": fallback_number,
+                        "title": title,
+                        "kind": default_kind,
+                        "repo": default_repo,
+                    }
+                )
+                captured_numbers.add(fallback_number)
+
+    # Layer 3: `gh issue/pr list` plain TSV
+    tsv_seen_lines: set[int] = set()
+    if default_kind != "pr":
+        for match in _TSV_ISSUE_RE.finditer(scan):
+            number = int(match.group(1))
+            title = _normalize_title(match.group(3))
+            if number > 0 and title and number not in captured_numbers:
+                entries.append(
+                    {"number": number, "title": title, "kind": "issue", "repo": default_repo}
+                )
+                captured_numbers.add(number)
+                tsv_seen_lines.add(match.start())
+    for match in _TSV_PR_RE.finditer(scan):
+        if match.start() in tsv_seen_lines:
+            continue
+        number = int(match.group(1))
+        title = _normalize_title(match.group(2))
+        if number > 0 and title and number not in captured_numbers:
+            entries.append({"number": number, "title": title, "kind": "pr", "repo": default_repo})
+            captured_numbers.add(number)
+
+    # Layer 4: truncated JSON regex fallback (for numbers not captured in layer 1).
+    # Mask milestone spans first so neither milestone numbers nor milestone titles
+    # bleed into the outer issue's regex window, even when issue and milestone share a number.
+    masked_scan = _mask_spans(scan, milestone_spans)
+    num_matches = list(_TRUNC_NUM_RE.finditer(masked_scan))
+    for idx, nmatch in enumerate(num_matches):
+        number = int(nmatch.group(1))
+        if number <= 0 or number in captured_numbers:
+            continue
+        seg_end = num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(masked_scan)
+        segment = masked_scan[nmatch.end() : seg_end]
+        tmatch = _TRUNC_TITLE_RE.search(segment)
+        if tmatch is None:
+            continue
+        try:
+            decoded = json.loads('"' + tmatch.group(1) + '"')
+        except json.JSONDecodeError:
+            continue
+        title = _normalize_title(decoded)
+        if title:
+            entries.append(
+                {"number": number, "title": title, "kind": default_kind, "repo": default_repo}
+            )
+            captured_numbers.add(number)
+
+    return entries
+
+
+def extract_title_index(
+    records: Iterable[dict],
+) -> dict[tuple[str | None, int], dict[str, Any]]:
+    """Build an offline `(repo, number) -> {title, kind, repo}` index from `gh` toolResults."""
+    calls_by_id: dict[str, dict[str, Any]] = {}
+    history: dict[tuple[str | None, int], list[dict[str, Any]]] = {}
+
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "assistant" and isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "toolCall":
+                    continue
+                call_id = block.get("id")
+                name = block.get("name")
+                args = block.get("arguments")
+                if not isinstance(call_id, str) or not call_id or name != "bash":
+                    continue
+                if isinstance(args, dict) and isinstance(args.get("command"), str):
+                    info = parse_gh_command(args["command"])
+                    if info["is_gh_query"]:
+                        calls_by_id[call_id] = info
+        elif role == "toolResult":
+            if message.get("isError") is True:
+                continue
+            call_id = message.get("toolCallId")
+            if not isinstance(call_id, str) or call_id not in calls_by_id:
+                continue
+            text = _block_text(content)
+            for item in parse_gh_titles(text, calls_by_id[call_id]):
+                key = (item["repo"], item["number"])
+                history.setdefault(key, []).append(item)
+
+    index: dict[tuple[str | None, int], dict[str, Any]] = {}
+    for key, items in history.items():
+        latest = items[-1]
+        compatible = [item for item in items if _titles_compatible(item["title"], latest["title"])]
+        best_title = latest["title"]
+        for item in compatible:
+            if len(item["title"]) >= len(best_title):
+                best_title = item["title"]
+        index[key] = {
+            "title": best_title,
+            "kind": latest["kind"],
+            "repo": key[0],
+        }
+    return index
+
+
+def lookup_title(
+    title_index: dict[tuple[str | None, int], dict[str, Any]],
+    number: int,
+    repo: str | None,
+) -> dict[str, Any] | None:
+    """Resolve a reference title: exact -> `(None, N)` -> cross-repo unique (only if repo is None)."""
+    if repo is not None and (repo, number) in title_index:
+        return title_index[(repo, number)]
+    if (None, number) in title_index:
+        return title_index[(None, number)]
+    if repo is not None:
+        return None
+    matches = [entry for (_, num), entry in title_index.items() if num == number]
+    if not matches:
+        return None
+    for i, first in enumerate(matches):
+        for second in matches[i + 1 :]:
+            if not _titles_compatible(first["title"], second["title"]):
+                return None
+    best = matches[0]
+    for entry in matches[1:]:
+        if len(entry["title"]) >= len(best["title"]):
+            best = entry
+    return best
+
+
 def load_turns(records: Iterable[dict]) -> list[Turn]:
     turns: list[Turn] = []
     for record in records:
@@ -298,9 +842,176 @@ def load_turns(records: Iterable[dict]) -> list[Turn]:
                 timestamp=str(record.get("timestamp") or ""),
                 text=text,
                 tool_calls=calls,
+                record_id=_record_key(record),
             )
         )
     return turns
+
+
+def group_records_by_stage(records: Iterable[dict]) -> dict[str, list[dict]]:
+    """Bucket activity-branch records by qualifying non-empty user message boundary."""
+    buckets: dict[str, list[dict]] = {}
+    current_key = ""
+    for record in records:
+        if record.get("type") == "message":
+            message = record.get("message")
+            if isinstance(message, dict) and message.get("role") == "user":
+                if _block_text(message.get("content")).strip():
+                    current_key = _record_key(record)
+        buckets.setdefault(current_key, []).append(record)
+    return buckets
+
+
+def extract_stage_refs(
+    stage_records: Iterable[dict],
+    title_index: dict[tuple[str | None, int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Discover per-stage issue/PR refs by priority (user > command > assistant) and resolve titles."""
+    user_candidates: list[dict[str, Any]] = []
+    cmd_candidates: list[dict[str, Any]] = []
+    asst_url_candidates: list[dict[str, Any]] = []
+    asst_bare_counts: dict[int, int] = {}
+    asst_bare_first: dict[int, tuple[int, dict[str, Any]]] = {}
+    asst_seq = 0
+
+    for record in stage_records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "user":
+            stripped = strip_skill_blocks(_block_text(content))
+            for item in extract_text_refs(stripped):
+                user_candidates.append({**item, "source": "user"})
+        elif role == "assistant":
+            text = _block_text(content)
+            for item in _extract_github_url_refs(text):
+                asst_url_candidates.append({**item, "source": "assistant"})
+            for item in extract_text_refs(text):
+                if item["kind"] is not None:
+                    # Genuine github.com URL (slug/bare refs carry kind=None);
+                    # already captured above, so do not double count it.
+                    continue
+                num = item["number"]
+                asst_bare_counts[num] = asst_bare_counts.get(num, 0) + 1
+                if num not in asst_bare_first:
+                    asst_bare_first[num] = (asst_seq, {**item, "source": "assistant"})
+                    asst_seq += 1
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "toolCall":
+                        continue
+                    name = block.get("name")
+                    args = block.get("arguments")
+                    if not isinstance(args, dict):
+                        continue
+                    if name == "bash" and isinstance(args.get("command"), str):
+                        cmd_info = parse_gh_command(args["command"])
+                        for item in cmd_info["refs"]:
+                            cmd_candidates.append({**item, "source": "command"})
+                    url_val = args.get("url")
+                    if isinstance(url_val, str):
+                        for item in _extract_github_url_refs(url_val):
+                            cmd_candidates.append({**item, "source": "command"})
+                    urls_val = args.get("urls")
+                    if isinstance(urls_val, list):
+                        for entry in urls_val:
+                            if isinstance(entry, str):
+                                for item in _extract_github_url_refs(entry):
+                                    cmd_candidates.append({**item, "source": "command"})
+
+    frequent_bare = sorted(
+        (
+            (-asst_bare_counts[num], first_idx, item)
+            for num, (first_idx, item) in asst_bare_first.items()
+            if asst_bare_counts[num] >= 2
+        ),
+        key=lambda row: (row[0], row[1]),
+    )
+    asst_ordered = asst_url_candidates + [item for _, _, item in frequent_bare]
+
+    selected: list[dict[str, Any]] = []
+    selected_by_num: dict[int, dict[str, Any]] = {}
+
+    def _add(candidates: list[dict[str, Any]], cap: int | None = None) -> None:
+        added = 0
+        for cand in candidates:
+            num = cand["number"]
+            existing = selected_by_num.get(num)
+            if existing is not None:
+                if existing["repo"] is None and cand["repo"] is not None:
+                    existing["repo"] = cand["repo"]
+                if cand["kind"] == "pr":
+                    existing["kind"] = "pr"
+                elif existing["kind"] is None and cand["kind"] is not None:
+                    existing["kind"] = cand["kind"]
+                continue
+            if len(selected) >= MAX_REFS:
+                continue
+            if cap is not None and added >= cap:
+                continue
+            entry_copy = dict(cand)
+            selected_by_num[num] = entry_copy
+            selected.append(entry_copy)
+            added += 1
+
+    _add(user_candidates)
+    _add(cmd_candidates)
+    _add(asst_ordered, cap=MAX_ASSISTANT_REFS)
+
+    resolved: list[dict[str, Any]] = []
+    for item in selected:
+        number = item["number"]
+        repo_hint = item["repo"]
+        kind_hint = item["kind"]
+        entry = lookup_title(title_index, number, repo_hint)
+        title = entry["title"] if entry is not None else None
+        final_repo = repo_hint if repo_hint is not None else (entry["repo"] if entry else None)
+        if kind_hint == "pr":
+            final_kind = "pr"
+        elif entry is not None and entry.get("kind") in ("issue", "pr"):
+            final_kind = entry["kind"]
+        else:
+            final_kind = kind_hint or "issue"
+        resolved.append(
+            {
+                "ref": item["ref"],
+                "kind": final_kind,
+                "number": number,
+                "repo": final_repo,
+                "title": title,
+                "source": item["source"],
+            }
+        )
+    return resolved
+
+
+def build_stages(records: Iterable[dict], max_stages: int = MAX_STAGES) -> list[Stage]:
+    """Segment activity-branch records into stages and attach resolved per-stage refs."""
+    record_list = list(records)
+    turns = load_turns(record_list)
+    stages = segment_stages(turns, max_stages=max_stages)
+    if not stages:
+        return []
+    title_index = extract_title_index(record_list)
+    buckets = group_records_by_stage(record_list)
+    has_leading = bool(turns and turns[0].role != "user")
+    enriched: list[Stage] = []
+    for stage in stages:
+        stage_records: list[dict] = []
+        if has_leading and stage.index == 1 and "" in buckets:
+            stage_records.extend(buckets[""])
+        seen_keys: set[str] = set()
+        for turn in stage.turns:
+            if turn.role == "user" and turn.record_id and turn.record_id not in seen_keys:
+                seen_keys.add(turn.record_id)
+                stage_records.extend(buckets.get(turn.record_id, ()))
+        refs = extract_stage_refs(stage_records, title_index)
+        enriched.append(replace(stage, refs=tuple(refs)))
+    return enriched
 
 
 def segment_stages(turns: list[Turn], max_stages: int = MAX_STAGES) -> list[Stage]:
@@ -340,7 +1051,20 @@ def stage_summary(stage: Stage) -> dict:
         "tool_counts": tool_counts,
         "written_files": written[:MAX_FILES],
         "last_assistant_text": last_text,
+        "refs": [dict(item) for item in stage.refs],
     }
+
+
+def _format_heading_ref(item: dict[str, Any]) -> str:
+    number = item["number"]
+    repo = item.get("repo")
+    is_pr = item.get("kind") == "pr"
+    if repo:
+        prefix = f"{repo} PR #{number}" if is_pr else f"{repo}#{number}"
+    else:
+        prefix = f"PR #{number}" if is_pr else f"#{number}"
+    short_title = _truncate(str(item["title"]), MAX_REF_TITLE)
+    return f"{prefix} {short_title}"
 
 
 def render_markdown(stages: list[Stage], meta: dict) -> str:
@@ -362,10 +1086,16 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
         detail = actions or "无工具调用"
         if summary["written_files"]:
             detail += "；写入 " + " / ".join(summary["written_files"])
+        resolved_refs = [item for item in summary.get("refs", []) if item.get("title")][
+            :MAX_HEADING_REFS
+        ]
+        heading = f"### 阶段 {stage.index} — {request}"
+        if resolved_refs:
+            heading += "（" + "；".join(_format_heading_ref(item) for item in resolved_refs) + "）"
         lines.extend(
             [
                 "",
-                f"### 阶段 {stage.index} — {request}",
+                heading,
                 f"- 诉求：{request}",
                 f"- 动作：{detail}",
                 f"- 结论：{summary['last_assistant_text'] or '（无）'}",
@@ -374,9 +1104,20 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
-    turns = load_turns(records)
-    stages = segment_stages(turns, max_stages=max_stages)
+def _build_journey_with_stages(
+    records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES
+) -> tuple[dict, list[Stage]]:
+    """Build the JSON payload and the enriched stage list with a single scan.
+
+    ``main`` needs both the payload and the stages it renders, so sharing one
+    computation here avoids a second full ``build_stages`` pass (which would
+    re-scan every record and rebuild the title index). Turn stats are derived
+    from the stages themselves: every turn lands in exactly one stage, so no
+    separate ``load_turns`` pass is needed.
+    """
+    record_list = list(records)
+    stages = build_stages(record_list, max_stages=max_stages)
+    turns = [turn for stage in stages for turn in stage.turns]
     summaries = [stage_summary(stage) for stage in stages]
     written = {
         call.target for turn in turns for call in turn.tool_calls if call.is_write and call.target
@@ -384,7 +1125,11 @@ def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STA
     payload_meta = dict(meta)
     payload_meta["user_turns"] = sum(1 for turn in turns if turn.role == "user")
     payload_meta["changed_files"] = len(written)
-    return {"meta": payload_meta, "stages": summaries}
+    return {"meta": payload_meta, "stages": summaries}, stages
+
+
+def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
+    return _build_journey_with_stages(records, meta, max_stages=max_stages)[0]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -429,11 +1174,10 @@ def main(argv: list[str] | None = None) -> int:
             "last_ts_display": display_timestamp(meta["last_ts"], tz),
         }
     )
-    payload = build_journey(branch, meta, args.max_stages)
+    payload, stages = _build_journey_with_stages(branch, meta, args.max_stages)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        stages = segment_stages(load_turns(branch), args.max_stages)
         print(render_markdown(stages, payload["meta"]), end="")
     return 0
 
