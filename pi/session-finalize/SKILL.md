@@ -22,18 +22,28 @@ description: |
 
 逐项检查，任一失败即停并给出指引：
 
-1. `jfox kb current --json` 必须成功；失败 → 提示先用 `/skill:jfox-common` 初始化知识库。
-2. 可用技能列表里必须同时有 `jfox-session-to-permanent` 与 `jfox-session-summary`；缺任一 → 提示安装 jfox pi 技能包。
-3. `question` 工具可用（由 pi 本地扩展提供）；不可用时**不停止**，本次所有选择题降级为文本提问，并在报告首行注明 `question 不可用，已降级为文本提问`。
-4. 读 `$PI_SESSION_FILE`；为空或文件不存在 → **不停止**，第 1 段降级（见「失败与降级」）。
+1. `jfox kb current --json` 必须成功；失败 → 提示先用 `jfox-common` 技能初始化知识库。
+2. 可用技能列表里必须同时有 `jfox-session-to-permanent` 与 `jfox-session-summary`；缺任一 → 提示安装 jfox 技能包。
+3. **宿主识别与交互工具检查**（按当前可用工具自动判定）：
+
+   | 宿主（Coding Agent） | 识别信号 | 选择题工具 | 会话日志路径 (`<session-file>`) | `--agent` |
+   |---|---|---|---|---|
+   | **Antigravity** | 工具列表含 `ask_question` | `ask_question` | `<AppDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | `antigravity` |
+   | **Pi** | 工具列表含 `question` 或 `$PI_SESSION_FILE` 非空 | `question`（pi 本地扩展） | `$PI_SESSION_FILE` | `pi-coding-agent` |
+   | **其他宿主** | 上述均无 | 无（降级为文本提问） | 对应宿主 transcript 绝对路径（取不到则为空） | 对应宿主标识 |
+
+   选择题工具（`ask_question` / `question`）不可用时**不停止**，本次所有选择题降级为文本提问，并在报告首行注明 `question 不可用，已降级为文本提问`。
+4. 解析当前宿主的会话日志路径 `<session-file>`（Pi 读 `$PI_SESSION_FILE`，Antigravity 读当前会话的 `transcript.jsonl`）；为空或文件不存在 → **不停止**，第 1 段降级（见「失败与降级」）。
 
 ## 第 1 段：旅程回放
 
-运行技能目录下的脚本（必须用绝对路径 + `python3` 前缀；触发会话的 cwd 通常是别的项目）：
+运行技能目录下的脚本（必须用绝对路径 + `python3` 前缀；触发会话的 cwd 通常是别的项目；脚本默认 `--format auto` 自动识别 Pi JSONL 与 Antigravity `transcript.jsonl`）：
 
 ```bash
-python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
+python3 <skill-dir>/scripts/session_journey.py --file "<session-file>" --json
 ```
+
+（Pi 宿主下 `<session-file>` 即 `"$PI_SESSION_FILE"`；Antigravity 宿主下为当前会话的 `transcript.jsonl` 绝对路径。）
 
 读取 JSON 后，用中文写 3–8 个阶段：
 
@@ -54,9 +64,10 @@ python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
 - 每阶段最多 3 条 bullet，单条不超过 120 字。
 - 首行的轮数、时长、时间范围直接取 `meta.user_turns` / `meta.duration_human` / `meta.active_human` / `meta.first_ts_display` / `meta.last_ts_display`；**不要**用 `meta.first_ts` / `meta.last_ts` 自行相减或换算——它们是 UTC 原文，只供机器对账。
 - 「跨」是墙钟跨度（含离开的空档），「活跃」是扣除空闲后的时长：相邻两条消息记录间隔 ≤ 600 秒计活跃、超过的整段计空闲；两者差距大时可用 `meta.max_gap_human` 说明「其中离开了多久」。
-- 可选参数：`--idle-threshold <秒>`（默认 600）、`--tz local|utc`（默认 `local`，按运行脚本那台机器的时区显示）。
+- 可选参数：`--idle-threshold <秒>`（默认 600）、`--tz local|utc`（默认 `local`，按运行脚本那台机器的时区显示）、`--format auto|pi|antigravity`（默认 `auto`，一般无需显式指定）。
+- 脚本输出的 `meta.agent_model`（若非空）可供第 3.3 段写入 `--agent-model` 时复用。
 
-降级：`$PI_SESSION_FILE` 为空、文件不存在或脚本失败时，用当前会话上下文 + `git status --short` 回放，并输出一行 `旅程回放降级：未找到会话文件`（脚本失败时改为 `旅程回放降级：脚本不可用`）。降级不阻止后续段落。
+降级：当前宿主的会话文件路径（Pi 的 `$PI_SESSION_FILE` 或 Antigravity 的 `transcript.jsonl`）为空、文件不存在或脚本失败时，用当前会话上下文 + `git status --short` 回放，并输出一行 `旅程回放降级：未找到会话文件`（脚本失败时改为 `旅程回放降级：脚本不可用`）。降级不阻止后续段落。
 
 ## 第 2 段：主线判定
 
@@ -74,7 +85,7 @@ python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
 
 证据来源顺序：会话内 todo → `git status --short` / `git log --oneline -5` → `gh pr view`（若涉及 PR）→ issue 状态。取不到的证据标注「未确认」，不编造。
 
-然后用 `question` 工具提问，三个选项：`已结束` / `未结束` / `其他`。
+然后用当前宿主的选择题工具（Antigravity 用 `ask_question`，Pi 用 `question`，均不可用时文本提问）提问，三个选项：`已结束` / `未结束` / `其他`。
 
 - **已结束** → 进入第 3 段。
 - **未结束** → 只输出「未收尾」报告（主线 / 卡点 / 下一步），再问一次：`只报状态` / `也写 session 笔记`。默认不写任何笔记；用户选后者时只走 `jfox-session-summary`，**不写 permanent**。
@@ -90,11 +101,11 @@ python3 <skill-dir>/scripts/session_journey.py --file "$PI_SESSION_FILE" --json
 jfox list --type session --limit 200 --format json --include-archived
 ```
 
-按 `$PI_SESSION_FILE` 匹配 `session_file`：
+按当前宿主的会话文件绝对路径（Antigravity 为 `transcript.jsonl`，Pi 为 `$PI_SESSION_FILE`）匹配 `session_file`：
 
 | 结果 | 处置 |
 |------|------|
-| 命中（活跃） | `question`：更新已有笔记 / 跳过 session 笔记 / 另建一条 |
+| 命中（活跃） | 选择题工具（`ask_question` / `question`）：更新已有笔记 / 跳过 session 笔记 / 另建一条 |
 | 命中（已归档） | 同样三选一，并提示该笔记已归档 |
 | 未命中 | 按标题 `jfox search "Session: <topic>" --type session` 二次匹配；仍无 → 直接继续 |
 | 老笔记无 `session_file` | 退化为标题匹配 `Session: <topic>`；仍无结论则继续 |
@@ -103,13 +114,16 @@ jfox list --type session --limit 200 --format json --include-archived
 
 ### 3.2 permanent
 
-按名定位已安装的 `jfox-session-to-permanent` skill，读其 `SKILL.md` 并完整遵循：去重、分批（每批 ≤5）、`question` 审阅、落库。不重复、不放宽它的规则。
+按名定位已安装的 `jfox-session-to-permanent` skill，读其 `SKILL.md` 并完整遵循：去重、分批（每批 ≤5）、选择题工具（`ask_question` / `question`）审阅、落库。不重复、不放宽它的规则。
 
 ### 3.3 summary
 
 按 `jfox-session-summary` 生成并直接写入。两条硬要求：
 
-1. 写入命令必须带 `--session-path "$PI_SESSION_FILE"`、`--agent pi-coding-agent`、`--agent-model "${PI_PROVIDER}/${PI_MODEL}"`（变量为空则省略）与标题 `Session: <topic>`。`session_file` 只在传了 `--session-path` 时存在，它是 3.1 幂等的唯一依据。
+1. 写入命令必须按当前宿主带齐溯源参数与标题 `Session: <topic>`（取不到某参数时省略，不传空字符串）：
+   - **Antigravity**：`--session-path "<当前会话 transcript.jsonl 绝对路径>"`、`--agent antigravity`、`--agent-model "<meta.agent_model 或当前模型>"`；
+   - **Pi**：`--session-path "$PI_SESSION_FILE"`、`--agent pi-coding-agent`、`--agent-model "${PI_PROVIDER}/${PI_MODEL}"`。
+   `session_file` 只在传了 `--session-path` 时存在，它是 3.1 幂等的唯一依据。
 2. 若本次写入了 permanent 笔记，在「完成的工作」下补一条 `- 沉淀永久笔记：<标题>（<ID>）`。
 
 ### 3.4 失败处理
@@ -152,7 +166,7 @@ jfox list --type session --limit 200 --format json --include-archived
 
 | 情形 | 行为 | 用户可见提示 |
 |------|------|--------------|
-| `$PI_SESSION_FILE` 为空 | 用上下文 + git 回放 | `旅程回放降级：未找到会话文件` |
+| 会话文件路径为空（`$PI_SESSION_FILE` / `transcript.jsonl`） | 用上下文 + git 回放 | `旅程回放降级：未找到会话文件` |
 | 文件不存在 / 为空 / 0 条有效消息 | 同上 | 同上 |
 | `python3` 或脚本不可用 | 用上下文回放 | `旅程回放降级：脚本不可用` |
 | `jfox kb current` 失败 | 第 0 段停止 | 初始化指引 |

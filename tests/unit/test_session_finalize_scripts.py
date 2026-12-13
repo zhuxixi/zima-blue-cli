@@ -533,6 +533,210 @@ def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     assert meta["first_ts"] == "2026-11-26T23:00:00Z"
 
 
+def _agy_user(step_index, prompt, ts="2026-12-13T12:00:00Z", wrapped=True):
+    content = (
+        f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+        if wrapped
+        else prompt
+    )
+    return {
+        "step_index": step_index,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": ts,
+        "content": content,
+    }
+
+
+def _agy_planner(
+    step_index,
+    content="",
+    tool_calls=(),
+    model="gemini-4-neon-high",
+    ts="2026-12-13T12:00:05Z",
+    thinking=None,
+):
+    record = {
+        "step_index": step_index,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": ts,
+        "model": model,
+    }
+    if content:
+        record["content"] = content
+    if tool_calls:
+        record["tool_calls"] = [
+            {
+                "name": name,
+                "args": {k: json.dumps(v) if isinstance(v, str) else v for k, v in args.items()},
+            }
+            for name, args in tool_calls
+        ]
+    if thinking is not None:
+        record["thinking"] = thinking
+    return record
+
+
+def _agy_generic(step_index, content="OK", ts="2026-12-13T12:00:08Z"):
+    return {
+        "step_index": step_index,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": ts,
+        "content": content,
+    }
+
+
+def test_detect_format_distinguishes_pi_and_antigravity():
+    assert journey.detect_format([_message("u1", "user", "hi")]) == "pi"
+    assert journey.detect_format([_agy_user(0, "hi")]) == "antigravity"
+    assert journey.detect_format([_agy_generic(0, "ok")]) == "antigravity"
+    assert journey.detect_format([]) == "pi"
+
+
+def test_decode_arg_str_unwraps_json_encoded_string_and_keeps_plain():
+    assert journey._decode_arg_str('"/tmp/a.py"') == "/tmp/a.py"
+    assert journey._decode_arg_str('"/tmp/with \\"quote\\".py"') == '/tmp/with "quote".py'
+    assert journey._decode_arg_str("/tmp/plain.py") == "/tmp/plain.py"
+    assert journey._decode_arg_str('"unclosed') == '"unclosed'
+    assert journey._decode_arg_str(123) == ""
+
+
+def test_extract_antigravity_user_text_strips_wrapper_tags():
+    wrapped = "<USER_REQUEST>\n修复 bug #296\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"
+    assert journey._extract_antigravity_user_text(wrapped) == "修复 bug #296"
+    assert journey._extract_antigravity_user_text("  plain prompt  ") == "plain prompt"
+    assert journey._extract_antigravity_user_text(None) == ""
+
+
+def test_antigravity_load_turns_tools_and_thinking_filter():
+    records = [
+        _agy_user(0, "实现 Antigravity 解析"),
+        _agy_planner(1, thinking="internal thought only"),
+        _agy_planner(
+            2,
+            tool_calls=[
+                ("read_file", {"Path": "/repo/a.py"}),
+                ("edit_file", {"Path": "/repo/a.py"}),
+                ("write_file", {"Path": "/repo/b.py"}),
+                ("run_command", {"CommandLine": "pytest"}),
+            ],
+        ),
+        _agy_generic(3, "37 passed"),
+        _agy_planner(4, content="全部通过。"),
+    ]
+    turns = journey.load_turns(records)
+    assert [turn.role for turn in turns] == ["user", "assistant", "assistant"]
+    assert turns[0].text == "实现 Antigravity 解析"
+    assert turns[1].tool_calls == (
+        journey.ToolCall(name="read_file", target="/repo/a.py", is_write=False),
+        journey.ToolCall(name="edit_file", target="/repo/a.py", is_write=True),
+        journey.ToolCall(name="write_file", target="/repo/b.py", is_write=True),
+        journey.ToolCall(name="run_command", target="pytest", is_write=False),
+    )
+    assert turns[2].text == "全部通过。"
+
+
+def test_antigravity_main_json_meta_time_stats_and_model(tmp_path, capsys):
+    path = tmp_path / "transcript.jsonl"
+    records = [
+        _agy_user(0, "第一轮调研", ts="2026-12-13T12:00:00Z"),
+        _agy_planner(
+            1,
+            tool_calls=[("write_file", {"Path": "/repo/x.py"})],
+            model="gemini-4-neon-high",
+            ts="2026-12-13T12:00:10Z",
+        ),
+        _agy_generic(2, "Created file.", ts="2026-12-13T12:00:20Z"),
+        _agy_planner(3, content="调研完成", model="gemini-4-neon-high", ts="2026-12-13T12:00:30Z"),
+        _agy_user(4, "继续第二轮", ts="2026-12-13T13:00:30Z"),
+        _agy_planner(5, content="第二轮结束", model="gemini-4-pro", ts="2026-12-13T13:00:45Z"),
+    ]
+    _write_session(path, records)
+    assert journey.main(["--file", str(path), "--json", "--tz", "utc"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    meta = payload["meta"]
+    assert meta["format"] == "antigravity"
+    assert meta["agent_model"] == "gemini-4-pro"
+    assert meta["branch_fallback"] is False
+    assert meta["user_turns"] == 2
+    assert meta["changed_files"] == 1
+    assert meta["duration_seconds"] == 3645
+    assert meta["duration_human"] == "1h00m45s"
+    # Active gaps: 10 + 10 + 10 = 30s, then 3600s idle (>600s), then 15s active => 45s
+    assert meta["active_seconds"] == 45
+    assert meta["active_human"] == "45s"
+    assert meta["max_gap_seconds"] == 3600
+    assert meta["activity_events"] == 6
+    assert meta["first_ts_display"] == "2026-12-13 12:00:00+0000"
+    assert meta["last_ts_display"] == "2026-12-13 13:00:45+0000"
+    assert payload["stages"][0]["written_files"] == ["/repo/x.py"]
+    assert payload["stages"][0]["user_request"] == "第一轮调研"
+
+
+def test_antigravity_explicit_format_and_empty_conversational_rejected(tmp_path):
+    only_generic = tmp_path / "only-generic.jsonl"
+    _write_session(only_generic, [_agy_generic(0, "ok")])
+    assert journey.main(["--file", str(only_generic), "--format", "antigravity"]) == 2
+    pi_file = tmp_path / "pi.jsonl"
+    _write_session(pi_file, [_message("u1", "user", "hi")])
+    assert journey.main(["--file", str(pi_file), "--format", "antigravity"]) == 2
+
+
+def test_antigravity_stage_refs_and_offline_gh_titles(tmp_path, capsys):
+    path = tmp_path / "transcript-refs.jsonl"
+    records = [
+        _agy_user(
+            0, "检查 zhuxixi/zima-blue-cli#296 并确认 PR #298 状态", ts="2026-12-13T12:00:00Z"
+        ),
+        _agy_planner(
+            1,
+            tool_calls=[
+                (
+                    "run_command",
+                    {
+                        "CommandLine": "gh issue view 296 --repo zhuxixi/zima-blue-cli --json number,title"
+                    },
+                ),
+                (
+                    "run_command",
+                    {
+                        "CommandLine": "gh pr view 298 --repo zhuxixi/zima-blue-cli --json number,title"
+                    },
+                ),
+            ],
+            ts="2026-12-13T12:00:05Z",
+        ),
+        _agy_generic(
+            2,
+            '{"number": 296, "title": "feat(workflow): Antigravity lightweight loop"}',
+            ts="2026-12-13T12:00:06Z",
+        ),
+        _agy_generic(
+            3,
+            '{"number": 298, "title": "feat(workflow): add Antigravity loop (#296)"}',
+            ts="2026-12-13T12:00:07Z",
+        ),
+        _agy_planner(4, content="已核对 #296 与 PR #298。", ts="2026-12-13T12:00:10Z"),
+    ]
+    _write_session(path, records)
+    assert journey.main(["--file", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    refs = payload["stages"][0]["refs"]
+    by_num = {item["number"]: item for item in refs}
+    assert 296 in by_num
+    assert by_num[296]["title"] == "feat(workflow): Antigravity lightweight loop"
+    assert by_num[296]["repo"] == "zima-blue-cli"
+    assert 298 in by_num
+    assert by_num[298]["title"] == "feat(workflow): add Antigravity loop (#296)"
+    assert by_num[298]["kind"] == "pr"
+
+
 def test_strip_skill_blocks_removes_closed_unclosed_and_keeps_plain():
     assert journey.strip_skill_blocks('<skill name="a">#309</skill>\n#244').strip() == "#244"
     multiline = (

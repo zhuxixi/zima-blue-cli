@@ -21,10 +21,16 @@ gh pr edit <N> --add-label zima:needs-review   # webhook 扫到 → 触发该仓
 - webhook 事件驱动触发（smee → webhook-server → PJob），是当前唯一实际运行的路径；Zima daemon ~45min 轮询仅为历史兜底设计（未必启用）。
 - 同账号发 review，区分靠 body 的 HTML meta：`<!-- cc-cr-meta {...} -->`（cc 版） / `<!-- pi-cr-meta {...} -->`（pi 版，主力），字段含 `round` / `new_count` / `resolved_count` / `issues[]`（每条 status: resolved/acknowledged/open）。新 pi metadata 还含每条 finding 的 boolean `blocking`，以及 `blocking_open_count` / `blocking_new_count` / advisory counts；`new_count` / `total_issues` 仍是包含 advisory 的事实计数。历史 kimi 版评论（`kimi-cr-meta`）直接忽略；**kimi 未出现 = 正常态，不是未收敛信号**。
 
-## 等待节律（webhook 锚定 + 前台阻塞等待）
+## 等待节律（webhook 锚定 + 按宿主等待）
 
-**提交 PR + 打 `zima:needs-review` 后，同 turn 立即进入等待，禁止结束 turn。**
-zima PJob 是外部进程：turn 一结束 session 不会再被唤醒（`subagent_wait` 只认 pi 自己的 async run，管不到它），后台/异步监听必然错过完成时机——唯一可靠原语是前台阻塞调用。
+**Pi 宿主：提交 PR + 打 `zima:needs-review` 后，同 turn 立即进入前台阻塞等待，禁止结束 turn。**
+在 Pi 下 zima PJob 是外部进程：turn 一结束 session 不会再被唤醒（`subagent_wait` 只认 pi 自己的 async run，管不到它），后台/异步监听必然错过完成时机——唯一可靠原语是前台阻塞调用。
+
+**Antigravity 宿主（后台异步唤醒）**：`run_command` 超过等待时间会自动转入后台任务并在命令退出时**自动唤醒**会话，不需要也不支持 1500s 前台阻塞。在 Antigravity 下直接用 `run_command` 启动 `wait-cr.py`（设 `WaitMsBeforeAsync: 5000`、`NotificationTimeoutSeconds: 1500` 首轮或 `1100` 增量轮），随后结束本 turn 等待后台任务完成通知即可（不要轮询或 `sleep`）。
+
+### 脚本路径解析（跨仓库通用）
+
+`<skill-dir>` 指本 `zima-pr-monitor` 技能所在目录。在其他仓库中调用时**必须使用 `<skill-dir>/scripts/wait-cr.py` 的绝对路径**；仅当当前工作目录就在 `zima-blue-cli` 仓库根 / worktree 根时，才可简写为 `pi/zima-pr-monitor/scripts/wait-cr.py`。
 
 ### 先按本机有没有 zima 运行态选模式
 
@@ -41,17 +47,17 @@ zima PJob 是外部进程：turn 一结束 session 不会再被唤醒（`subagen
 2. 阻塞等待（helper 只读盯 zima runtime state 文件；终态在 postExec 发完 review 之后才写，等到即「review 已发出」）：
 
 ```bash
-python3 pi/zima-pr-monitor/scripts/wait-cr.py <pjob-code> --since-minutes 10
+python3 <skill-dir>/scripts/wait-cr.py <pjob-code> --since-minutes 10
 ```
 
-（脚本路径按仓库根目录解析，需在仓库根 / worktree 根运行。）
+（在 `zima-blue-cli` 仓库根 / worktree 根下等价于 `python3 pi/zima-pr-monitor/scripts/wait-cr.py <pjob-code> --since-minutes 10`。）
 
 3. 多执行流：helper 自动等「所有 running execution」离开 running；退出时打印每个 execution 的 status/duration/returncode/repo#pr 与 log_tail 摘要，按摘要里的 repo#pr 识别无关执行。等完仍按「多执行流陷阱」一节做收敛判定。
 
 ### `--pr` 模式（触发机与执行机分离）
 
 ```bash
-python3 pi/zima-pr-monitor/scripts/wait-cr.py --pr 'owner/repo#N' --since-minutes 10
+python3 <skill-dir>/scripts/wait-cr.py --pr 'owner/repo#N' --since-minutes 10
 ```
 
 - 收敛信号：目标 head 上出现带 `pi-cr-meta` / `cc-cr-meta` 的 review（`reviews[].commit.oid == headRefOid`），且 `submittedAt` 不早于「等待开始 − `--since-minutes`」。`kimi-cr-meta` 不计（已废弃）。
@@ -72,7 +78,7 @@ python3 pi/zima-pr-monitor/scripts/wait-cr.py --pr 'owner/repo#N' --since-minute
 | 6 | `--pr` 模式：启动期 gh 查询失败 | 检查 `gh auth status` / 仓库名后重跑 |
 | 64 | 用法错误（两模式都给 / 都不给 / 远程模式带本地参数） | 按提示改参数 |
 
-### 时长预期（两模式通用，决定 bash timeout 上限）
+### 时长预期（两模式通用，决定 Pi `bash timeout` 或 Antigravity `NotificationTimeoutSeconds` 上限）
 
 - 首轮全量 ~1200s（实测 10-24min）→ bash timeout 1500s，超时后续等一次 900s；
 - 增量轮 ~800s（实测 2-11min）→ bash timeout 1100s；
