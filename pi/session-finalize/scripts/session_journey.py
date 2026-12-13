@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a readable journey from a pi session JSONL file.
+"""Render a readable journey from a Pi or Antigravity session JSONL file.
 
 The extractor keeps three layers apart: record loading (IO), pure
 normalisation/segmentation, and rendering. Only `load_records` and `main`
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
@@ -20,7 +21,21 @@ MAX_TEXT = 120
 MAX_STAGES = 8
 MAX_FILES = 5
 DEFAULT_IDLE_THRESHOLD = 600
-WRITE_TOOLS = frozenset({"write", "edit"})
+WRITE_TOOLS = frozenset({"write", "edit", "write_file", "edit_file"})
+ANTIGRAVITY_ACTIVITY_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "GENERIC"})
+ANTIGRAVITY_TURN_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE"})
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_TARGET_KEYS = (
+    "path",
+    "Path",
+    "file_path",
+    "command",
+    "CommandLine",
+    "pattern",
+    "query",
+    "url",
+    "focus",
+)
 
 
 @dataclass(frozen=True)
@@ -68,15 +83,58 @@ def load_records(path: Path) -> tuple[list[dict], int]:
     return records, skipped
 
 
-def select_active_branch(records: list[dict]) -> tuple[list[dict], bool]:
+def detect_format(records: Iterable[dict]) -> str:
+    """Auto-detect whether ``records`` come from Pi or Antigravity.
+
+    Pi logs emit ``type == "message"`` (and ``id``/``parentId`` tree nodes).
+    Antigravity ``transcript.jsonl`` logs emit ``USER_INPUT`` /
+    ``PLANNER_RESPONSE`` / ``GENERIC`` records with ``step_index`` and
+    ``created_at``. Defaults to ``"pi"`` when ambiguous.
+    """
+    has_step_index = False
+    for record in records:
+        rtype = record.get("type")
+        if rtype == "message":
+            return "pi"
+        if rtype in ANTIGRAVITY_TURN_TYPES:
+            return "antigravity"
+        if "step_index" in record and "created_at" in record:
+            has_step_index = True
+    return "antigravity" if has_step_index else "pi"
+
+
+def has_session_records(records: Iterable[dict], fmt: str) -> bool:
+    """Return True if ``records`` contain at least one conversational entry."""
+    if fmt == "antigravity":
+        return any(record.get("type") in ANTIGRAVITY_TURN_TYPES for record in records)
+    return any(record.get("type") == "message" for record in records)
+
+
+def _raw_timestamp(record: dict) -> Any:
+    """Return the raw timestamp value from either Pi or Antigravity records."""
+    if record.get("timestamp"):
+        return record["timestamp"]
+    if record.get("created_at"):
+        return record["created_at"]
+    return None
+
+
+def select_active_branch(records: list[dict], fmt: str | None = None) -> tuple[list[dict], bool]:
     """Keep the parent chain that ends at the last record.
 
-    A root record (missing or null `parentId`) is a normal terminus. A
-    `parentId` that points at a record absent from the file means the tree is
-    incomplete: fall back to file order and report it via the boolean.
+    Antigravity transcripts are strictly linear (ordered by ``step_index``) and
+    never branch, so they are returned as-is with ``fallback=False``.
+
+    For Pi trees, a root record (missing or null ``parentId``) is a normal
+    terminus. A ``parentId`` that points at a record absent from the file means
+    the tree is incomplete: fall back to file order and report it via the
+    boolean.
     """
     if not records:
         return [], False
+    resolved_fmt = fmt or detect_format(records)
+    if resolved_fmt == "antigravity":
+        return list(records), False
     by_id = {record["id"]: record for record in records if isinstance(record.get("id"), str)}
     last_id = records[-1].get("id")
     if not isinstance(last_id, str) or last_id not in by_id:
@@ -130,35 +188,47 @@ def humanize_seconds(seconds: int) -> str:
     return f"{secs}s"
 
 
-def activity_events(records: Iterable[dict]) -> list[datetime]:
-    """Timestamps of ``type == "message"`` entries, sorted ascending.
+def activity_events(records: Iterable[dict], fmt: str | None = None) -> list[datetime]:
+    """Timestamps of conversational/tool activity entries, sorted ascending.
 
-    Only message entries count as activity: ``custom`` / ``session_info`` and
-    friends are written by extensions on their own schedule and must not split
-    idle gaps.
+    For Pi logs, only ``type == "message"`` entries count as activity (``custom``
+    / ``session_info`` are excluded). For Antigravity transcripts,
+    ``USER_INPUT``, ``PLANNER_RESPONSE``, and ``GENERIC`` (tool results) count
+    as activity.
     """
+    record_list = list(records)
+    resolved_fmt = fmt or detect_format(record_list)
     events = []
-    for record in records:
-        if record.get("type") != "message":
+    for record in record_list:
+        if resolved_fmt == "antigravity":
+            if record.get("type") not in ANTIGRAVITY_ACTIVITY_TYPES:
+                continue
+        elif record.get("type") != "message":
             continue
-        parsed = parse_timestamp(record.get("timestamp"))
+        parsed = parse_timestamp(_raw_timestamp(record))
         if parsed is not None:
             events.append(parsed)
     events.sort()
     return events
 
 
-def user_message_bounds(records: Iterable[dict]) -> tuple[str, str]:
+def user_message_bounds(records: Iterable[dict], fmt: str | None = None) -> tuple[str, str]:
     """Raw ``first_user_ts`` / ``last_user_ts`` strings; ``("", "")`` when absent."""
+    record_list = list(records)
+    resolved_fmt = fmt or detect_format(record_list)
     first = ""
     last = ""
-    for record in records:
-        if record.get("type") != "message":
-            continue
-        message = record.get("message")
-        if not isinstance(message, dict) or message.get("role") != "user":
-            continue
-        raw = record.get("timestamp")
+    for record in record_list:
+        if resolved_fmt == "antigravity":
+            if record.get("type") != "USER_INPUT":
+                continue
+        else:
+            if record.get("type") != "message":
+                continue
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+        raw = _raw_timestamp(record)
         if not isinstance(raw, str) or parse_timestamp(raw) is None:
             continue
         if not first:
@@ -167,26 +237,27 @@ def user_message_bounds(records: Iterable[dict]) -> tuple[str, str]:
     return first, last
 
 
-def compute_time_stats(records: list[dict], idle_threshold: int) -> dict:
+def compute_time_stats(records: list[dict], idle_threshold: int, fmt: str | None = None) -> dict:
     """Wall-clock span, active time and idle diagnostics for a record list.
 
     ``first_ts`` / ``last_ts`` keep their original meaning: the first and last
     record in file order that carries a timestamp, as raw strings. ``duration``
     spans every parseable timestamp. ``active`` sums only the gaps between
-    consecutive message entries that are ``<= idle_threshold``; larger gaps count
-    as idle for their whole length.
+    consecutive activity entries that are ``<= idle_threshold``; larger gaps
+    count as idle for their whole length.
     """
-    raw_stamps = [str(record["timestamp"]) for record in records if record.get("timestamp")]
+    resolved_fmt = fmt or detect_format(records)
+    raw_stamps = [str(val) for val in (_raw_timestamp(record) for record in records) if val]
     parsed_all = [
         parsed for parsed in (parse_timestamp(raw) for raw in raw_stamps) if parsed is not None
     ]
     unparsed = len(raw_stamps) - len(parsed_all)
     duration = int((max(parsed_all) - min(parsed_all)).total_seconds()) if parsed_all else 0
-    events = activity_events(records)
+    events = activity_events(records, fmt=resolved_fmt)
     gaps = [(events[i + 1] - events[i]).total_seconds() for i in range(len(events) - 1)]
     active = int(sum(gap for gap in gaps if gap <= idle_threshold))
     max_gap = int(max(gaps)) if gaps else 0
-    first_user_ts, last_user_ts = user_message_bounds(records)
+    first_user_ts, last_user_ts = user_message_bounds(records, fmt=resolved_fmt)
     return {
         "first_ts": raw_stamps[0] if raw_stamps else "",
         "last_ts": raw_stamps[-1] if raw_stamps else "",
@@ -276,9 +347,119 @@ def _tool_calls(content: Any) -> tuple[ToolCall, ...]:
     return tuple(calls)
 
 
-def load_turns(records: Iterable[dict]) -> list[Turn]:
+def _decode_arg_str(value: Any) -> str:
+    """Unwrap one layer of JSON string encoding used by Antigravity tool args."""
+    if not isinstance(value, str):
+        return ""
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return value
+        if isinstance(decoded, str):
+            return decoded
+    return value
+
+
+def _extract_antigravity_user_text(raw: Any) -> str:
+    """Extract clean user prompt text from Antigravity ``USER_INPUT`` content."""
+    if not isinstance(raw, str):
+        return ""
+    match = _USER_REQUEST_RE.search(raw)
+    if match:
+        return match.group(1).strip()
+    return raw.strip()
+
+
+def _antigravity_tool_calls(raw_calls: Any) -> tuple[ToolCall, ...]:
+    if not isinstance(raw_calls, list):
+        return ()
+    calls = []
+    for block in raw_calls:
+        if not isinstance(block, dict):
+            continue
+        name = block.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        args = block.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
+        target = ""
+        for key in _TARGET_KEYS:
+            value = _decode_arg_str(args.get(key))
+            if value:
+                target = value
+                break
+        calls.append(ToolCall(name=name, target=_truncate(target), is_write=name in WRITE_TOOLS))
+    return tuple(calls)
+
+
+def extract_agent_model(records: Iterable[dict], fmt: str | None = None) -> str:
+    """Return the last recorded model identifier, or ``""`` when unavailable."""
+    record_list = list(records)
+    resolved_fmt = fmt or detect_format(record_list)
+    for record in reversed(record_list):
+        if resolved_fmt == "antigravity":
+            if record.get("type") != "PLANNER_RESPONSE":
+                continue
+            model = record.get("model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+        else:
+            if record.get("type") != "message":
+                continue
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            model = message.get("model")
+            provider = message.get("provider")
+            if isinstance(model, str) and model.strip():
+                if isinstance(provider, str) and provider.strip():
+                    return f"{provider.strip()}/{model.strip()}"
+                return model.strip()
+    return ""
+
+
+def _load_antigravity_turns(records: Iterable[dict]) -> list[Turn]:
     turns: list[Turn] = []
     for record in records:
+        rtype = record.get("type")
+        if rtype == "USER_INPUT":
+            text = _extract_antigravity_user_text(record.get("content"))
+            if not text:
+                continue
+            turns.append(
+                Turn(
+                    role="user",
+                    timestamp=str(_raw_timestamp(record) or ""),
+                    text=text,
+                )
+            )
+        elif rtype == "PLANNER_RESPONSE":
+            raw_content = record.get("content")
+            text = raw_content.strip() if isinstance(raw_content, str) else ""
+            calls = _antigravity_tool_calls(record.get("tool_calls"))
+            if not text and not calls:
+                continue
+            turns.append(
+                Turn(
+                    role="assistant",
+                    timestamp=str(_raw_timestamp(record) or ""),
+                    text=text,
+                    tool_calls=calls,
+                )
+            )
+    return turns
+
+
+def load_turns(records: Iterable[dict], fmt: str | None = None) -> list[Turn]:
+    record_list = list(records)
+    resolved_fmt = fmt or detect_format(record_list)
+    if resolved_fmt == "antigravity":
+        return _load_antigravity_turns(record_list)
+    turns: list[Turn] = []
+    for record in record_list:
         if record.get("type") != "message":
             continue
         message = record.get("message")
@@ -374,8 +555,10 @@ def render_markdown(stages: list[Stage], meta: dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES) -> dict:
-    turns = load_turns(records)
+def build_journey(
+    records: Iterable[dict], meta: dict, max_stages: int = MAX_STAGES, fmt: str | None = None
+) -> dict:
+    turns = load_turns(records, fmt=fmt)
     stages = segment_stages(turns, max_stages=max_stages)
     summaries = [stage_summary(stage) for stage in stages]
     written = {
@@ -388,7 +571,7 @@ def build_journey(records: Iterable[dict], meta: dict, max_stages: int = MAX_STA
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Render a pi session journey")
+    parser = argparse.ArgumentParser(description="Render a Pi or Antigravity session journey")
     parser.add_argument("--file", required=True)
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--max-stages", type=int, default=MAX_STAGES)
@@ -402,25 +585,35 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--tz", choices=("local", "utc"), default="local")
+    parser.add_argument(
+        "--format",
+        choices=("auto", "pi", "antigravity"),
+        default="auto",
+        dest="log_format",
+        help="session transcript format (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
     if args.idle_threshold <= 0:
         parser.error("--idle-threshold must be a positive number of seconds")
 
     path = Path(args.file).expanduser()
     records, skipped = load_records(path)
-    if not records or not any(record.get("type") == "message" for record in records):
+    fmt = detect_format(records) if args.log_format == "auto" else args.log_format
+    if not records or not has_session_records(records, fmt):
         print(f"no session records: {path}", file=sys.stderr)
         return 2
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    branch, fallback = select_active_branch(records)
+    branch, fallback = select_active_branch(records, fmt=fmt)
     tz = resolve_tz(args.tz)
-    meta = compute_time_stats(branch, args.idle_threshold)
+    meta = compute_time_stats(branch, args.idle_threshold, fmt=fmt)
     meta.update(
         {
             "file": str(path),
+            "format": fmt,
+            "agent_model": extract_agent_model(branch, fmt=fmt),
             "records": len(branch),
             "skipped_lines": skipped,
             "branch_fallback": fallback,
@@ -429,11 +622,11 @@ def main(argv: list[str] | None = None) -> int:
             "last_ts_display": display_timestamp(meta["last_ts"], tz),
         }
     )
-    payload = build_journey(branch, meta, args.max_stages)
+    payload = build_journey(branch, meta, args.max_stages, fmt=fmt)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        stages = segment_stages(load_turns(branch), args.max_stages)
+        stages = segment_stages(load_turns(branch, fmt=fmt), args.max_stages)
         print(render_markdown(stages, payload["meta"]), end="")
     return 0
 

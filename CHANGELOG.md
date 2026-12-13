@@ -27,6 +27,10 @@
 
 ### Features
 
+- **skill**: 新增 Antigravity 6 步轻量 GitHub issue-driven 闭环（`antigravity/skills/github-issue-driven/`、
+  统一可读性模板 `references/spec-template.md` 与 `include_only` 零复制挂载方案），升级
+  `session_journey.py` 原生解析 Antigravity `transcript.jsonl`，并补强 `session-finalize` 与
+  `zima-pr-monitor` 的跨宿主支持（issue #296）
 - **skill**: 新增 `session-finalize`——会话收尾编排（旅程回放 → 主线判定 → jfox 沉淀 + 总结）
 - **skill**: `github-issue-driven` 支持启动时一次性授权（`stepwise` / `design-only` /
   `auto` 三档）——授权落盘 `authorization.md`，step 4 设计 gate 与 step 9 push/开 PR
