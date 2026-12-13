@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
@@ -21,6 +22,36 @@ MAX_STAGES = 8
 MAX_FILES = 5
 DEFAULT_IDLE_THRESHOLD = 600
 WRITE_TOOLS = frozenset({"write", "edit"})
+MAX_REFS = 5
+MAX_ASSISTANT_REFS = 3
+MAX_HEADING_REFS = 2
+MAX_REF_TITLE = 60
+MAX_SCAN_CHARS = 200_000
+MAX_JSON_DECODES = 2_000
+
+_SKILL_CLOSED_RE = re.compile(r"<skill\b[^>]*>.*?</skill\s*>", re.S)
+_SKILL_UNCLOSED_RE = re.compile(r"<skill\b[^>]*>.*\Z", re.S)
+_GITHUB_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/(\d+)(?:[^\s)\]}>\"']*)",
+    re.I,
+)
+_SLUG_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+)(?![A-Za-z0-9_])"
+)
+_BARE_REF_RE = re.compile(r"(?<![A-Za-z0-9_&])#(\d+)(?![A-Za-z0-9_])")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_GH_QUERY_RE = re.compile(r"\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*(issue|pr|api)\b")
+_GH_REPO_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\b"
+)
+_CD_RE = re.compile(r"(?:^|[;&\n])\s*cd\s+([^\s;&|\n]+)")
+_SAFE_CD_PATH_RE = re.compile(r"^[~A-Za-z0-9_./-]+$")
+_GH_SUBCMD_RE = re.compile(
+    r"\bgh\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*"
+    r"(?:(issue)\s+(?:view|edit|comment|close|reopen|develop|pin|unpin|lock|unlock|transfer)"
+    r"|(pr)\s+(?:view|edit|comment|close|reopen|merge|checkout|checks|diff|ready|review))"
+    r"(?:\s+(?:-R|--repo)(?:=|\s+)\S+)*\s+(\d+)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -274,6 +305,175 @@ def _tool_calls(content: Any) -> tuple[ToolCall, ...]:
                 break
         calls.append(ToolCall(name=name, target=_truncate(target), is_write=name in WRITE_TOOLS))
     return tuple(calls)
+
+
+def strip_skill_blocks(text: str) -> str:
+    """Remove injected `<skill ...>...</skill>` blocks (closed or unclosed, multiline)."""
+    if not text or "<skill" not in text:
+        return text
+    cleaned = _SKILL_CLOSED_RE.sub("", text)
+    return _SKILL_UNCLOSED_RE.sub("", cleaned)
+
+
+def extract_text_refs(text: str) -> list[dict[str, Any]]:
+    """Extract GitHub issue/PR references from text while filtering noise."""
+    if not text:
+        return []
+    hits: list[tuple[int, dict[str, Any]]] = []
+    occupied: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(s < end and start < e for s, e in occupied)
+
+    for match in _GITHUB_URL_RE.finditer(text):
+        owner, repo, kind_raw, num_str = match.groups()
+        kind = "pr" if kind_raw.lower() == "pull" else "issue"
+        number = int(num_str)
+        if number <= 0:
+            continue
+        occupied.append(match.span())
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"{owner}/{repo}#{number}",
+                    "kind": kind,
+                    "number": number,
+                    "repo": repo.lower(),
+                },
+            )
+        )
+
+    for match in _SLUG_REF_RE.finditer(text):
+        if _overlaps(*match.span()):
+            continue
+        owner, repo, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0:
+            continue
+        occupied.append(match.span())
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"{owner}/{repo}#{number}",
+                    "kind": None,
+                    "number": number,
+                    "repo": repo.lower(),
+                },
+            )
+        )
+
+    for match in _BARE_REF_RE.finditer(text):
+        if _overlaps(*match.span()):
+            continue
+        number = int(match.group(1))
+        if number <= 0:
+            continue
+        hits.append(
+            (
+                match.start(),
+                {
+                    "ref": f"#{number}",
+                    "kind": None,
+                    "number": number,
+                    "repo": None,
+                },
+            )
+        )
+
+    hits.sort(key=lambda pair: pair[0])
+    return [item for _, item in hits]
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Drop heredoc body lines so example commands or issue bodies are not parsed as shell ops."""
+    if "<<" not in command:
+        return command
+    kept: list[str] = []
+    delimiter: str | None = None
+    for line in command.splitlines():
+        if delimiter is not None:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        kept.append(line)
+        match = _HEREDOC_START_RE.search(line)
+        if match:
+            delimiter = match.group(1)
+    return "\n".join(kept)
+
+
+def _repo_from_cd_path(path_text: str) -> str | None:
+    """Extract lowercase repo short name from a plain `cd <path>` target."""
+    if not _SAFE_CD_PATH_RE.match(path_text):
+        return None
+    normalized = path_text.rstrip("/")
+    if not normalized or normalized in (".", "..", "~"):
+        return None
+    wt_parts = re.split(r"(?:^|/)\.pi/worktrees(?:/|$)", normalized, maxsplit=1)
+    if len(wt_parts) == 2:
+        prefix = wt_parts[0].rstrip("/")
+        if not prefix or prefix in (".", "..", "~"):
+            return None
+        name = prefix.rsplit("/", 1)[-1].lower()
+        return name if name not in ("", ".", "..", "~") else None
+    name = normalized.rsplit("/", 1)[-1].lower()
+    return name if name not in ("", ".", "..", "~") else None
+
+
+def parse_gh_command(command: str) -> dict[str, Any]:
+    """Parse a shell command for `gh` query intent, repo hint, kind, and single-ref ops."""
+    if not isinstance(command, str) or not command.strip():
+        return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+    cleaned = _strip_heredoc_bodies(command)
+    gh_match = _GH_QUERY_RE.search(cleaned)
+    url_refs = [item for item in extract_text_refs(cleaned) if "/" in item["ref"]]
+    if gh_match is None and not url_refs:
+        return {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+
+    cmd_kind: str | None = None
+    if gh_match is not None:
+        token = gh_match.group(1).lower()
+        if token in ("issue", "pr"):
+            cmd_kind = token
+        elif token == "api":
+            if "/pulls" in cleaned:
+                cmd_kind = "pr"
+            elif "/issues" in cleaned:
+                cmd_kind = "issue"
+    elif url_refs:
+        cmd_kind = url_refs[0]["kind"]
+
+    repo: str | None = None
+    flag_match = _GH_REPO_FLAG_RE.search(cleaned)
+    if flag_match is not None:
+        repo = flag_match.group(1).rsplit("/", 1)[-1].lower()
+    elif url_refs and url_refs[0]["repo"]:
+        repo = url_refs[0]["repo"]
+    elif gh_match is not None:
+        prefix = cleaned[: gh_match.start()]
+        cd_matches = list(_CD_RE.finditer(prefix))
+        if cd_matches:
+            repo = _repo_from_cd_path(cd_matches[-1].group(1))
+
+    refs: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
+    for match in _GH_SUBCMD_RE.finditer(cleaned):
+        issue_kw, pr_kw, num_str = match.groups()
+        number = int(num_str)
+        if number <= 0 or number in seen_numbers:
+            continue
+        seen_numbers.add(number)
+        kind = "pr" if pr_kw else "issue"
+        refs.append({"ref": f"#{number}", "kind": kind, "number": number, "repo": repo})
+    for item in url_refs:
+        if item["number"] in seen_numbers:
+            continue
+        seen_numbers.add(item["number"])
+        refs.append(item)
+
+    return {"is_gh_query": True, "repo": repo, "kind": cmd_kind, "refs": refs}
 
 
 def load_turns(records: Iterable[dict]) -> list[Turn]:

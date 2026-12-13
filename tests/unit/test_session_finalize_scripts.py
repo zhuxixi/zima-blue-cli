@@ -531,3 +531,90 @@ def test_main_branch_fallback_stats_use_full_records(tmp_path, capsys):
     assert meta["activity_events"] == 4
     assert meta["duration_seconds"] == 4800
     assert meta["first_ts"] == "2026-11-26T23:00:00Z"
+
+
+def test_strip_skill_blocks_removes_closed_unclosed_and_keeps_plain():
+    assert journey.strip_skill_blocks('<skill name="a">#309</skill>\n#244').strip() == "#244"
+    multiline = (
+        '<skill name="github-issue-driven" location="/x">\nline1\n#309\nline2\n</skill>\n#244'
+    )
+    assert journey.strip_skill_blocks(multiline).strip() == "#244"
+    multi_block = '<skill name="a">#111</skill> middle <skill name="b">\n#222\n</skill> #244'
+    assert journey.strip_skill_blocks(multi_block).strip() == "middle  #244"
+    unclosed = 'keep #10 <skill name="x">\nline1\n#309'
+    assert journey.strip_skill_blocks(unclosed).strip() == "keep #10"
+    plain = "plain text #244 without skill tags"
+    assert journey.strip_skill_blocks(plain) == plain
+
+
+def test_extract_text_refs_handles_urls_slugs_and_filters_noise():
+    text = (
+        "先看 #244，还有看#245 和 #246帮我查，范围 #2–#10，"
+        "跨仓 zhuxixi/zima-blue-cli#295，"
+        "PR https://github.com/o/r/pull/294，"
+        "评论 https://github.com/o/r/issues/306#issuecomment-75。\n"
+        "### 标题\n"
+        "颜色 #0969DA 和 #fff，标识符 foo#123，实体 &#123;，行号 #L107-L109。"
+    )
+    refs = journey.extract_text_refs(text)
+    assert [(item["number"], item["ref"], item["kind"], item["repo"]) for item in refs] == [
+        (244, "#244", None, None),
+        (245, "#245", None, None),
+        (246, "#246", None, None),
+        (2, "#2", None, None),
+        (10, "#10", None, None),
+        (295, "zhuxixi/zima-blue-cli#295", None, "zima-blue-cli"),
+        (294, "o/r#294", "pr", "r"),
+        (306, "o/r#306", "issue", "r"),
+    ]
+
+
+def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
+    c1 = journey.parse_gh_command("cd /a/zima-blue-cli && gh issue view 244 --json title")
+    assert c1["is_gh_query"] is True
+    assert c1["repo"] == "zima-blue-cli"
+    assert c1["kind"] == "issue"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c1["refs"]] == [
+        (244, "issue", "zima-blue-cli")
+    ]
+
+    c2 = journey.parse_gh_command(
+        "cd /a/zima-blue-cli/.pi/worktrees/issue-295-slug && gh pr view 294"
+    )
+    assert c2["is_gh_query"] is True
+    assert c2["repo"] == "zima-blue-cli"
+    assert c2["kind"] == "pr"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c2["refs"]] == [
+        (294, "pr", "zima-blue-cli")
+    ]
+
+    c3 = journey.parse_gh_command("cd .pi/worktrees/issue-295-slug && gh pr view 294")
+    assert c3["is_gh_query"] is True
+    assert c3["repo"] is None
+    assert [(r["number"], r["kind"], r["repo"]) for r in c3["refs"]] == [(294, "pr", None)]
+
+    c4 = journey.parse_gh_command("gh -R o/r pr merge 294 --squash")
+    assert c4["is_gh_query"] is True
+    assert c4["repo"] == "r"
+    assert c4["kind"] == "pr"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c4["refs"]] == [(294, "pr", "r")]
+
+    c5 = journey.parse_gh_command("gh pr view 323 --repo=o/r")
+    assert c5["is_gh_query"] is True
+    assert c5["repo"] == "r"
+    assert [(r["number"], r["kind"], r["repo"]) for r in c5["refs"]] == [(323, "pr", "r")]
+
+    c6 = journey.parse_gh_command(
+        "cd \"$WT\" && gh issue comment 244 --body-file - <<'EOF'\n#213\ngh issue view 999\nEOF"
+    )
+    assert c6["is_gh_query"] is True
+    assert c6["repo"] is None
+    assert [(r["number"], r["kind"], r["repo"]) for r in c6["refs"]] == [(244, "issue", None)]
+
+    c7 = journey.parse_gh_command("gh issue list --limit 20")
+    assert c7["is_gh_query"] is True
+    assert c7["kind"] == "issue"
+    assert c7["refs"] == []
+
+    c8 = journey.parse_gh_command("echo hello")
+    assert c8 == {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
