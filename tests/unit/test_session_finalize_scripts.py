@@ -618,3 +618,175 @@ def test_parse_gh_command_extracts_repo_kind_and_skips_list_or_heredoc():
 
     c8 = journey.parse_gh_command("echo hello")
     assert c8 == {"is_gh_query": False, "repo": None, "kind": None, "refs": []}
+
+
+def _tool_result(rid, call_id, text, *, tool_name="bash", is_error=False, parent=None):
+    record = {
+        "id": rid,
+        "type": "message",
+        "timestamp": "2026-01-01T00:00:05Z",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": tool_name,
+            "isError": is_error,
+            "content": [{"type": "text", "text": text}],
+        },
+    }
+    if parent is not None:
+        record["parentId"] = parent
+    return record
+
+
+def _assistant_call(rid, call_id, name, arguments, *, text="", parent=None):
+    content = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.append({"type": "toolCall", "id": call_id, "name": name, "arguments": arguments})
+    record = {
+        "id": rid,
+        "type": "message",
+        "timestamp": "2026-01-01T00:00:02Z",
+        "message": {"role": "assistant", "content": content},
+    }
+    if parent is not None:
+        record["parentId"] = parent
+    return record
+
+
+def test_parse_gh_titles_json_single_array_nested_and_missing_number():
+    cmd_issue = journey.parse_gh_command("gh issue view 244 --json number,title,state")
+    mixed = (
+        'exit=0\n---\n{"number":244,"state":"OPEN",'
+        '"title":"fix(executor): 超时不杀子进程"}\nexit=0\n'
+    )
+    assert journey.parse_gh_titles(mixed, cmd_issue) == [
+        {
+            "number": 244,
+            "title": "fix(executor): 超时不杀子进程",
+            "kind": "issue",
+            "repo": None,
+        }
+    ]
+
+    cmd_pr_no_num = journey.parse_gh_command("gh pr view 323 --json title,body")
+    no_num_json = '{"title":"feat: decode data frames","body":"details"}'
+    assert journey.parse_gh_titles(no_num_json, cmd_pr_no_num) == [
+        {"number": 323, "title": "feat: decode data frames", "kind": "pr", "repo": None}
+    ]
+
+    cmd_list = journey.parse_gh_command("gh issue list --json number,title")
+    arr_json = '[{"number":282,"title":"fix: time stats"},{"number":279,"title":"feat: finalize"}]'
+    assert [
+        (x["number"], x["title"], x["kind"]) for x in journey.parse_gh_titles(arr_json, cmd_list)
+    ] == [
+        (282, "fix: time stats", "issue"),
+        (279, "feat: finalize", "issue"),
+    ]
+
+    cmd_api = journey.parse_gh_command("gh api repos/o/r/pulls/11")
+    nested = '{"data":{"item":{"number":11,"title":"feat: api nested","html_url":"https://github.com/o/r/pull/11"}}}'
+    assert journey.parse_gh_titles(nested, cmd_api) == [
+        {"number": 11, "title": "feat: api nested", "kind": "pr", "repo": "r"}
+    ]
+
+
+def test_parse_gh_titles_plain_view_tsv_list_and_truncated_json():
+    cmd_plain = journey.parse_gh_command("cd /work/vocabo-desktop && gh issue view 2")
+    plain_text = "title:\t[A3] api.rs 数据源切换\nstate:\tOPEN\nauthor:\tzhuxixi\n"
+    assert journey.parse_gh_titles(plain_text, cmd_plain) == [
+        {
+            "number": 2,
+            "title": "[A3] api.rs 数据源切换",
+            "kind": "issue",
+            "repo": "vocabo-desktop",
+        }
+    ]
+
+    cmd_ilist = journey.parse_gh_command("gh issue list --limit 20")
+    tsv_issues = "10\tOPEN\t[C4] 窗口状态\tenhancement\t2026-12-06T08:59:58Z\n"
+    assert journey.parse_gh_titles(tsv_issues, cmd_ilist) == [
+        {"number": 10, "title": "[C4] 窗口状态", "kind": "issue", "repo": None}
+    ]
+
+    cmd_plist = journey.parse_gh_command("gh pr list --limit 5")
+    tsv_prs = "11\tfeat: dict schema\tissue-1-schema\tMERGED\t2026-12-07T00:15:37Z\n"
+    assert journey.parse_gh_titles(tsv_prs, cmd_plist) == [
+        {"number": 11, "title": "feat: dict schema", "kind": "pr", "repo": None}
+    ]
+
+    cmd_trunc = journey.parse_gh_command("gh issue view 244 --json body,number,state,title")
+    truncated = (
+        '{"body":"quoted \\"title\\":\\"fake\\" inside body",'
+        '"number":244,"state":"OPEN","title":"real title","tail":'
+    )
+    assert journey.parse_gh_titles(truncated, cmd_trunc) == [
+        {"number": 244, "title": "real title", "kind": "issue", "repo": None}
+    ]
+
+
+def test_extract_title_index_merges_longest_skips_errors_and_bounds_scan():
+    records = [
+        _assistant_call("a1", "c1", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t1", "c1", '{"number":244,"title":"fix(executor): full title"}'),
+        # Truncated compatible title later must not overwrite longer full title
+        _assistant_call("a2", "c2", "bash", {"command": "gh issue view 244 --json number,title"}),
+        _tool_result("t2", "c2", '{"number":244,"title":"fix(executor): full…"}'),
+        # isError=True must be skipped
+        _assistant_call("a3", "c3", "bash", {"command": "gh issue view 500 --json number,title"}),
+        _tool_result("t3", "c3", '{"number":500,"title":"should skip"}', is_error=True),
+        # Rename (incompatible title) must pick latest
+        _assistant_call("a4", "c4", "bash", {"command": "gh issue view 10 --json number,title"}),
+        _tool_result("t4", "c4", '{"number":10,"title":"old title"}'),
+        _assistant_call("a5", "c5", "bash", {"command": "gh issue view 10 --json number,title"}),
+        _tool_result("t5", "c5", '{"number":10,"title":"renamed title"}'),
+        # Cross-repo separation for same number
+        _assistant_call(
+            "a6", "c6", "bash", {"command": "cd /r/repo-a && gh issue view 7 --json number,title"}
+        ),
+        _tool_result("t6", "c6", '{"number":7,"title":"repo A issue 7"}'),
+        _assistant_call(
+            "a7", "c7", "bash", {"command": "cd /r/repo-b && gh issue view 7 --json number,title"}
+        ),
+        _tool_result("t7", "c7", '{"number":7,"title":"repo B issue 7"}'),
+        # Non-gh command must be ignored
+        _assistant_call("a8", "c8", "bash", {"command": "cat payload.json"}),
+        _tool_result("t8", "c8", '{"number":88,"title":"not from gh"}'),
+        # Oversized text > 200KB is bounded safely
+        _assistant_call("a9", "c9", "bash", {"command": "gh issue view 99 --json number,title"}),
+        _tool_result("t9", "c9", ("{" * 250_000) + '{"number":99,"title":"past limit"}'),
+    ]
+    index = journey.extract_title_index(records)
+    assert index[(None, 244)]["title"] == "fix(executor): full title"
+    assert (None, 500) not in index
+    assert index[(None, 10)]["title"] == "renamed title"
+    assert index[("repo-a", 7)]["title"] == "repo A issue 7"
+    assert index[("repo-b", 7)]["title"] == "repo B issue 7"
+    assert (None, 88) not in index
+    assert (None, 99) not in index
+
+
+def test_lookup_title_priority_and_cross_repo_ambiguity():
+    index = {
+        (None, 1): {"title": "default #1", "kind": "issue", "repo": None},
+        ("a", 1): {"title": "repo-a #1", "kind": "issue", "repo": "a"},
+        ("a", 2): {"title": "repo-a #2", "kind": "pr", "repo": "a"},
+        ("a", 3): {"title": "alpha title", "kind": "issue", "repo": "a"},
+        ("b", 3): {"title": "beta title", "kind": "issue", "repo": "b"},
+        ("a", 4): {"title": "shared prefix…", "kind": "issue", "repo": "a"},
+        ("b", 4): {"title": "shared prefix full title", "kind": "issue", "repo": "b"},
+    }
+    # 1) Exact (repo, number) wins over (None, number)
+    assert journey.lookup_title(index, 1, "a")["title"] == "repo-a #1"
+    # 2) Explicit repo falls back to (None, number)
+    assert journey.lookup_title(index, 1, "other")["title"] == "default #1"
+    # 3) repo=None uses cross-repo unique fallback
+    hit2 = journey.lookup_title(index, 2, None)
+    assert hit2 is not None and hit2["title"] == "repo-a #2" and hit2["repo"] == "a"
+    # 4) Explicit repo="c" must NOT borrow ("a", 2)
+    assert journey.lookup_title(index, 2, "c") is None
+    # 5) Incompatible cross-repo titles return None (fail-closed)
+    assert journey.lookup_title(index, 3, None) is None
+    # 6) Prefix-compatible cross-repo titles return longest
+    hit4 = journey.lookup_title(index, 4, None)
+    assert hit4 is not None and hit4["title"] == "shared prefix full title" and hit4["repo"] == "b"

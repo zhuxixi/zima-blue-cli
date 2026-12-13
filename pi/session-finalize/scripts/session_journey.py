@@ -476,6 +476,258 @@ def parse_gh_command(command: str) -> dict[str, Any]:
     return {"is_gh_query": True, "repo": repo, "kind": cmd_kind, "refs": refs}
 
 
+_PLAIN_TITLE_RE = re.compile(r"^title:\t(.+)$", re.M)
+_TSV_ISSUE_RE = re.compile(r"^(\d+)\t(OPEN|CLOSED|MERGED)\t([^\t\r\n]+)", re.M)
+_TSV_PR_RE = re.compile(r"^(\d+)\t([^\t\r\n]+)\t[^\t\r\n]+\t(OPEN|CLOSED|MERGED|DRAFT)\b", re.M)
+_TRUNC_NUM_RE = re.compile(r'(?<!\\)"number"\s*:\s*(\d+)')
+_TRUNC_TITLE_RE = re.compile(r'(?<!\\)"title"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _normalize_title(value: str) -> str:
+    return " ".join(value.split())
+
+
+def _titles_compatible(first: str, second: str) -> bool:
+    a = first.strip().rstrip("…").rstrip(".").strip()
+    b = second.strip().rstrip("…").rstrip(".").strip()
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def _infer_json_kind_and_repo(
+    obj: dict[str, Any], default_kind: str, default_repo: str | None
+) -> tuple[str, str | None]:
+    kind = default_kind
+    repo = default_repo
+    for key in ("html_url", "url"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            match = _GITHUB_URL_RE.search(val)
+            if match:
+                repo = match.group(2).lower()
+                kind = "pr" if match.group(3).lower() == "pull" else "issue"
+                return kind, repo
+    if "pull_request" in obj:
+        kind = "pr"
+    return kind, repo
+
+
+def _walk_json_titles(
+    node: Any,
+    default_kind: str,
+    default_repo: str | None,
+    fallback_number: int | None,
+    results: list[dict[str, Any]],
+) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _walk_json_titles(item, default_kind, default_repo, None, results)
+        return
+    if not isinstance(node, dict):
+        return
+    raw_title = node.get("title")
+    raw_num = node.get("number")
+    number: int | None = None
+    if isinstance(raw_num, int) and not isinstance(raw_num, bool) and raw_num > 0:
+        number = raw_num
+    elif fallback_number is not None and isinstance(raw_title, str) and raw_title.strip():
+        number = fallback_number
+    if number is not None and isinstance(raw_title, str):
+        title = _normalize_title(raw_title)
+        if title:
+            kind, repo = _infer_json_kind_and_repo(node, default_kind, default_repo)
+            results.append({"number": number, "title": title, "kind": kind, "repo": repo})
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            _walk_json_titles(value, default_kind, default_repo, None, results)
+
+
+def parse_gh_titles(text: str, cmd_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse issue/PR titles from a single `gh` toolResult across 4 offline formats."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    scan = text[:MAX_SCAN_CHARS]
+    default_kind = cmd_info.get("kind") or "issue"
+    default_repo = cmd_info.get("repo")
+    cmd_refs = cmd_info.get("refs") or []
+    fallback_number = cmd_refs[0]["number"] if len(cmd_refs) == 1 else None
+
+    entries: list[dict[str, Any]] = []
+    captured_numbers: set[int] = set()
+
+    # Layer 1: embedded JSON objects / arrays via bounded raw_decode scan
+    decoder = json.JSONDecoder()
+    pos = 0
+    attempts = 0
+    length = len(scan)
+    while pos < length and attempts < MAX_JSON_DECODES:
+        brace = scan.find("{", pos)
+        bracket = scan.find("[", pos)
+        if brace == -1 and bracket == -1:
+            break
+        if brace == -1:
+            start = bracket
+        elif bracket == -1:
+            start = brace
+        else:
+            start = min(brace, bracket)
+        attempts += 1
+        try:
+            obj, end = decoder.raw_decode(scan, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        found: list[dict[str, Any]] = []
+        _walk_json_titles(obj, default_kind, default_repo, fallback_number, found)
+        for item in found:
+            entries.append(item)
+            captured_numbers.add(item["number"])
+        pos = max(end, start + 1)
+
+    # Layer 2: `gh issue/pr view` plain text (`title:\t...`)
+    if fallback_number is not None and fallback_number not in captured_numbers:
+        plain_match = _PLAIN_TITLE_RE.search(scan)
+        if plain_match is not None:
+            title = _normalize_title(plain_match.group(1))
+            if title:
+                entries.append(
+                    {
+                        "number": fallback_number,
+                        "title": title,
+                        "kind": default_kind,
+                        "repo": default_repo,
+                    }
+                )
+                captured_numbers.add(fallback_number)
+
+    # Layer 3: `gh issue/pr list` plain TSV
+    tsv_seen_lines: set[int] = set()
+    if default_kind != "pr":
+        for match in _TSV_ISSUE_RE.finditer(scan):
+            number = int(match.group(1))
+            title = _normalize_title(match.group(3))
+            if number > 0 and title and number not in captured_numbers:
+                entries.append(
+                    {"number": number, "title": title, "kind": "issue", "repo": default_repo}
+                )
+                captured_numbers.add(number)
+                tsv_seen_lines.add(match.start())
+    for match in _TSV_PR_RE.finditer(scan):
+        if match.start() in tsv_seen_lines:
+            continue
+        number = int(match.group(1))
+        title = _normalize_title(match.group(2))
+        if number > 0 and title and number not in captured_numbers:
+            entries.append({"number": number, "title": title, "kind": "pr", "repo": default_repo})
+            captured_numbers.add(number)
+
+    # Layer 4: truncated JSON regex fallback (for numbers not captured in layer 1)
+    num_matches = list(_TRUNC_NUM_RE.finditer(scan))
+    for idx, nmatch in enumerate(num_matches):
+        number = int(nmatch.group(1))
+        if number <= 0 or number in captured_numbers:
+            continue
+        seg_end = num_matches[idx + 1].start() if idx + 1 < len(num_matches) else len(scan)
+        segment = scan[nmatch.end() : seg_end]
+        tmatch = _TRUNC_TITLE_RE.search(segment)
+        if tmatch is None:
+            continue
+        try:
+            decoded = json.loads('"' + tmatch.group(1) + '"')
+        except json.JSONDecodeError:
+            continue
+        title = _normalize_title(decoded)
+        if title:
+            entries.append(
+                {"number": number, "title": title, "kind": default_kind, "repo": default_repo}
+            )
+            captured_numbers.add(number)
+
+    return entries
+
+
+def extract_title_index(
+    records: Iterable[dict],
+) -> dict[tuple[str | None, int], dict[str, Any]]:
+    """Build an offline `(repo, number) -> {title, kind, repo}` index from `gh` toolResults."""
+    calls_by_id: dict[str, dict[str, Any]] = {}
+    history: dict[tuple[str | None, int], list[dict[str, Any]]] = {}
+
+    for record in records:
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role == "assistant" and isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "toolCall":
+                    continue
+                call_id = block.get("id")
+                name = block.get("name")
+                args = block.get("arguments")
+                if not isinstance(call_id, str) or not call_id or name != "bash":
+                    continue
+                if isinstance(args, dict) and isinstance(args.get("command"), str):
+                    info = parse_gh_command(args["command"])
+                    if info["is_gh_query"]:
+                        calls_by_id[call_id] = info
+        elif role == "toolResult":
+            if message.get("isError") is True:
+                continue
+            call_id = message.get("toolCallId")
+            if not isinstance(call_id, str) or call_id not in calls_by_id:
+                continue
+            text = _block_text(content)
+            for item in parse_gh_titles(text, calls_by_id[call_id]):
+                key = (item["repo"], item["number"])
+                history.setdefault(key, []).append(item)
+
+    index: dict[tuple[str | None, int], dict[str, Any]] = {}
+    for key, items in history.items():
+        latest = items[-1]
+        compatible = [item for item in items if _titles_compatible(item["title"], latest["title"])]
+        best_title = latest["title"]
+        for item in compatible:
+            if len(item["title"]) >= len(best_title):
+                best_title = item["title"]
+        index[key] = {
+            "title": best_title,
+            "kind": latest["kind"],
+            "repo": key[0],
+        }
+    return index
+
+
+def lookup_title(
+    title_index: dict[tuple[str | None, int], dict[str, Any]],
+    number: int,
+    repo: str | None,
+) -> dict[str, Any] | None:
+    """Resolve a reference title: exact -> `(None, N)` -> cross-repo unique (only if repo is None)."""
+    if repo is not None and (repo, number) in title_index:
+        return title_index[(repo, number)]
+    if (None, number) in title_index:
+        return title_index[(None, number)]
+    if repo is not None:
+        return None
+    matches = [entry for (_, num), entry in title_index.items() if num == number]
+    if not matches:
+        return None
+    for i, first in enumerate(matches):
+        for second in matches[i + 1 :]:
+            if not _titles_compatible(first["title"], second["title"]):
+                return None
+    best = matches[0]
+    for entry in matches[1:]:
+        if len(entry["title"]) >= len(best["title"]):
+            best = entry
+    return best
+
+
 def load_turns(records: Iterable[dict]) -> list[Turn]:
     turns: list[Turn] = []
     for record in records:
