@@ -1,5 +1,6 @@
 """Unit tests for AgentConfig model."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -366,6 +367,88 @@ class TestAgentConfigCommandBuilding(TestIsolator):
         with pytest.warns(UserWarning, match="addDirs"):
             config.build_command()
 
+    def test_agy_needs_stdin_pipe(self):
+        """Test agy receives prompt via stdin pipe (handled by agy_wrapper)."""
+        config = AgentConfig.create("test", "Test", "agy")
+        assert config.needs_stdin_pipe is True
+
+    def test_get_cli_template_agy(self):
+        """Test agy CLI template invokes in-package agy_wrapper module."""
+        config = AgentConfig.create("test", "Test", "agy")
+        assert config.get_cli_command_template() == [
+            sys.executable,
+            "-m",
+            "zima.execution.agy_wrapper",
+        ]
+
+    def test_build_agy_command_defaults(self):
+        """Test agy defaults to --mode plan, --output-format text, no --agent."""
+        config = AgentConfig.create("test", "Test", "agy")
+        cmd = config.build_command(prompt_file=Path("/tmp/prompt.md"))
+
+        assert cmd[:3] == [sys.executable, "-m", "zima.execution.agy_wrapper"]
+        assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "plan"
+        assert "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "text"
+        assert "--model" not in cmd
+        assert "--effort" not in cmd
+        assert "--sandbox" not in cmd
+        assert "--agent" not in cmd
+        assert "--prompt" not in cmd
+        assert "--add-dir" not in cmd
+
+    def test_build_agy_command_full_flags(self):
+        """Test agy command construction with all supported parameters."""
+        config = AgentConfig.create(
+            "test",
+            "Test",
+            "agy",
+            parameters={
+                "model": "gemini-4-neon-high",
+                "effort": "max",
+                "mode": "auto",
+                "sandbox": True,
+                "outputFormat": "json",
+                "printTimeout": "5m",
+                "addDirs": ["./src", "./tests"],
+            },
+        )
+        cmd = config.build_command()
+
+        assert "--model" in cmd and cmd[cmd.index("--model") + 1] == "gemini-4-neon-high"
+        assert "--effort" in cmd and cmd[cmd.index("--effort") + 1] == "max"
+        assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "auto"
+        assert "--sandbox" in cmd
+        assert "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json"
+        assert "--print-timeout" in cmd and cmd[cmd.index("--print-timeout") + 1] == "5m"
+        assert "--add-dir" in cmd and "./src" in cmd and "./tests" in cmd
+        assert "--agent" not in cmd
+
+    def test_build_agy_command_add_dirs_as_string(self):
+        """Test agy --add-dir accepts a single string without silent drop."""
+        config = AgentConfig.create("test", "Test", "agy", parameters={"addDirs": "./extra"})
+        cmd = config.build_command()
+        assert "--add-dir" in cmd
+        assert cmd[cmd.index("--add-dir") + 1] == "./extra"
+
+    def test_build_agy_command_ignores_work_dir_and_session_dir(self):
+        """Test agy does not emit --work-dir, --cwd, or --session-dir."""
+        config = AgentConfig.create("test", "Test", "agy", parameters={"workDir": "/tmp/repo"})
+        cmd = config.build_command(
+            prompt_file=Path("/tmp/prompt.md"),
+            extra_args={"sessionDir": "/tmp/zima/pi-sessions"},
+        )
+        assert "--work-dir" not in cmd
+        assert "--cwd" not in cmd
+        assert "--session-dir" not in cmd
+        assert "--prompt" not in cmd
+
+    def test_build_agy_command_mock_command_override(self):
+        """Test mockCommand override still takes precedence for agy."""
+        config = AgentConfig.create("test", "Test", "agy", parameters={"mockCommand": ["fake-agy"]})
+        cmd = config.build_command()
+        assert cmd[0] == "fake-agy"
+        assert "--mode" in cmd and "plan" in cmd
+
     def test_build_command_with_add_dirs(self):
         """Test building command with additional directories."""
         config = AgentConfig.create(
@@ -461,8 +544,8 @@ class TestValidAgentTypes(TestIsolator):
     """Test valid agent types constant."""
 
     def test_valid_types(self):
-        """Test that kimi, claude, and pi are valid."""
-        assert VALID_AGENT_TYPES == {"kimi", "claude", "pi"}
+        """Test that kimi, claude, pi, and agy are valid."""
+        assert VALID_AGENT_TYPES == {"kimi", "claude", "pi", "agy"}
         assert "openai" not in VALID_AGENT_TYPES
         assert "custom" not in VALID_AGENT_TYPES
 

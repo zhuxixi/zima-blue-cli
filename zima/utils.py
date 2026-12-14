@@ -256,7 +256,7 @@ def safe_delete(path: Path) -> bool:
 # =============================================================================
 
 
-VALID_AGENT_TYPES = {"kimi", "claude", "pi"}
+VALID_AGENT_TYPES = {"kimi", "claude", "pi", "agy"}
 
 
 def validate_agent_type(agent_type: str) -> bool:

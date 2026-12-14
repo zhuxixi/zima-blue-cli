@@ -448,3 +448,9 @@ class TestEnvConfig(TestIsolator):
             keys = env.list_all_keys()
             assert "VAR1" in keys
             assert "SEC1" in keys
+
+        def test_create_env_for_agy(self):
+            """Test EnvConfig accepts agy as for_type."""
+            env = EnvConfig.create(code="agy-env", name="Agy Env", for_type="agy")
+            assert env.for_type == "agy"
+            assert env.validate() == []

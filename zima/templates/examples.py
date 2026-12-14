@@ -43,6 +43,26 @@ spec:
     env: my-env
 """
 
+AGY_AGENT_EXAMPLE = """\
+apiVersion: zima.io/v1
+kind: Agent
+metadata:
+  code: my-agy-agent
+  name: My Antigravity Agent
+  description: "An example Antigravity CLI (agy) agent for code review"
+spec:
+  type: agy
+  parameters:
+    model: gemini-4-neon-high
+    effort: high
+    mode: plan
+    sandbox: false
+    outputFormat: text
+    addDirs: []
+  defaults:
+    workflow: my-workflow
+"""
+
 WORKFLOW_EXAMPLE = """\
 apiVersion: zima.io/v1
 kind: Workflow
@@ -109,7 +129,7 @@ metadata:
   name: My Parameter Group
   description: "Example PMG"
 spec:
-  forTypes: [kimi, claude, pi]
+  forTypes: [kimi, claude, pi, agy]
   parameters:
     - name: verbose
       type: flag
@@ -326,7 +346,11 @@ spec:
 """
 
 EXAMPLES = {
-    "agent": {"my-agent": AGENT_EXAMPLE, "my-pi-agent": PI_AGENT_EXAMPLE},
+    "agent": {
+        "my-agent": AGENT_EXAMPLE,
+        "my-pi-agent": PI_AGENT_EXAMPLE,
+        "my-agy-agent": AGY_AGENT_EXAMPLE,
+    },
     "workflow": {"my-workflow": WORKFLOW_EXAMPLE, "reviewer-cr": REVIEWER_WORKFLOW},
     "variable": {"my-variables": VARIABLE_EXAMPLE, "reviewer-vars": REVIEWER_VARIABLES},
     "env": {"my-env": ENV_EXAMPLE},

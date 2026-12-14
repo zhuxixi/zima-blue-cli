@@ -14,6 +14,7 @@ from zima.models.variable import VariableConfig
 from zima.models.workflow import WorkflowConfig
 from zima.templates.examples import (
     AGENT_EXAMPLE,
+    AGY_AGENT_EXAMPLE,
     ENV_EXAMPLE,
     EXAMPLES,
     PJOB_EXAMPLE,
@@ -343,3 +344,19 @@ class TestReviewerVariables:
 
     def test_reviewer_vars_constant_matches_dict(self):
         assert REVIEWER_VARIABLES == EXAMPLES["variable"]["reviewer-vars"]
+
+
+class TestAgyAgentExample:
+    """Tests for the Antigravity CLI (agy) agent example template."""
+
+    def test_agy_example_exists_and_matches_constant(self):
+        assert "my-agy-agent" in EXAMPLES["agent"]
+        assert EXAMPLES["agent"]["my-agy-agent"] == AGY_AGENT_EXAMPLE
+
+    def test_agy_example_is_valid_agent_config(self):
+        data = yaml.safe_load(AGY_AGENT_EXAMPLE)
+        config = AgentConfig.from_dict(data)
+        assert config.type == "agy"
+        assert config.parameters["mode"] == "plan"
+        assert config.parameters["outputFormat"] == "text"
+        assert config.is_valid()

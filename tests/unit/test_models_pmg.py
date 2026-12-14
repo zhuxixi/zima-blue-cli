@@ -242,6 +242,17 @@ class TestPMGConfig(TestIsolator):
             errors = pmg.validate()
             assert not any("pi" in e and "forType" in e for e in errors)
 
+        def test_create_pmg_with_agy_for_types(self):
+            """Test pmg config accepts agy in for_types (create + validate)."""
+            pmg = PMGConfig.create(
+                code="test-pmg-agy",
+                name="Test Agy PMG",
+                for_types=["kimi", "claude", "pi", "agy"],
+            )
+            assert pmg.for_types == ["kimi", "claude", "pi", "agy"]
+            errors = pmg.validate()
+            assert not any("agy" in e and "forType" in e for e in errors)
+
         def test_create_with_string_extends(self):
             """Test creating with string extends."""
             pmg = PMGConfig.create(
