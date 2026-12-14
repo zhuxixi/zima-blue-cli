@@ -7,4 +7,5 @@ spec:
   values:
     repo: ""
     pr: ""
+    pr_number: ""
     head_sha: ""

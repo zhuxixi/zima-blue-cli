@@ -35,9 +35,30 @@ VALID_FILE_STATUSES = {
     "changed",
     "unchanged",
 }
-PI_MARKER = "Generated with pi-coding-agent"
-META_MARKER = "<!-- pi-cr-meta"
-META_RE = re.compile(r"<!--\s*pi-cr-meta\s*\n(.*?)\n\s*-->", re.DOTALL)
+DEFAULT_META_PREFIX = "pi-cr-meta"
+DEFAULT_BOT_MARKER = "Generated with pi-coding-agent"
+META_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+PI_MARKER = DEFAULT_BOT_MARKER
+META_MARKER = f"<!-- {DEFAULT_META_PREFIX}"
+META_RE = re.compile(rf"<!--\s*{re.escape(DEFAULT_META_PREFIX)}\s*\n(.*?)\n\s*-->", re.DOTALL)
+
+
+def validate_meta_prefix(prefix: str) -> str:
+    """Validate an HTML metadata prefix token (fail-closed)."""
+    if not isinstance(prefix, str) or not META_PREFIX_RE.match(prefix):
+        raise ValueError(
+            f"invalid meta prefix {prefix!r}; expected lowercase alphanumeric/hyphen token"
+        )
+    return prefix
+
+
+def validate_bot_marker(marker: str) -> str:
+    """Validate a single-line bot signature marker (fail-closed)."""
+    if not isinstance(marker, str) or not marker.strip() or _CTRL_CHAR_RE.search(marker):
+        raise ValueError(f"invalid bot marker {marker!r}; must be non-empty single-line text")
+    return marker
 
 
 def normalize_pr_ref(ref: str, explicit_repo: str | None) -> tuple[str, int]:
@@ -107,12 +128,21 @@ def parse_pr_view(raw: dict) -> dict:
     }
 
 
-def inspect_metadata(reviews: list) -> str:
-    """Classify pi-cr metadata presence: 'empty' | 'present' | 'unavailable'.
+def inspect_metadata(
+    reviews: list,
+    meta_prefix: str = DEFAULT_META_PREFIX,
+    bot_marker: str = DEFAULT_BOT_MARKER,
+) -> str:
+    """Classify CR metadata presence: 'empty' | 'present' | 'unavailable'.
 
-    'unavailable' covers malformed review records and pi-cr-marked comments
+    'unavailable' covers malformed review records and CR-marked comments
     whose metadata JSON cannot be parsed — the caller must fail open.
     """
+    validate_meta_prefix(meta_prefix)
+    validate_bot_marker(bot_marker)
+    meta_marker = f"<!-- {meta_prefix}"
+    meta_re = re.compile(rf"<!--\s*{re.escape(meta_prefix)}\s*\n(.*?)\n\s*-->", re.DOTALL)
+
     candidates: list[str] = []
     for review in reviews:
         if not isinstance(review, dict):
@@ -120,12 +150,12 @@ def inspect_metadata(reviews: list) -> str:
         body = review.get("body")
         if not isinstance(body, str):
             return "unavailable"
-        if PI_MARKER in body and META_MARKER in body:
+        if bot_marker in body and meta_marker in body:
             candidates.append(body)
     if not candidates:
         return "empty"
     for body in candidates:
-        match = META_RE.search(body)
+        match = meta_re.search(body)
         if not match:
             return "unavailable"
         try:
@@ -284,8 +314,15 @@ def _resolve_repo() -> str:
     return name
 
 
-def fetch_pr_data(ref: str, repo: str | None) -> dict:
+def fetch_pr_data(
+    ref: str,
+    repo: str | None,
+    meta_prefix: str = DEFAULT_META_PREFIX,
+    bot_marker: str = DEFAULT_BOT_MARKER,
+) -> dict:
     """Fetch PR base fields and the complete paginated file list via gh."""
+    validate_meta_prefix(meta_prefix)
+    validate_bot_marker(bot_marker)
     resolved_repo, number = normalize_pr_ref(ref, repo)
     if not resolved_repo:
         resolved_repo = _resolve_repo()
@@ -326,7 +363,11 @@ def fetch_pr_data(ref: str, repo: str | None) -> dict:
         "is_draft": pr["is_draft"],
         "head_sha": pr["head_sha"],
         "changed_files": pr["changed_files"],
-        "metadata_state": inspect_metadata(pr["reviews"]),
+        "metadata_state": inspect_metadata(
+            pr["reviews"],
+            meta_prefix=meta_prefix,
+            bot_marker=bot_marker,
+        ),
         "files": files,
     }
 
@@ -340,16 +381,35 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="emit the full status report on trivial hit (Step 1 mode)",
     )
+    parser.add_argument(
+        "--meta-prefix",
+        default=DEFAULT_META_PREFIX,
+        help=f"HTML metadata comment prefix (default: {DEFAULT_META_PREFIX})",
+    )
+    parser.add_argument(
+        "--bot-marker",
+        default=DEFAULT_BOT_MARKER,
+        help=f"Bot signature marker required in review body (default: {DEFAULT_BOT_MARKER})",
+    )
     args = parser.parse_args(argv)
 
     try:
-        pr_data = fetch_pr_data(args.pr, args.repo)
+        meta_prefix = validate_meta_prefix(args.meta_prefix)
+        bot_marker = validate_bot_marker(args.bot_marker)
+        # Preserve 2-arg invocation when defaults are used so callers and tests
+        # monkeypatching `fetch_pr_data(ref, repo)` stay backward-compatible.
+        if meta_prefix == DEFAULT_META_PREFIX and bot_marker == DEFAULT_BOT_MARKER:
+            pr_data = fetch_pr_data(args.pr, args.repo)
+        else:
+            pr_data = fetch_pr_data(
+                args.pr, args.repo, meta_prefix=meta_prefix, bot_marker=bot_marker
+            )
     except (ValueError, RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"trivial_check: {exc}", file=sys.stderr)
         return 2
 
     if pr_data["metadata_state"] == "unavailable":
-        print("trivial_check: pi-cr metadata state unavailable", file=sys.stderr)
+        print(f"trivial_check: {meta_prefix} metadata state unavailable", file=sys.stderr)
         return 2
 
     result = evaluate(pr_data)

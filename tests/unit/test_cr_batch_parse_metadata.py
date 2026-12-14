@@ -208,3 +208,62 @@ class TestRobustness:
         }
         parsed = json.loads(_run_json(_script("parse_metadata.py"), reviews))
         assert parsed == {}
+
+
+class TestCustomMarkers:
+    def _agy_body(self, round_: int, head_sha: str) -> str:
+        meta = {"round": round_, "pr_number": 301, "head_sha": head_sha}
+        return (
+            f"<!-- agy-cr-meta\n{json.dumps(meta)}\n-->\n\n"
+            f"### Code Review | Round-{round_}\n\n🤖 Generated with Antigravity\n"
+        )
+
+    def test_agy_marker_ignores_pi_and_pi_ignores_agy(self):
+        reviews = {
+            "reviews": [
+                {
+                    "body": _cc_body(5, HEAD_SHA_B, "2026-06-17T12:00:00Z"),
+                    "submittedAt": "2026-06-17T12:00:00Z",
+                },
+                {
+                    "body": self._agy_body(2, HEAD_SHA_A),
+                    "submittedAt": "2026-06-17T11:00:00Z",
+                },
+            ]
+        }
+        agy_proc = subprocess.run(
+            [
+                sys.executable,
+                str(_script("parse_metadata.py")),
+                "--meta-prefix",
+                "agy-cr-meta",
+                "--bot-marker",
+                "Generated with Antigravity",
+            ],
+            input=json.dumps(reviews),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert agy_proc.returncode == 0, agy_proc.stderr
+        assert json.loads(agy_proc.stdout)["round"] == 2
+
+        pi_proc = _run(_script("parse_metadata.py"), json.dumps(reviews))
+        assert pi_proc.returncode == 0, pi_proc.stderr
+        assert json.loads(pi_proc.stdout)["round"] == 5
+
+    def test_invalid_meta_prefix_exits_2(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_script("parse_metadata.py")),
+                "--meta-prefix",
+                "bad prefix;.*",
+            ],
+            input="{}",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "invalid meta prefix" in proc.stderr

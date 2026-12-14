@@ -1,0 +1,12 @@
+apiVersion: zima.io/v1
+kind: Workflow
+metadata:
+  code: cr-agy
+  name: Antigravity CR Workflow
+spec:
+  template: |
+    batch review pr {{ repo }}#{{ pr_number }}
+    Target head commit: {{ head_sha }}
+
+    Follow the Antigravity `github-code-review-batch` skill strictly in read-only, non-interactive mode (never call write_file, edit_file, or ask_question).
+    Ensure the final stdout includes the verbatim output of `render_status_report.py`, including the `Status:` line and `<zima-review>` XML block.

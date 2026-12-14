@@ -355,6 +355,9 @@ class TestMetaMarker:
     def test_cc_marker_tolerates_whitespace(self):
         assert wait_cr.meta_marker("<!--cc-cr-meta\n{}") == "cc"
 
+    def test_agy_marker(self):
+        assert wait_cr.meta_marker("<!-- agy-cr-meta\n{}\n-->") == "agy"
+
     def test_kimi_marker_is_ignored(self):
         assert wait_cr.meta_marker("<!-- kimi-cr-meta {} -->") is None
 
@@ -369,6 +372,10 @@ class TestParseMetaJson:
     def test_parses_payload(self):
         body = '<!-- pi-cr-meta {"round": 2, "blocking_new_count": 0} -->'
         assert wait_cr.parse_meta_json(body) == {"round": 2, "blocking_new_count": 0}
+
+    def test_parses_agy_payload(self):
+        body = '<!-- agy-cr-meta\n{"round": 1, "blocking_new_count": 0}\n-->'
+        assert wait_cr.parse_meta_json(body) == {"round": 1, "blocking_new_count": 0}
 
     def test_bad_json_returns_none(self):
         assert wait_cr.parse_meta_json('<!-- pi-cr-meta {"round": 2 -->') is None
@@ -423,6 +430,10 @@ class TestSelectMetaReview:
         review = meta_review(self.HEAD, 1, marker="cc")
         assert wait_cr.select_meta_review([review], self.HEAD, cutoff_minutes_ago(10)) is review
 
+    def test_accepts_agy_metadata(self):
+        review = meta_review(self.HEAD, 1, marker="agy")
+        assert wait_cr.select_meta_review([review], self.HEAD, cutoff_minutes_ago(10)) is review
+
     def test_tolerates_malformed_entries(self):
         good = meta_review(self.HEAD, 1)
         reviews = [None, {"commit": None}, {"commit": {}}, good]
@@ -454,6 +465,19 @@ class TestFormatReviewSummary:
         assert "blocking_new=-" in line
         assert "blocking_open=-" in line
         assert "author=?" in line
+
+    def test_agy_summary_reports_meta_agy(self):
+        review = meta_review(self.HEAD, 1, review_id="PRR_agy", marker="agy")
+        review["author"] = {"login": "zhuxixi"}
+        review["body"] = (
+            '<!-- agy-cr-meta\n{"round": 1, "blocking_new_count": 0, '
+            '"blocking_open_count": 0}\n-->'
+        )
+        line = wait_cr.format_review_summary(review)
+        assert "meta=agy" in line
+        assert "round=1" in line
+        assert "blocking_new=0" in line
+        assert "blocking_open=0" in line
 
 
 class TestHasLocalRuntime:

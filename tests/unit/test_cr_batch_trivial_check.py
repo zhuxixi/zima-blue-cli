@@ -530,3 +530,48 @@ class TestMain:
         out = json.loads(capsys.readouterr().out)
         assert out["trivial"] is True
         assert out["metadata_state"] == "empty"
+
+
+class TestCustomMarkers:
+    def test_agy_marker_isolation(self):
+        pi_only = [
+            {
+                "body": (
+                    "<!-- pi-cr-meta\n" '{"round": 1}\n-->\n\n🤖 Generated with pi-coding-agent\n'
+                )
+            }
+        ]
+        assert (
+            trivial_check.inspect_metadata(
+                pi_only,
+                meta_prefix="agy-cr-meta",
+                bot_marker="Generated with Antigravity",
+            )
+            == "empty"
+        )
+
+        agy_valid = [
+            {"body": ("<!-- agy-cr-meta\n" '{"round": 1}\n-->\n\n🤖 Generated with Antigravity\n')}
+        ]
+        assert (
+            trivial_check.inspect_metadata(
+                agy_valid,
+                meta_prefix="agy-cr-meta",
+                bot_marker="Generated with Antigravity",
+            )
+            == "present"
+        )
+
+        agy_broken = [{"body": "<!-- agy-cr-meta\n{broken\n-->\n\n🤖 Generated with Antigravity\n"}]
+        assert (
+            trivial_check.inspect_metadata(
+                agy_broken,
+                meta_prefix="agy-cr-meta",
+                bot_marker="Generated with Antigravity",
+            )
+            == "unavailable"
+        )
+
+    def test_invalid_meta_prefix_exits_2(self, capsys):
+        assert trivial_check.main(["123", "--meta-prefix", "BAD_PREFIX"]) == 2
+        assert "invalid meta prefix" in capsys.readouterr().err

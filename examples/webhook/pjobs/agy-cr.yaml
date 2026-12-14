@@ -1,0 +1,37 @@
+apiVersion: zima.io/v1
+kind: PJob
+metadata:
+  code: agy-cr
+  name: Antigravity Code Review
+spec:
+  agent: agy
+  workflow: cr-agy
+  variable: cr-vars
+  env: github-env
+  execution:
+    timeout: 1800
+    workDir: "."
+  actions:
+    provider: github
+    preExec:
+      - type: scan_pr
+        repo: "{{repo}}"
+        label: "zima:needs-review"
+    postExec:
+      - condition: success
+        type: add_label
+        repo: "{{repo}}"
+        issue: "{{pr_number}}"
+        removeLabels:
+          - "zima:needs-review"
+          - "zima:needs-fix"
+        requireReview: true
+      - condition: failure
+        type: add_label
+        repo: "{{repo}}"
+        issue: "{{pr_number}}"
+        addLabels:
+          - "zima:needs-fix"
+        removeLabels:
+          - "zima:needs-review"
+        requireReview: true
