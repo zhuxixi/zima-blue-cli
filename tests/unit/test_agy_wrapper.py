@@ -6,6 +6,7 @@ import errno
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -78,6 +79,10 @@ class TestAgyWrapperPureFunctions:
     def test_validate_prompt_payload_rejects_non_positive_limit(self):
         with pytest.raises(ValueError, match="max_bytes"):
             validate_prompt_payload("hello", max_bytes=0)
+
+    def test_validate_prompt_payload_rejects_nul_byte(self):
+        with pytest.raises(ValueError, match="NUL byte"):
+            validate_prompt_payload("hello\x00world", max_bytes=1024)
 
     def test_build_agy_argv_places_flags_before_dash_p(self):
         argv = build_agy_argv(
@@ -166,6 +171,35 @@ class TestAgyWrapperMain:
         assert rc == 2
         assert "100 bytes" in captured.err
         assert "50 bytes" in captured.err
+
+    def test_main_nul_byte_exits_2(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            sys, "stdin", io.TextIOWrapper(io.BytesIO(b"hello\x00world"), encoding="utf-8")
+        )
+        rc = main(["--mode", "plan"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "NUL byte" in captured.err
+
+    def test_main_windows_winerror_206_exits_2(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"hello"), encoding="utf-8"))
+        monkeypatch.setattr(
+            "zima.execution.agy_wrapper.resolve_agy_binary",
+            lambda *a, **kw: "C:\\bin\\agy.exe",
+        )
+        monkeypatch.setattr(os, "name", "nt")
+
+        def raise_winerror_206(*_args, **_kwargs):
+            exc = FileNotFoundError(errno.ENOENT, "The filename or extension is too long")
+            exc.winerror = 206
+            raise exc
+
+        monkeypatch.setattr(subprocess, "run", raise_winerror_206)
+
+        rc = main(["--mode", "plan"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "too long" in captured.err
 
     def test_main_catches_e2big_from_execvp(self, monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"hello"), encoding="utf-8"))
@@ -351,7 +385,8 @@ sys.exit(0)
 
         test_res = runner.invoke(app, ["agent", "test", "cli-agy-agent"])
         assert test_res.exit_code == 0, test_res.output
-        collapsed = "".join(test_res.output.split())
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", test_res.output)
+        collapsed = "".join(plain.split())
         assert "zima.execution.agy_wrapper" in collapsed
         assert "--modeplan" in collapsed
         assert "--modelgemini-4-neon-high" in collapsed

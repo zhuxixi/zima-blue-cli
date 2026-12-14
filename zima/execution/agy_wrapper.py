@@ -25,6 +25,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 POSIX_MAX_PROMPT_BYTES = 124 * 1024  # 124 KiB safety margin under Linux 128 KiB MAX_ARG_STRLEN
 WINDOWS_MAX_PROMPT_BYTES = 28 * 1024  # 28 KiB safety margin under Windows 32 KiB CreateProcess cap
+_WINDOWS_ERROR_FILENAME_EXCED_RANGE = 206  # CreateProcessW >32,767-char command-line limit
 _PROMPT_FLAG_NAMES = ("-p", "--print", "--prompt")
 _PROMPT_FLAG_PREFIXES = ("-p=", "--print=", "--prompt=")
 
@@ -66,6 +67,9 @@ def validate_prompt_payload(prompt: str, max_bytes: int) -> str:
 
     if not prompt or not prompt.strip():
         raise ValueError("agy_wrapper: empty prompt on stdin")
+
+    if "\x00" in prompt:
+        raise ValueError("agy_wrapper: prompt contains embedded NUL byte")
 
     byte_len = len(prompt.encode("utf-8"))
     if byte_len > max_bytes:
@@ -133,9 +137,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             completed = subprocess.run(cmd, check=False)
             return completed.returncode
         except OSError as exc:
-            if exc.errno == errno.E2BIG:
+            if (
+                exc.errno == errno.E2BIG
+                or getattr(exc, "winerror", None) == _WINDOWS_ERROR_FILENAME_EXCED_RANGE
+            ):
                 print(
-                    f"agy_wrapper: OS rejected argv as too long (E2BIG): {exc}",
+                    f"agy_wrapper: OS rejected argv as too long (E2BIG/winerror 206): {exc}",
                     file=sys.stderr,
                 )
                 return 2
