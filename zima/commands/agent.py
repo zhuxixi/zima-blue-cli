@@ -25,7 +25,7 @@ def create(
     code: Optional[str] = typer.Option(
         None, "--code", "-c", help="Unique code (lowercase letters, numbers, hyphens)"
     ),
-    agent_type: str = typer.Option("kimi", "--type", "-t", help="Agent type: kimi/claude/pi"),
+    agent_type: str = typer.Option("kimi", "--type", "-t", help="Agent type: kimi/claude/pi/agy"),
     description: str = typer.Option("", "--description", "-d", help="Description"),
     from_code: Optional[str] = typer.Option(None, "--from", help="Copy from existing agent"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name"),
@@ -400,7 +400,7 @@ def test(
     )
 
     console.print("\n[bold]Generated Command:[/bold]")
-    console.print(Syntax(" ".join(cmd), "bash"))
+    console.print(Syntax(" ".join(cmd), "bash", word_wrap=True))
 
     # Show parameters
     console.print("\n[bold]Parameters:[/bold]")
@@ -431,6 +431,7 @@ def types():
         "kimi": "Kimi CLI - 月之暗面大模型",
         "claude": "Claude CLI - Anthropic AI",
         "pi": "pi-coding-agent - pi print mode (ollama/DeepSeek etc.)",
+        "agy": "Antigravity CLI - Google agy headless print mode",
     }
 
     for agent_type in sorted(VALID_AGENT_TYPES):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -32,9 +33,17 @@ AGENT_PARAMETER_TEMPLATES = {
         "noContextFiles": False,
         "addDirs": [],
     },
+    "agy": {
+        "model": "",
+        "effort": "",
+        "mode": "plan",
+        "sandbox": False,
+        "outputFormat": "text",
+        "addDirs": [],
+    },
 }
 
-VALID_AGENT_TYPES = {"kimi", "claude", "pi"}
+VALID_AGENT_TYPES = {"kimi", "claude", "pi", "agy"}
 
 
 @dataclass
@@ -42,10 +51,10 @@ class AgentConfig(BaseConfig):
     """
     Agent configuration model.
 
-    Supports multiple agent types: kimi, claude, pi
+    Supports multiple agent types: kimi, claude, pi, agy
 
     Attributes:
-        type: Agent type (kimi/claude/pi)
+        type: Agent type (kimi/claude/pi/agy)
         parameters: Type-specific parameters
         defaults: Default workflow/variable/env/pmg references
     """
@@ -85,7 +94,7 @@ class AgentConfig(BaseConfig):
         Args:
             code: Unique agent code
             name: Display name
-            agent_type: Agent type (kimi/claude/pi)
+            agent_type: Agent type (kimi/claude/pi/agy)
             description: Optional description
             parameters: Custom parameters (override defaults)
             defaults: Default workflow/variable/env/pmg references
@@ -175,6 +184,7 @@ class AgentConfig(BaseConfig):
             "kimi": ["kimi"],  # Kimi Code CLI
             "claude": ["claude", "-p"],
             "pi": ["pi", "-p"],  # pi-coding-agent print mode
+            "agy": [sys.executable, "-m", "zima.execution.agy_wrapper"],
         }
         return templates.get(self.type, [])
 
@@ -207,14 +217,16 @@ class AgentConfig(BaseConfig):
             cmd = self._build_claude_command(cmd, params)
         elif self.type == "pi":
             cmd = self._build_pi_command(cmd, params)
+        elif self.type == "agy":
+            cmd = self._build_agy_command(cmd, params)
 
         # Add prompt file - agent-type-specific handling
-        # Claude Code and pi: prompt passed via stdin pipe, not as CLI argument
+        # Claude Code, pi, and agy: prompt passed via stdin pipe, not as CLI argument
         # Kimi Code CLI: uses --prompt flag
         if prompt_file:
             if self.type == "kimi":
                 cmd.extend(["--prompt", str(prompt_file)])
-            # Claude and pi: prompt_file is passed via stdin pipe by executor, not added to cmd
+            # Claude, pi, and agy: prompt_file is passed via stdin pipe by executor
 
         return cmd
 
@@ -355,10 +367,59 @@ class AgentConfig(BaseConfig):
 
         return cmd
 
+    def _build_agy_command(self, cmd: list[str], params: dict) -> list[str]:
+        """Build Antigravity CLI (``agy``) command arguments via ``agy_wrapper``.
+
+        agy flags (from ``agy --help``):
+          --model         : Model ID for the session
+          --effort        : Reasoning effort (none|low|medium|high|xhigh|max)
+          --mode          : Execution mode (accept-edits|auto|plan); defaults to
+                            ``plan`` so CR jobs cannot modify repository files
+          --sandbox       : Enable terminal sandbox restrictions
+          --output-format : Print-mode output format (text|json|stream-json)
+          --print-timeout : Optional print-mode timeout (e.g. 5m, 300s)
+          --add-dir       : Additional workspace directory (repeatable)
+
+        Notes:
+          - Prompt delivery is handled by ``zima.execution.agy_wrapper`` reading
+            stdin and forwarding ``-p <prompt>`` (``needs_stdin_pipe=True``).
+          - ``--agent`` is intentionally not emitted to avoid custom-agent quota
+            multipliers.
+          - No ``--work-dir``/``--cwd`` (relies on executor ``Popen(cwd=)``).
+        """
+        if params.get("model"):
+            cmd.extend(["--model", str(params["model"])])
+
+        if params.get("effort"):
+            cmd.extend(["--effort", str(params["effort"])])
+
+        if params.get("mode"):
+            cmd.extend(["--mode", str(params["mode"])])
+
+        if params.get("sandbox"):
+            cmd.append("--sandbox")
+
+        if params.get("outputFormat"):
+            cmd.extend(["--output-format", str(params["outputFormat"])])
+
+        if params.get("printTimeout"):
+            cmd.extend(["--print-timeout", str(params["printTimeout"])])
+
+        add_dirs = params.get("addDirs")
+        if isinstance(add_dirs, str):
+            if add_dirs.strip():
+                cmd.extend(["--add-dir", add_dirs])
+        elif isinstance(add_dirs, list):
+            for add_dir in add_dirs:
+                if add_dir is not None and str(add_dir).strip():
+                    cmd.extend(["--add-dir", str(add_dir)])
+
+        return cmd
+
     @property
     def needs_stdin_pipe(self) -> bool:
         """Whether this agent type receives prompt via stdin pipe instead of CLI argument."""
-        return self.type in ("claude", "pi")
+        return self.type in ("claude", "pi", "agy")
 
     def get_default(self, key: str, default: any = None) -> any:
         """
