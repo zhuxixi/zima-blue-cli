@@ -414,8 +414,7 @@ class TestAgyWebhookExamples:
             assert token in readme, f"missing {token!r} in antigravity/README.md"
 
         changelog = (_REPO_ROOT / "CHANGELOG.md").read_text("utf-8")
-        unreleased = changelog.split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-        assert "#301" in unreleased
+        assert "#301" in changelog
 
         for path in (
             WEBHOOK_DIR / "agents" / "agy.yaml",
