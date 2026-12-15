@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.10.0] - 2026-12-15
+
+### Features
+- **skill**: add Antigravity github-code-review-batch skill (#301) (#302)
+- **agent**: support Antigravity CLI (agy) as a new agent type (#290) (#300)
+- **workflow**: add Antigravity 6-step issue-driven loop and cross-host session-finalize (#296) (#298)
+- **spec-cross-review**: 撞车时从允许集合内改选异构模型，而不是直接 fail-closed (#284) (#286)
+- **skill**: 步 4 设计 gate 接入 Plannotator——浏览器批注评审替代纯文本 ⏸（issue #283） (#285)
+- **skill**: 新增 session-finalize——会话收尾编排（issue #279） (#280)
+- **agents**: spec-reviewer thinking high → max (#270) (#272)
+- **skill**: wait-cr --pr mode for cross-host CR waits (#264) (#265)
+- **skill**: github-issue-driven 启动时一次性授权——按档位自动放行 step 4 设计 gate 与 step 9 push/开 PR gate (#258) (#260)
+- **skill**: spec-cross-review automation — dispatched reviewer + auto-converge loop (#254) (#255)
+- **skill**: spec-cross-review — step-4 cross-review gate (#250) (#251)
+
+### Fixes
+- **session-finalize**: 旅程回放补全引用主题——脚本离线抽取 issue/PR 标题，模板禁止裸编号 (#295) (#297)
+- **executor**: enforce timeout during stream reading, kill process tree, and mark partial usage ledger (#244) (#294)
+- **skill**: session-finalize 时长统计与本地时区——脚本输出 duration/active/tz，模板不再让模型自行相减 (issue #282) (#291)
+- **cr**: clear zima:needs-fix on the success branch (#267) (#277)
+- **skill**: use machine-readable reviewer output schema (#274) (#275)
+- **cr**: judge commit-metadata rules by merge form, clamp them to advisory (#253) (#268)
+- **observability**: clamp parent/child split percentages in usage line (#247)
+
+### Changes
+- **skill**: 留档目录迁到 ~/.github-issue-driven（#259） (#261)
+- **cr-batch**: document pi dispatch deployment prereqs + pi example agent (#248)
+
+[0.10.0]: https://github.com/zhuxixi/zima-blue-cli/compare/v0.9.0...v0.10.0
+
 ## [0.9.0] - 2026-09-20
 
 ### Features
