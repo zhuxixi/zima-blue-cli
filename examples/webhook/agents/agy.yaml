@@ -1,0 +1,20 @@
+# Example Antigravity CLI (agy) agent for webhook-triggered code review.
+#
+# Defaults to `--mode plan` for read-only safety and omits `--agent` to avoid
+# custom-agent quota multipliers. Prompt text is delivered via stdin pipe to
+# `zima.execution.agy_wrapper`.
+apiVersion: zima.io/v1
+kind: Agent
+metadata:
+  code: agy
+  name: Antigravity CR Agent
+  description: Antigravity CLI (agy) code reviewer in read-only plan mode
+spec:
+  type: agy
+  parameters:
+    model: ""
+    effort: high
+    mode: plan
+    sandbox: false
+    outputFormat: text
+    addDirs: []

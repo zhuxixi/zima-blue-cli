@@ -4,15 +4,16 @@
 
 本目录采用**零复制 + 精准筛选**方式复用仓库中跨宿主通用的核心技能，避免把 Pi 专属的重脚手架（`spec-cross-review`、`plannotator`、`superpowers`、`codemode`）带入 Antigravity 上下文。
 
-## 技能组成（共 4 个）
+## 技能组成（共 5 个）
 
-以下 4 个技能覆盖完整的 6 步研发闭环，其中 3 个直接复用 `pi/` 下的跨宿主单一事实源：
+以下 5 个技能覆盖 6 步研发闭环与无头 PR 批量代码审查，其中 3 个直接复用 `pi/` 下的跨宿主单一事实源：
 
 | 技能 | 来源目录 | 职责 |
 | :--- | :--- | :--- |
 | `github-issue-driven` | `antigravity/skills/github-issue-driven/` | Antigravity 原生 6 步轻量主流程（含 `references/spec-template.md`） |
+| `github-code-review-batch` | `antigravity/skills/github-code-review-batch/` | 无头 / 调度式 GitHub PR 批量 CR（`agy-cr-meta`，经 `run_cr_script.py` 复用 `pi/` 共享脚本） |
 | `issue-research` | `pi/issue-research/`（跨宿主复用） | 步 2：JFox KB + git + 过往 issue/PR 调研与留痕 |
-| `zima-pr-monitor` | `pi/zima-pr-monitor/`（跨宿主复用） | 步 5（可选）：监听 Zima CR，Antigravity 下走后台 `run_command` 异步唤醒 |
+| `zima-pr-monitor` | `pi/zima-pr-monitor/`（跨宿主复用） | 步 5（可选）：监听 Zima CR（支持 `pi-cr-meta` / `cc-cr-meta` / `agy-cr-meta`），Antigravity 下走后台 `run_command` 异步唤醒 |
 | `session-finalize` | `pi/session-finalize/`（跨宿主复用） | 步 6：解析 Antigravity `transcript.jsonl` 回放旅程 + JFox 永久/会话笔记沉淀 |
 
 ## 前置依赖
@@ -48,9 +49,9 @@
 
 ### 为什么用 `include_only` 而不是整目录挂载 `pi/`？
 
-1. **避免同名冲突**：`pi/` 下存在 Pi 专属版 `github-issue-driven`，`include_only` 确保 Antigravity 只加载 `antigravity/skills/github-issue-driven`。
-2. **避免上下文污染**：不加载仅适用于 Pi 的 `spec-cross-review` 与 `github-code-review-batch`。
-3. **单一事实源**：`issue-research`、`zima-pr-monitor`、`session-finalize` 只有一份实现，更新后 Pi 与 Antigravity 同步受益。
+1. **避免同名冲突**：`pi/` 下存在 Pi 专属版 `github-issue-driven` 与 `github-code-review-batch`，`include_only` 确保 Antigravity 只加载 `antigravity/skills/` 下的原生适配版本（整目录挂载 `antigravity/skills` 会自动发现两者）。
+2. **避免上下文污染**：不加载仅适用于 Pi 的 `spec-cross-review` 与 Pi 版 `github-code-review-batch`。
+3. **单一事实源与共存策略**：`issue-research`、`zima-pr-monitor`、`session-finalize` 保持单一源码共用；`github-code-review-batch` 的 10 个确定性 Python 脚本以 `pi/github-code-review-batch/scripts/` 为单一事实源，Antigravity 侧通过 `scripts/run_cr_script.py` 转发并自动注入 `--meta-prefix agy-cr-meta --bot-marker "Generated with Antigravity"`，与 Pi 版（`pi-cr-meta`）和 Claude Code 版（`cc-cr-meta`）评论严格隔离、互不干扰。
 
 ## 与 Pi 版的核心差异
 

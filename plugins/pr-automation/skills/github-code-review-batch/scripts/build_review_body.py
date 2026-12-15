@@ -23,10 +23,34 @@ Output (stdout): full review body (HTML metadata + Markdown).
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import sys
 
 from issue_policy import count_issues, is_active_issue, normalize_issue
+
+DEFAULT_META_PREFIX = "cc-cr-meta"
+DEFAULT_BOT_MARKER = "Generated with Claude Code"
+META_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def validate_meta_prefix(prefix: str) -> str:
+    """Validate an HTML metadata prefix token (fail-closed)."""
+    if not isinstance(prefix, str) or not META_PREFIX_RE.match(prefix):
+        raise ValueError(
+            f"invalid meta prefix {prefix!r}; expected lowercase alphanumeric/hyphen token"
+        )
+    return prefix
+
+
+def validate_bot_marker(marker: str) -> str:
+    """Validate a single-line bot signature marker (fail-closed)."""
+    if not isinstance(marker, str) or not marker.strip() or _CTRL_CHAR_RE.search(marker):
+        raise ValueError(f"invalid bot marker {marker!r}; must be non-empty single-line text")
+    return marker
+
 
 reconfigure = getattr(sys.stdout, "reconfigure", None)
 if reconfigure is not None:
@@ -132,7 +156,8 @@ def _metadata_collections(d: dict) -> tuple[list[dict], list[dict]]:
     return current, new
 
 
-def build_metadata(d: dict) -> str:
+def build_metadata(d: dict, meta_prefix: str = DEFAULT_META_PREFIX) -> str:
+    validate_meta_prefix(meta_prefix)
     keys = [
         "round",
         "pr_number",
@@ -171,7 +196,7 @@ def build_metadata(d: dict) -> str:
     }
     for key, value in derived_counts.items():
         payload[key] = d.get(key, value)
-    return f"<!-- cc-cr-meta\n{json.dumps(payload, ensure_ascii=False)}\n-->"
+    return f"<!-- {meta_prefix}\n{json.dumps(payload, ensure_ascii=False)}\n-->"
 
 
 def _render_issue(item: dict, d: dict, number: int) -> list[str]:
@@ -318,20 +343,45 @@ def render_round_n(d: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
-def render_body(d: dict) -> str:
-    metadata = build_metadata(d)
+def render_body(
+    d: dict,
+    meta_prefix: str = DEFAULT_META_PREFIX,
+    bot_marker: str = DEFAULT_BOT_MARKER,
+) -> str:
+    validate_meta_prefix(meta_prefix)
+    validate_bot_marker(bot_marker)
+    metadata = build_metadata(d, meta_prefix=meta_prefix)
     body = render_round_1(d) if d["round"] == 1 else render_round_n(d)
-    return f"{metadata}\n\n{body}\n\n🤖 Generated with Claude Code\n"
+    return f"{metadata}\n\n{body}\n\n🤖 {bot_marker}\n"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--meta-prefix",
+        default=DEFAULT_META_PREFIX,
+        help=f"HTML metadata comment prefix (default: {DEFAULT_META_PREFIX})",
+    )
+    parser.add_argument(
+        "--bot-marker",
+        default=DEFAULT_BOT_MARKER,
+        help=f"Bot signature marker appended to review body (default: {DEFAULT_BOT_MARKER})",
+    )
+    args = parser.parse_args(argv)
+    try:
+        meta_prefix = validate_meta_prefix(args.meta_prefix)
+        bot_marker = validate_bot_marker(args.bot_marker)
+    except ValueError as exc:
+        print(f"build_review_body: {exc}", file=sys.stderr)
+        return 2
+
     raw = sys.stdin.read()
     try:
         d = json.loads(raw)
     except json.JSONDecodeError as exc:
         print(f"build_review_body: invalid JSON on stdin: {exc}", file=sys.stderr)
         return 2
-    sys.stdout.write(render_body(d))
+    sys.stdout.write(render_body(d, meta_prefix=meta_prefix, bot_marker=bot_marker))
     return 0
 
 

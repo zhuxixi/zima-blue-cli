@@ -11,8 +11,8 @@ has been posted), so "no running executions left" means "this CR round is
 done".
 
 **Remote mode** (``wait-cr.py --pr owner/repo#N``) polls the pull request
-with ``gh`` and returns once a review carrying ``pi-cr-meta`` / ``cc-cr-meta``
-appears for the current head commit.  This is the mode for a trigger host
+with ``gh`` and returns once a review carrying ``pi-cr-meta`` / ``cc-cr-meta`` /
+``agy-cr-meta`` appears for the current head commit.  This is the mode for a trigger host
 that has no zima runtime (the CR runs on another machine), where local state
 files can never show the round.
 
@@ -57,8 +57,9 @@ DEFAULT_SINCE_MINUTES = 10
 META_MARKERS = {
     "pi": re.compile(r"<!--\s*pi-cr-meta"),
     "cc": re.compile(r"<!--\s*cc-cr-meta"),
+    "agy": re.compile(r"<!--\s*agy-cr-meta"),
 }
-META_JSON_RE = re.compile(r"<!--\s*(?:pi|cc)-cr-meta\s+(\{.*?\})\s*-->", re.DOTALL)
+META_JSON_RE = re.compile(r"<!--\s*(?:pi|cc|agy)-cr-meta\s+(\{.*?\})\s*-->", re.DOTALL)
 REVIEW_JSON_FIELDS = "reviews,headRefOid,state"
 GH_START_ATTEMPTS = 3
 GH_TIMEOUT = 120
@@ -98,7 +99,7 @@ def parse_pr_ref(text: str) -> tuple[str, str, int]:
 
 
 def meta_marker(body: str) -> str | None:
-    """Return ``"pi"`` / ``"cc"`` when the body carries a CR metadata block.
+    """Return ``"pi"`` / ``"cc"`` / ``"agy"`` when the body carries a CR metadata block.
 
     Requires the HTML-comment opener so prose that merely mentions the marker
     does not count; ``kimi-cr-meta`` is retired and never matches.

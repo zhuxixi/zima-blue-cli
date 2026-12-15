@@ -60,4 +60,16 @@ Rules:
 
 Every repo's GitHub-side Settings > Webhooks points to the same `https://smee.io/YOUR_SHARED_CHANNEL`, using the same secret.
 
+## Antigravity CLI (`agy`) CR Example
+
+`agents/agy.yaml`, `workflows/cr-agy.yaml`, and `pjobs/agy-cr.yaml` demonstrate running Zima CR with Google Antigravity CLI (`type: agy`) in read-only `--mode plan`:
+
+1. Mount `antigravity/skills` in `~/.gemini/config/skills.json` (see [antigravity/README.md](../../antigravity/README.md)) so `agy -p` discovers `github-code-review-batch`.
+2. Point `spec.execution.workDir` in `agy-cr.yaml` to the target repository checkout (inside your `agy` `trustedWorkspaces`), and ensure `gh auth status` succeeds.
+3. Smoke-run a single PR manually before wiring it into `webhook-server`:
+
+```bash
+zima pjob run agy-cr --set-var=repo=owner/repo --set-var=pr_number=123 --set-var=head_sha=<40-char-sha>
+```
+
 See also: [configuration guide](../../docs/guides/configuration.md) and the main [README](../../README.md).

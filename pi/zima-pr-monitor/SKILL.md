@@ -1,13 +1,13 @@
 ---
 name: zima-pr-monitor
-description: Use when monitoring a PR under Zima Blue code review — after creating a PR and adding zima:needs-review, when polling or babysitting CR results, parsing cc-cr-meta/pi-cr-meta review bodies, or deciding if a PR has converged and is mergeable.
+description: Use when monitoring a PR under Zima Blue code review — after creating a PR and adding zima:needs-review, when polling or babysitting CR results, parsing cc-cr-meta/pi-cr-meta/agy-cr-meta review bodies, or deciding if a PR has converged and is mergeable.
 ---
 
 # Zima PR Monitor
 
 盯一个走 Zima CR 的 PR，直到收敛 + CI 全绿 → 合并。是 github-issue-driven 流程的步 8-9。
 
-> 体系沿革：曾为 cc + kimi 双 bot 交叉验证，kimi 因调用成本过高已移除（单 bot 化）；现主力切换中——cc 版（`cc-cr-meta`）与 pi 版（`pi-cr-meta`，github-code-review-batch 已 pi 适配）共存，同一 PR 由哪个 bot 审，看 review meta 前缀。
+> 体系沿革：曾为 cc + kimi 双 bot 交叉验证，kimi 因调用成本过高已移除（单 bot 化）；现支持 cc 版（`cc-cr-meta`）、pi 版（`pi-cr-meta`）与 Antigravity 版（`agy-cr-meta`）共存，同一 PR 由哪个 bot 审，看 review meta 前缀。
 
 ## 触发与机制
 
@@ -19,7 +19,7 @@ gh pr edit <N> --add-label zima:needs-review   # webhook 扫到 → 触发该仓
 ```
 
 - webhook 事件驱动触发（smee → webhook-server → PJob），是当前唯一实际运行的路径；Zima daemon ~45min 轮询仅为历史兜底设计（未必启用）。
-- 同账号发 review，区分靠 body 的 HTML meta：`<!-- cc-cr-meta {...} -->`（cc 版） / `<!-- pi-cr-meta {...} -->`（pi 版，主力），字段含 `round` / `new_count` / `resolved_count` / `issues[]`（每条 status: resolved/acknowledged/open）。新 pi metadata 还含每条 finding 的 boolean `blocking`，以及 `blocking_open_count` / `blocking_new_count` / advisory counts；`new_count` / `total_issues` 仍是包含 advisory 的事实计数。历史 kimi 版评论（`kimi-cr-meta`）直接忽略；**kimi 未出现 = 正常态，不是未收敛信号**。
+- 同账号发 review，区分靠 body 的 HTML meta：`<!-- cc-cr-meta {...} -->`（cc 版） / `<!-- pi-cr-meta {...} -->`（pi 版） / `<!-- agy-cr-meta {...} -->`（Antigravity 版），字段含 `round` / `new_count` / `resolved_count` / `issues[]`（每条 status: resolved/acknowledged/open）。新 pi/agy metadata 还含每条 finding 的 boolean `blocking`，以及 `blocking_open_count` / `blocking_new_count` / advisory counts；`new_count` / `total_issues` 仍是包含 advisory 的事实计数。历史 kimi 版评论（`kimi-cr-meta`）直接忽略；**kimi 未出现 = 正常态，不是未收敛信号**。
 
 ## 等待节律（webhook 锚定 + 按宿主等待）
 
@@ -60,7 +60,7 @@ python3 <skill-dir>/scripts/wait-cr.py <pjob-code> --since-minutes 10
 python3 <skill-dir>/scripts/wait-cr.py --pr 'owner/repo#N' --since-minutes 10
 ```
 
-- 收敛信号：目标 head 上出现带 `pi-cr-meta` / `cc-cr-meta` 的 review（`reviews[].commit.oid == headRefOid`），且 `submittedAt` 不早于「等待开始 − `--since-minutes`」。`kimi-cr-meta` 不计（已废弃）。
+- 收敛信号：目标 head 上出现带 `pi-cr-meta` / `cc-cr-meta` / `agy-cr-meta` 的 review（`reviews[].commit.oid == headRefOid`），且 `submittedAt` 不早于「等待开始 − `--since-minutes`」。`kimi-cr-meta` 不计（已废弃）。
 - 本机没有 zima runtime，因此**没有** spawn 确认、也没有执行状态可见性：等不到时它只能说「超时」，说不了「卡在哪」。确诊仍需去执行机查 `zima pjob ps` / 日志。
 - CR 在等待开始前就已结束、且距今超过 `--since-minutes` 时，helper 会把它当旧轮次并等到超时（exit 1）：这时直接 `gh pr view <N> --json reviews` 读结果，或调大 `--since-minutes` 重跑。
 - 同一 head 上重打标签（没有 push）时，上一轮的 review 可能仍在窗口内，helper 会立刻返回 0：看 summary 行的 `round=` 是否前进，没前进说明新流还没出结果，别把它当本轮结论。
@@ -86,7 +86,7 @@ python3 <skill-dir>/scripts/wait-cr.py --pr 'owner/repo#N' --since-minutes 10
 
 ### 等完之后
 
-接「每轮」决策树：本地模式先读 helper 输出的 status/returncode 与 log_tail（含 `<zima-review>` verdict 尾部；stdout_preview 只是输出头部，不含 verdict）；`--pr` 模式读 helper 打印的 summary 行（review id / head / round / blocking counts）。两模式最终都以 `gh pr view <N> --json reviews` 读 pi-cr-meta 为准。
+接「每轮」决策树：本地模式先读 helper 输出的 status/returncode 与 log_tail（含 `<zima-review>` verdict 尾部；stdout_preview 只是输出头部，不含 verdict）；`--pr` 模式读 helper 打印的 summary 行（review id / head / round / blocking counts）。两模式最终都以 `gh pr view <N> --json reviews` 读对应 bot 的 review meta（`pi-cr-meta` / `cc-cr-meta` / `agy-cr-meta`）为准。
 
 ## 每轮
 
@@ -102,7 +102,7 @@ gh pr view <N> --json state,labels,statusCheckRollup,reviews
 
 ## ⚠️ 收敛判定（最易踩坑）
 
-**`blocking_new_count == 0` 仍不单独等于可合并！** 它只计本轮新发现的 blocking findings，不带历史 carried open。真正可合并 = 该 PR 的 CR bot（cc 或 pi，看 meta 前缀）最新 round 同时满足：
+**`blocking_new_count == 0` 仍不单独等于可合并！** 它只计本轮新发现的 blocking findings，不带历史 carried open。真正可合并 = 该 PR 的 CR bot（cc、pi 或 agy，看 meta 前缀）最新 round 同时满足：
 
 - `blocking_new_count == 0`，**且**
 - **无 carried actionable open finding**：逐条检查 `issues[]`，不存在未 acknowledged/wontfix、`status: open` 且 effective `blocking=true` 的 finding。
@@ -117,7 +117,7 @@ Effective blocking fallback 必须统一：finding 的 `blocking` 是 JSON boole
 
 判定与合并纪律：
 
-- **识别多流**：同 head 的 `pi-cr-meta` review 超过一条即视为多流嫌疑——单条流对同一 head 不会发多条 review（batch skill Step 0 同 SHA 直接 `NO_NEW_COMMITS`、不发评论），「超过一条」本身就是充分判据。round 相同为确证；round 不同（流间 round 计数错位）仍需逐条核对 meta 并按「所有流收敛」规则判定，不要因此排除多流。按 `(head_sha, submittedAt)` 排序；最新一条不代表全部。
+- **识别多流**：同 head 的同一 bot review（`pi-cr-meta` / `cc-cr-meta` / `agy-cr-meta`）超过一条即视为多流嫌疑——单条流对同一 head 不会发多条 review（batch skill Step 0 同 SHA 直接 `NO_NEW_COMMITS`、不发评论），「超过一条」本身就是充分判据。round 相同为确证；round 不同（流间 round 计数错位）仍需逐条核对 meta 并按「所有流收敛」规则判定，不要因此排除多流。按 `(head_sha, submittedAt)` 排序；最新一条不代表全部。
 - **收敛要求所有流**：每条活跃流对当前 head 的 review 都满足 `blocking_new_count == 0` 且无 actionable open blocking finding 才算收敛；每条流都使用上节的 legacy severity fallback。Open advisory findings 不阻塞。**活跃流** = 对当前 head 已发布 review 的流 + 距最后触发 <15min 时可能仍在跑的流。
 - **合并前 in-flight 检查（必做）**：① 本地模式专属：`zima pjob ps` 确认无该仓库的 running CR job；`--pr` 模式没有这个可见性，只能靠 ② 的触发时钟推断；② 距最后一次触发（打标签或手动 run）不足 ~15min 时，未出 review 的流可能还在跑——等它出结果再判。**取触发时间**：标签触发用 `gh api repos/{owner}/{repo}/issues/{n}/timeline --paginate --jq '[.[] | select(.event=="labeled" and .label.name=="zima:needs-review")] | last | .label.name + " " + .created_at'` 查最近一次 `zima:needs-review` 打标时间（必须 `--paginate` 翻全部分页——默认只返回最旧 30 条，事件多的 PR 上最近打标会被截断；必须过滤 label 名，否则会混入 needs-fix 等其他打标事件）；手动 run 以自己执行 `zima pjob run` 的时刻为准。
 - **触发纪律**：一次修复循环只用一条流——要么纯标签驱动（等 webhook），要么接受"打标签即触发 webhook 流"的事实：手动 run 前打了标签就必须**等两条流都出 review**。不要假设"只看到一条 review"= 只有一条流。（根治需调度器去重，见 zima-blue-cli #181）

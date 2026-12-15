@@ -27,6 +27,7 @@
 
 ### Features
 
+- **skill**: 新增 Antigravity 版 `github-code-review-batch` 技能（`antigravity/skills/github-code-review-batch/`，使用 `<!-- agy-cr-meta -->` 独立前缀与单会话默认形态），通过薄分发器 `run_cr_script.py` 与参数化共享脚本零复制复用 `pi/` 全部 10 个确定性 CR 脚本，同步扩展 `zima-pr-monitor` / `wait-cr.py` 识别 `agy-cr-meta`，并补齐 `examples/webhook/` 的 `agy` CR 示例配置（issue #301）
 - **skill**: 新增 Antigravity 6 步轻量 GitHub issue-driven 闭环（`antigravity/skills/github-issue-driven/`、
   统一可读性模板 `references/spec-template.md` 与 `include_only` 零复制挂载方案），升级
   `session_journey.py` 原生解析 Antigravity `transcript.jsonl`，并补强 `session-finalize` 与
