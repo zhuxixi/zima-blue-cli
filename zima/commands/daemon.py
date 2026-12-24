@@ -11,44 +11,9 @@ import typer
 from rich.console import Console
 
 from zima.config.manager import ConfigManager
+from zima.execution.history import _is_pid_alive
 from zima.models.schedule import ScheduleConfig
 from zima.utils import get_zima_home
-
-
-def _is_process_alive(pid: int) -> bool:
-    """Check if a process with the given PID is alive.
-
-    Uses PROCESS_QUERY_LIMITED_INFORMATION on Windows (more reliable
-    than PROCESS_TERMINATE for cross-privilege checks) and os.kill
-    with signal 0 on Unix.
-
-    Args:
-        pid: Process ID to check.
-
-    Returns:
-        True if the process is alive, False otherwise.
-    """
-    try:
-        if sys.platform == "win32":
-            import ctypes
-
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
-                kernel32.CloseHandle(handle)
-                return True
-            return False
-        else:
-            import os
-
-            os.kill(pid, 0)
-            return True
-    except PermissionError:
-        # Process exists but we lack permission to signal it
-        return True
-    except (ProcessLookupError, OSError):
-        return False
-
 
 app = typer.Typer(name="daemon", help="Daemon management commands")
 console = Console(legacy_windows=False, force_terminal=True)
@@ -66,7 +31,7 @@ def start(
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
             # Check if process is alive
-            if _is_process_alive(pid):
+            if _is_pid_alive(pid):
                 console.print(f"[yellow]⚠[/yellow] Daemon already running (PID {pid})")
                 raise typer.Exit(1)
             # Process not alive — clean up stale PID file
@@ -160,7 +125,7 @@ def stop():
             time.sleep(5)
             # Force kill if still alive
             try:
-                if _is_process_alive(pid):
+                if _is_pid_alive(pid):
                     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False)
             except Exception:
                 pass
@@ -174,7 +139,7 @@ def stop():
                 pass  # Process already dead (stale PID)
             else:
                 time.sleep(3)
-                if _is_process_alive(pid):
+                if _is_pid_alive(pid):
                     # Kill entire process group (daemon + PJob children)
                     # Daemon is started with start_new_session=True, so PGID == PID
                     try:
@@ -209,7 +174,7 @@ def status():
         raise typer.Exit(1)
 
     # Check if alive
-    alive = _is_process_alive(pid)
+    alive = _is_pid_alive(pid)
 
     if not alive:
         pid_file.unlink(missing_ok=True)
