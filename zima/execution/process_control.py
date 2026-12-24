@@ -128,10 +128,12 @@ def _windows_taskkill(pid: int, *, force: bool) -> Optional[int]:
 
 
 def _wait_exit(process: subprocess.Popen, pgid: int, grace: float, child_alive: bool) -> bool:
-    """Wait for the direct child (if alive), then for its group, each with the full grace."""
+    """Wait for the direct child (if alive) and its group within a single ``grace`` budget."""
+    deadline = time.monotonic() + grace
     if child_alive and not _wait(process, grace):
         return False
-    return _wait_group_gone(pgid, grace)
+    remaining = max(0.0, deadline - time.monotonic())
+    return _wait_group_gone(pgid, remaining)
 
 
 def terminate_process(
@@ -157,6 +159,7 @@ def terminate_process(
         signal sufficed, ``"killed"`` if the force kill was needed.
     """
     grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    kill_wait = min(grace, TERMINATE_GRACE_SECONDS)
     pid = process.pid
 
     if sys.platform == "win32":
@@ -190,7 +193,7 @@ def terminate_process(
                 process.kill()
             except OSError:
                 pass
-        _wait(process, grace)
+        _wait(process, kill_wait)
         return OUTCOME_KILLED
 
     # POSIX: resolve the group target BEFORE reaping the direct child. poll()
@@ -209,7 +212,7 @@ def terminate_process(
         if _wait_exit(process, value, grace, child_alive):
             return OUTCOME_TERMINATED
         _signal(target, signal.SIGKILL)
-        _wait_exit(process, value, grace, child_alive)
+        _wait_exit(process, value, kill_wait, child_alive)
         return OUTCOME_KILLED
 
     if not child_alive:
@@ -220,5 +223,5 @@ def terminate_process(
     elif process.poll() is not None:
         return OUTCOME_EXITED
     _signal(target, signal.SIGKILL)
-    _wait(process, grace)
+    _wait(process, kill_wait)
     return OUTCOME_KILLED

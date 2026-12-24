@@ -198,9 +198,62 @@ class TestStageTransitions:
         assert state["finished_at"] == "2026-04-16T00:05:00+00:00"
         assert state["duration_seconds"] == 12.5
         assert list((tmp_path / "history").glob("*.jsonl")) == []
-        # Pre-termination attempt must still be logged in daemon.log.
+        # Pre-termination neutral trace must still be logged in daemon.log.
         log_text = (tmp_path / "daemon.log").read_text(encoding="utf-8")
-        assert "Stopping PJob p1" in log_text
+        assert "Reaping PJob p1" in log_text
+
+    def test_kill_pjob_normalizes_cooperative_sigterm_failed_to_cancelled(
+        self, tmp_path, monkeypatch
+    ):
+        """An active PJob whose SIGTERM handler writes status='failed' (rc=-15) during
+        shutdown must still be normalized to 'cancelled' and recorded as 'terminated'."""
+        monkeypatch.setenv("ZIMA_HOME", str(tmp_path))
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+        sched.current_cycle = 6
+        sched.current_stage = "work"
+
+        history = ExecutionHistory()
+        history.write_runtime_state(
+            "p1",
+            "exec-coop",
+            {
+                "execution_id": "exec-coop",
+                "pjob_code": "p1",
+                "status": "running",
+                "started_at": "2026-04-16T00:00:00+00:00",
+            },
+        )
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 9004
+        sched.active_pjobs["p1"] = mock_proc
+        sched._execution_ids["p1"] = "exec-coop"
+
+        def fake_terminate(proc, **kwargs):
+            # Simulate background_runner's SIGTERM handler -> executor.cancel()
+            # writing status='failed', returncode=-15 before exiting.
+            history.update_runtime_state("p1", "exec-coop", status="failed", returncode=-15)
+            return OUTCOME_TERMINATED
+
+        with patch(
+            "zima.core.daemon_scheduler.terminate_process",
+            side_effect=fake_terminate,
+        ):
+            sched._kill_all_pjobs("rest")
+
+        state = history.get_runtime_state("p1", "exec-coop")
+        assert state["status"] == "cancelled"
+        assert state["finished_at"] is not None
+        jsonl_files = list((tmp_path / "history").glob("*.jsonl"))
+        assert len(jsonl_files) == 1
+        lines = jsonl_files[0].read_text(encoding="utf-8").strip().split("\n")
+        assert len(lines) == 1
+        record = json.loads(lines[0])
+        assert record["pjobCode"] == "p1"
+        assert record["status"] == "terminated"
+        log_text = (tmp_path / "daemon.log").read_text(encoding="utf-8")
+        assert "Killed PJob p1" in log_text
 
     def test_start_pjob_launch_failed(self, tmp_path, monkeypatch):
         cfg = ScheduleConfig.create(code="daily", name="Daily")

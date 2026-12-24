@@ -17,9 +17,11 @@ from zima.models.schedule import ScheduleConfig
 from zima.utils import get_zima_home
 
 #: Grace period between graceful termination signal and force kill for PJobs.
-#: Aligned with ``process_control.TERMINATE_GRACE_SECONDS`` so stage transitions
-#: and ``zima daemon stop`` do not stall serially behind a 30s timeout per PJob.
-PJOB_KILL_GRACE_SECONDS: float = 5.0
+#: Must exceed background_runner's inner agent termination budget (SIGTERM +
+#: SIGKILL waits via ``process_control.TERMINATE_GRACE_SECONDS``, ~10s worst
+#: case) plus ``postExec`` headroom so cooperative runners can finish cleanup
+#: before the daemon escalates to SIGKILL.
+PJOB_KILL_GRACE_SECONDS: float = 20.0
 
 
 class DaemonScheduler:
@@ -233,9 +235,20 @@ class DaemonScheduler:
 
     def _kill_pjob(self, code: str, proc: subprocess.Popen, stage_name: str) -> None:
         """Kill a single PJob process group and update its history state."""
-        # Log before signalling so daemon.log retains a trace even if the daemon
-        # itself is force-killed mid-shutdown.
-        self._log(f"Stopping PJob {code} (PID {proc.pid}) at stage transition '{stage_name}'")
+        # Snapshot runtime state BEFORE signalling so we can distinguish a PJob
+        # that had already finished prior to this stage transition (do not
+        # clobber its terminal status) from an active PJob whose cooperative
+        # SIGTERM handler writes status='failed' while shutting down (must be
+        # normalized to 'cancelled' with a 'terminated' audit record).
+        eid = self._execution_ids.pop(code, None)
+        history = ExecutionHistory() if eid else None
+        before_state = history.get_runtime_state(code, eid) if (history and eid) else None
+        before_status = before_state.get("status") if before_state else None
+
+        # Log before signalling using neutral phrasing so daemon.log retains a
+        # trace if the daemon is force-killed mid-transition without falsely
+        # claiming an already-exited PJob was killed.
+        self._log(f"Reaping PJob {code} (PID {proc.pid}) at stage transition '{stage_name}'")
 
         # Do not call proc.poll() before terminate_process(): on POSIX, poll()
         # reaps an exited direct child and causes os.getpgid(pid) to lose its
@@ -258,23 +271,21 @@ class DaemonScheduler:
             log_fh.close()
 
         if outcome == OUTCOME_EXITED:
-            self._execution_ids.pop(code, None)
+            self._log(
+                f"PJob {code} (PID {proc.pid}) had already exited before stage transition "
+                f"'{stage_name}'"
+            )
             return
 
-        # Terminal-state guard: if background_runner already exited and wrote a
-        # terminal status (e.g. success/failed) while leftover same-pgid members
-        # were cleaned up above, do not clobber the finished execution state.
-        eid = self._execution_ids.pop(code, None)
-        if eid:
-            history = ExecutionHistory()
-            state = history.get_runtime_state(code, eid)
-            if state is not None and state.get("status") != "running":
-                self._log(
-                    f"Cleaned up leftover process group for already-finished PJob "
-                    f"{code} (PID {proc.pid}, status={state.get('status')}, outcome={outcome})"
-                )
-                return
+        if before_status is not None and before_status != "running":
+            self._log(
+                f"Cleaned up leftover process group for already-finished PJob "
+                f"{code} (PID {proc.pid}, status={before_status}, outcome={outcome})"
+            )
+            return
 
+        if history and eid:
+            state = history.get_runtime_state(code, eid) or before_state
             finished_at = datetime.now(timezone.utc).astimezone().isoformat()
             try:
                 if state and state.get("started_at"):

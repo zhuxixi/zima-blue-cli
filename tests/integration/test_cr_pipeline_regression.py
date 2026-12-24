@@ -506,7 +506,9 @@ def _force_cleanup_pid(pid: int | None) -> None:
 
 
 class TestDaemonSchedulerProcessTreeRegression:
-    """Verify DaemonScheduler._kill_pjob kills the entire process tree (no orphan grandchildren)."""
+    """Verify DaemonScheduler._kill_pjob cleans up same-pgid descendants (e.g.
+    background shell hooks); agent subprocesses spawned in their own session
+    rely on background_runner's SIGTERM handler."""
 
     def _spawn_session_process(self, script: Path) -> subprocess.Popen:
         kwargs: dict = {
@@ -619,6 +621,70 @@ class TestDaemonSchedulerProcessTreeRegression:
             sched._kill_all_pjobs("rest")
 
             _wait_dead(grandchild_pid)
+        finally:
+            _force_cleanup_pid(grandchild_pid)
+            _force_cleanup_pid(proc.pid)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="SIG_IGN / custom SIGTERM handler escalation is POSIX-only",
+    )
+    def test_kill_pjob_escalates_sigkill_when_runner_ignores_sigterm(
+        self, isolated_zima_home, tmp_path, monkeypatch
+    ):
+        """When a child traps SIGTERM past PJOB_KILL_GRACE_SECONDS, SIGKILL cleans the
+        entire pgid and records cancelled state + terminated JSONL history."""
+        monkeypatch.setattr(daemon_scheduler, "PJOB_KILL_GRACE_SECONDS", 0.3)
+        grandchild_pid_file = tmp_path / "stubborn_gc.pid"
+        parent_script = tmp_path / "stubborn_parent.py"
+        parent_script.write_text(
+            "import signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "gc = subprocess.Popen([\n"
+            "    sys.executable, '-c',\n"
+            "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)',\n"
+            "])\n"
+            f"Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+            "time.sleep(300)\n",
+            encoding="utf-8",
+        )
+
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path / "daemon")
+        sched.current_cycle = 2
+        sched.current_stage = "work"
+
+        history = ExecutionHistory()
+        history.write_runtime_state(
+            "stubborn-pjob",
+            "exec-stubborn",
+            {
+                "execution_id": "exec-stubborn",
+                "pjob_code": "stubborn-pjob",
+                "status": "running",
+                "started_at": "2026-04-16T00:00:00+00:00",
+            },
+        )
+
+        proc = self._spawn_session_process(parent_script)
+        grandchild_pid: int | None = None
+        try:
+            grandchild_pid = _wait_for_pid_file(grandchild_pid_file)
+            sched.active_pjobs["stubborn-pjob"] = proc
+            sched._execution_ids["stubborn-pjob"] = "exec-stubborn"
+            sched._kill_all_pjobs("rest")
+
+            _wait_dead(proc.pid)
+            _wait_dead(grandchild_pid)
+
+            state = history.get_runtime_state("stubborn-pjob", "exec-stubborn")
+            assert state["status"] == "cancelled"
+            jsonl_files = list((tmp_path / "daemon" / "history").glob("*.jsonl"))
+            assert len(jsonl_files) == 1
+            record = json.loads(jsonl_files[0].read_text(encoding="utf-8").strip())
+            assert record["pjobCode"] == "stubborn-pjob"
+            assert record["status"] == "terminated"
         finally:
             _force_cleanup_pid(grandchild_pid)
             _force_cleanup_pid(proc.pid)

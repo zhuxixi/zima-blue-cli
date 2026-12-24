@@ -173,6 +173,21 @@ def test_wait_group_gone_times_out(posix):
     assert _wait_group_gone(PGID, timeout=0.0) is False
 
 
+def test_wait_exit_shares_single_grace_budget(posix):
+    """_wait_exit passes remaining deadline budget to _wait_group_gone, not a second full grace."""
+    ticks = iter([100.0, 104.0])  # child wait consumed 4.0s of a 10.0s grace
+    posix.setattr(process_control.time, "monotonic", lambda: next(ticks), raising=False)
+    seen_group_timeouts: list[float] = []
+    posix.setattr(
+        process_control,
+        "_wait_group_gone",
+        lambda pgid, timeout: (seen_group_timeouts.append(timeout), True)[1],
+    )
+    proc = FakeProcess(alive=False)
+    assert process_control._wait_exit(proc, PGID, grace=10.0, child_alive=True) is True
+    assert seen_group_timeouts == [6.0]
+
+
 def test_signal_returns_false_when_target_is_gone(posix):
     posix.setattr(os, "kill", _raising(ProcessLookupError(PID)), raising=False)
     assert _signal(("pid", PID), signal.SIGTERM) is False
@@ -363,8 +378,9 @@ def test_windows_tree_taskkill_rejected_escalates_without_grace_wait(monkeypatch
         ["taskkill", "/T", "/PID", str(PID)],
         ["taskkill", "/F", "/T", "/PID", str(PID)],
     ]
-    # Only one wait (after /F), NOT a futile 30s wait after the rejected graceful call.
-    assert proc.calls == [("wait", 30.0)]
+    # Only one wait (capped at TERMINATE_GRACE_SECONDS after /F), NOT a futile
+    # 30s wait after the rejected graceful call.
+    assert proc.calls == [("wait", process_control.TERMINATE_GRACE_SECONDS)]
 
 
 def test_windows_tree_false_uses_terminate_then_kill(win32):
