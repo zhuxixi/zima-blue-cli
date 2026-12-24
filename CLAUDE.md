@@ -175,6 +175,7 @@ Customizable via `ZIMA_HOME` env var.
 - **`examples/auto-merge/auto-merge-guarded.py`** (standalone example, see Project Overview) has tests under `tests/unit/` (`test_auto_merge_guarded.py`, loads the hyphen-named script via importlib) run by the main pytest suite/CI — run them when editing the script
 - **`tests/integration/test_examples_validate.py`** (#235) validates the `examples/webhook` and `examples/sdd` packs in CI: every YAML installed into an isolated ZIMA_HOME and parsed through the domain models, plus strict render (StrictUndefined + sentinel values) of every example PJob template; per-pack entity counts are pinned in the test's `SCENES` dict — changing a pack's composition means updating it
 - **`scripts/generate_cli_docs.py`** (#234) has tests under `tests/unit/test_generate_cli_docs.py` + `tests/integration/test_generate_cli_docs_smoke.py` (real-app smoke) — run them when editing the generator
+- **`tests/integration/test_cr_pipeline_regression.py`** (#310/#323) — CR pipeline regression suite locking current contracts ahead of cross-platform runtime work (#311-#314): live webhook HTTP server (HMAC verify, label/draft/state filtering, multi-repo routing isolation, 60s dedup), smee→webhook round-trip (rawBody HMAC vs local re-sign), webhook-injected vars → PJobExecutor → pinned-PR preExec verify → postExec label transition, and DaemonScheduler process-tree termination with real child+grandchild processes — run it when editing `zima/webhook/`, executor preExec/postExec flow, `daemon_scheduler._kill_pjob`, or `process_control`
 - **`tests/integration/`** — CLI command tests using Typer's `CliRunner`, subprocess integration tests
 - **`tests/conftest.py`** — Fixtures: `isolated_zima_home` (temp ZIMA_HOME), `config_manager`, `cli_runner`, `unique_code`
 - **`tests/base.py`** — `TestIsolator` base class with `setup_isolation` autouse fixture
@@ -233,6 +234,7 @@ PR 评论有三个独立 API，不同 CR 工具用不同 API 提交，获取完�
 - Windows taskkill: 加 `/T` 杀整个进程树（PJob 子进程不会随 daemon 一起死）
 - 新增运行时路径必须用 `get_zima_home()` 而非 `Path.home() / ".zima"`（ZIMA_HOME env var）
 - Agent subprocesses are started with `start_new_session=True` (own process group). Terminate them only through `zima.execution.process_control.terminate_process` (POSIX `killpg` / Windows `taskkill /T`); never hand-write terminate→wait→kill. Check liveness only via `history._is_pid_alive` (never `os.kill(pid, 0)` — on Windows it kills the target).
+- Daemon 阶段切换杀 PJob 也统一走 `terminate_process`（#323，`PJOB_KILL_GRACE_SECONDS=20s`，需大于 background_runner 内层 agent 终止预算 + postExec 余量）：`_kill_pjob` 发信号前先快照 runtime state（已终态的 PJob 状态不可被改写成 cancelled），且不能先 `proc.poll()`（POSIX 上 reap 掉直接子进程会让 `os.getpgid` 丢目标，同 pgid 孙进程逃逸）；`commands/daemon.py` 的本地 `_is_process_alive` 已删，全仓 liveness 只用 `history._is_pid_alive`
 
 ### Execution Dedup（同 PR 重复审查防护）
 
