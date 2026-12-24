@@ -76,7 +76,7 @@ class TestDaemonStatusErrors(TestIsolator):
         assert result.exit_code == 0
         assert not pid_file.exists()
 
-    @patch("zima.commands.daemon._is_process_alive", return_value=True)
+    @patch("zima.commands.daemon._is_pid_alive", return_value=True)
     def test_status_corrupted_state_json(self, mock_alive):
         """Status should handle corrupted state.json gracefully."""
         daemon_dir = self.temp_dir / "daemon"

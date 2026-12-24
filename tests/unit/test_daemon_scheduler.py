@@ -3,7 +3,9 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from zima.core.daemon_scheduler import DaemonScheduler
+from zima.core.daemon_scheduler import PJOB_KILL_GRACE_SECONDS, DaemonScheduler
+from zima.execution.history import ExecutionHistory
+from zima.execution.process_control import OUTCOME_EXITED, OUTCOME_KILLED, OUTCOME_TERMINATED
 from zima.models.schedule import ScheduleConfig
 
 
@@ -36,20 +38,33 @@ class TestCycleMath:
 
 
 class TestStageTransitions:
-    def test_kill_all_pjobs_records_timeout(self, tmp_path):
+    def test_kill_all_pjobs_records_timeout(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ZIMA_HOME", str(tmp_path))
         cfg = ScheduleConfig.create(code="daily", name="Daily")
         sched = DaemonScheduler(cfg, tmp_path)
         sched.current_cycle = 5
         sched.current_stage = "work"
 
         mock_proc = MagicMock()
-        mock_proc.poll.return_value = None
+        mock_proc.pid = 4321
+        mock_log = MagicMock()
         sched.active_pjobs["p1"] = mock_proc
+        sched._pjob_log_handles["p1"] = mock_log
 
-        sched._kill_all_pjobs("rest")
+        with patch(
+            "zima.core.daemon_scheduler.terminate_process",
+            return_value=OUTCOME_TERMINATED,
+        ) as mock_term:
+            sched._kill_all_pjobs("rest")
 
-        mock_proc.terminate.assert_called_once()
-        mock_proc.wait.assert_called_once_with(timeout=30)
+        mock_term.assert_called_once_with(
+            mock_proc,
+            grace_seconds=PJOB_KILL_GRACE_SECONDS,
+            tree=True,
+        )
+        # Must NOT call proc.poll() before terminate_process() (breaks POSIX pgid cleanup)
+        mock_proc.poll.assert_not_called()
+        mock_log.close.assert_called_once()
 
         # Check history file
         history_file = tmp_path / "history"
@@ -60,6 +75,83 @@ class TestStageTransitions:
         record = json.loads(lines[0])
         assert record["pjobCode"] == "p1"
         assert record["status"] == "terminated"
+
+    def test_kill_pjob_already_exited_skips_history_and_closes_log(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ZIMA_HOME", str(tmp_path))
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+        sched.current_cycle = 2
+        sched.current_stage = "work"
+
+        history = ExecutionHistory()
+        history.write_runtime_state(
+            "p1",
+            "exec-done",
+            {"execution_id": "exec-done", "pjob_code": "p1", "status": "success"},
+        )
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 9001
+        mock_log = MagicMock()
+        sched.active_pjobs["p1"] = mock_proc
+        sched._pjob_log_handles["p1"] = mock_log
+        sched._execution_ids["p1"] = "exec-done"
+
+        with patch(
+            "zima.core.daemon_scheduler.terminate_process",
+            return_value=OUTCOME_EXITED,
+        ) as mock_term:
+            sched._kill_all_pjobs("rest")
+
+        mock_term.assert_called_once_with(
+            mock_proc,
+            grace_seconds=PJOB_KILL_GRACE_SECONDS,
+            tree=True,
+        )
+        mock_log.close.assert_called_once()
+        # Already-exited PJob must not be overwritten to cancelled or logged as terminated
+        state = history.get_runtime_state("p1", "exec-done")
+        assert state["status"] == "success"
+        assert list((tmp_path / "history").glob("*.jsonl")) == []
+
+    def test_kill_pjob_force_killed_records_cancelled_state(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ZIMA_HOME", str(tmp_path))
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+        sched.current_cycle = 3
+        sched.current_stage = "work"
+
+        history = ExecutionHistory()
+        history.write_runtime_state(
+            "p1",
+            "exec-kill",
+            {
+                "execution_id": "exec-kill",
+                "pjob_code": "p1",
+                "status": "running",
+                "started_at": "2026-04-16T00:00:00+00:00",
+            },
+        )
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 9002
+        sched.active_pjobs["p1"] = mock_proc
+        sched._execution_ids["p1"] = "exec-kill"
+
+        with patch(
+            "zima.core.daemon_scheduler.terminate_process",
+            return_value=OUTCOME_KILLED,
+        ):
+            sched._kill_all_pjobs("shutdown")
+
+        state = history.get_runtime_state("p1", "exec-kill")
+        assert state["status"] == "cancelled"
+        assert state["finished_at"] is not None
+        jsonl_files = list((tmp_path / "history").glob("*.jsonl"))
+        assert len(jsonl_files) == 1
+        record = json.loads(jsonl_files[0].read_text(encoding="utf-8").strip())
+        assert record["status"] == "terminated"
+        assert record["detail"] == "shutdown"
 
     def test_start_pjob_launch_failed(self, tmp_path, monkeypatch):
         cfg = ScheduleConfig.create(code="daily", name="Daily")

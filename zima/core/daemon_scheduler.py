@@ -12,8 +12,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from zima.execution.history import ExecutionHistory
+from zima.execution.process_control import OUTCOME_EXITED, terminate_process
 from zima.models.schedule import ScheduleConfig
 from zima.utils import get_zima_home
+
+#: Grace period between graceful termination signal and force kill for PJobs.
+PJOB_KILL_GRACE_SECONDS: float = 30.0
 
 
 class DaemonScheduler:
@@ -226,23 +230,32 @@ class DaemonScheduler:
         self._execution_ids.clear()
 
     def _kill_pjob(self, code: str, proc: subprocess.Popen, stage_name: str) -> None:
-        """Kill a single PJob process and update its history state."""
-        if proc.poll() is not None:
-            log_fh = self._pjob_log_handles.pop(code, None)
-            if log_fh:
-                log_fh.close()
-            return
-
-        self._log(f"Killing PJob {code} (PID {proc.pid}) at stage transition '{stage_name}'")
+        """Kill a single PJob process tree and update its history state."""
+        # Do not call proc.poll() before terminate_process(): on POSIX, poll()
+        # reaps an exited direct child and causes os.getpgid(pid) to lose its
+        # process-group target, letting surviving grandchildren escape (#244/#310).
         try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+            outcome = terminate_process(
+                proc,
+                grace_seconds=PJOB_KILL_GRACE_SECONDS,
+                tree=True,
+            )
         except Exception as e:
             self._log(f"Error killing PJob {code}: {e}")
+            outcome = "error"
+
+        log_fh = self._pjob_log_handles.pop(code, None)
+        if log_fh:
+            log_fh.close()
+
+        if outcome == OUTCOME_EXITED:
+            self._execution_ids.pop(code, None)
+            return
+
+        self._log(
+            f"Killed PJob {code} (PID {proc.pid}, outcome={outcome}) "
+            f"at stage transition '{stage_name}'"
+        )
 
         # Update history state file
         eid = self._execution_ids.pop(code, None)
