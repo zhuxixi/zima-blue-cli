@@ -340,6 +340,33 @@ def test_windows_tree_taskkill_force_sequence(win32):
     ]
 
 
+def test_windows_tree_taskkill_rejected_escalates_without_grace_wait(monkeypatch):
+    """When graceful ``taskkill /T`` returns non-zero (e.g. CREATE_NO_WINDOW), escalate immediately."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    proc = FakeProcess(alive=True)
+    calls: list[list[str]] = []
+
+    class _Completed:
+        def __init__(self, rc: int):
+            self.returncode = rc
+
+    def fake_run(argv, capture_output, check, timeout=None):
+        calls.append(list(argv))
+        if "/F" in argv:
+            proc.alive = False
+            return _Completed(0)
+        return _Completed(1)  # refused without /F
+
+    monkeypatch.setattr(process_control.subprocess, "run", fake_run)
+    assert terminate_process(proc, grace_seconds=30.0) == OUTCOME_KILLED
+    assert calls == [
+        ["taskkill", "/T", "/PID", str(PID)],
+        ["taskkill", "/F", "/T", "/PID", str(PID)],
+    ]
+    # Only one wait (after /F), NOT a futile 30s wait after the rejected graceful call.
+    assert proc.calls == [("wait", 30.0)]
+
+
 def test_windows_tree_false_uses_terminate_then_kill(win32):
     proc = FakeProcess(alive=True)
     proc.terminate = lambda: proc.calls.append("terminate")  # does not kill it

@@ -153,6 +153,55 @@ class TestStageTransitions:
         assert record["status"] == "terminated"
         assert record["detail"] == "shutdown"
 
+    def test_kill_pjob_preserves_terminal_state_when_stray_group_cleaned(
+        self, tmp_path, monkeypatch
+    ):
+        """If runner already recorded success/failed, cleaning stray pgid members must not clobber it."""
+        monkeypatch.setenv("ZIMA_HOME", str(tmp_path))
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+        sched.current_cycle = 4
+        sched.current_stage = "work"
+
+        history = ExecutionHistory()
+        history.write_runtime_state(
+            "p1",
+            "exec-ok",
+            {
+                "execution_id": "exec-ok",
+                "pjob_code": "p1",
+                "status": "success",
+                "finished_at": "2026-04-16T00:05:00+00:00",
+                "duration_seconds": 12.5,
+            },
+        )
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 9003
+        sched.active_pjobs["p1"] = mock_proc
+        sched._execution_ids["p1"] = "exec-ok"
+
+        with patch(
+            "zima.core.daemon_scheduler.terminate_process",
+            return_value=OUTCOME_TERMINATED,
+        ) as mock_term:
+            sched._kill_all_pjobs("rest")
+
+        mock_term.assert_called_once_with(
+            mock_proc,
+            grace_seconds=PJOB_KILL_GRACE_SECONDS,
+            tree=True,
+        )
+        # Terminal status and timestamps must remain untouched; no terminated JSONL record.
+        state = history.get_runtime_state("p1", "exec-ok")
+        assert state["status"] == "success"
+        assert state["finished_at"] == "2026-04-16T00:05:00+00:00"
+        assert state["duration_seconds"] == 12.5
+        assert list((tmp_path / "history").glob("*.jsonl")) == []
+        # Pre-termination attempt must still be logged in daemon.log.
+        log_text = (tmp_path / "daemon.log").read_text(encoding="utf-8")
+        assert "Stopping PJob p1" in log_text
+
     def test_start_pjob_launch_failed(self, tmp_path, monkeypatch):
         cfg = ScheduleConfig.create(code="daily", name="Daily")
         sched = DaemonScheduler(cfg, tmp_path)

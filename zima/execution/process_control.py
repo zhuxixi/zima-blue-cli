@@ -110,15 +110,21 @@ def _wait(process: subprocess.Popen, timeout: float) -> bool:
         return True
 
 
-def _windows_taskkill(pid: int, *, force: bool) -> None:
-    """Run ``taskkill /T`` (optionally ``/F``) against ``pid``. Never raises."""
+def _windows_taskkill(pid: int, *, force: bool) -> Optional[int]:
+    """Run ``taskkill /T`` (optionally ``/F``) against ``pid``.
+
+    Returns the ``taskkill`` exit code when available, or ``None`` if invoking
+    ``taskkill`` failed or timed out. Never raises.
+    """
     argv = ["taskkill", "/T", "/PID", str(pid)]
     if force:
         argv.insert(1, "/F")
     try:
-        subprocess.run(argv, capture_output=True, check=False, timeout=10)
+        completed = subprocess.run(argv, capture_output=True, check=False, timeout=10)
+        rc = getattr(completed, "returncode", None)
+        return rc if isinstance(rc, int) else None
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        return None
 
 
 def _wait_exit(process: subprocess.Popen, pgid: int, grace: float, child_alive: bool) -> bool:
@@ -160,14 +166,22 @@ def terminate_process(
             # taskkill /T enumerates children through their parent; with the parent
             # gone there is nothing left to walk.
             return OUTCOME_EXITED
+        graceful_rejected = False
         if tree:
-            _windows_taskkill(pid, force=False)
+            rc = _windows_taskkill(pid, force=False)
+            # Graceful ``taskkill /T`` fails immediately (non-zero rc) for
+            # CREATE_NO_WINDOW console processes without a message loop; skip
+            # the futile grace wait and escalate directly to ``/F``.
+            graceful_rejected = rc is not None and rc != 0
         else:
             try:
                 process.terminate()
             except OSError:
                 pass
-        if _wait(process, grace):
+        if graceful_rejected:
+            if process.poll() is not None:
+                return OUTCOME_TERMINATED
+        elif _wait(process, grace):
             return OUTCOME_TERMINATED
         if tree:
             _windows_taskkill(pid, force=True)

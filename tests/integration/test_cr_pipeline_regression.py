@@ -581,7 +581,13 @@ class TestDaemonSchedulerProcessTreeRegression:
     def test_kill_pjob_cleans_surviving_grandchild_after_direct_child_exits(
         self, isolated_zima_home, tmp_path, monkeypatch
     ):
-        """Regression for D10: direct child exits immediately while grandchild stays alive in pgid."""
+        """Verify same-pgid descendants (e.g. background shell hooks) are cleaned up even after
+        the direct child exits into zombie state without an intervening ``proc.poll()``.
+
+        Note: agent subprocesses spawned by ``PJobExecutor`` with their own
+        ``start_new_session=True`` live in a separate process group and rely on
+        ``background_runner``'s SIGTERM handler rather than this pgid signal.
+        """
         monkeypatch.setattr(daemon_scheduler, "PJOB_KILL_GRACE_SECONDS", 0.5)
         grandchild_pid_file = tmp_path / "orphan_grandchild.pid"
         parent_script = tmp_path / "exiting_parent.py"

@@ -17,7 +17,9 @@ from zima.models.schedule import ScheduleConfig
 from zima.utils import get_zima_home
 
 #: Grace period between graceful termination signal and force kill for PJobs.
-PJOB_KILL_GRACE_SECONDS: float = 30.0
+#: Aligned with ``process_control.TERMINATE_GRACE_SECONDS`` so stage transitions
+#: and ``zima daemon stop`` do not stall serially behind a 30s timeout per PJob.
+PJOB_KILL_GRACE_SECONDS: float = 5.0
 
 
 class DaemonScheduler:
@@ -230,10 +232,17 @@ class DaemonScheduler:
         self._execution_ids.clear()
 
     def _kill_pjob(self, code: str, proc: subprocess.Popen, stage_name: str) -> None:
-        """Kill a single PJob process tree and update its history state."""
+        """Kill a single PJob process group and update its history state."""
+        # Log before signalling so daemon.log retains a trace even if the daemon
+        # itself is force-killed mid-shutdown.
+        self._log(f"Stopping PJob {code} (PID {proc.pid}) at stage transition '{stage_name}'")
+
         # Do not call proc.poll() before terminate_process(): on POSIX, poll()
         # reaps an exited direct child and causes os.getpgid(pid) to lose its
-        # process-group target, letting surviving grandchildren escape (#244/#310).
+        # process-group target, letting same-pgid descendants (e.g. background
+        # shell hooks) escape. Note: agent subprocesses spawned by PJobExecutor
+        # with their own start_new_session=True live in a separate pgid and rely
+        # on background_runner's SIGTERM handler (executor.cancel()).
         try:
             outcome = terminate_process(
                 proc,
@@ -252,20 +261,22 @@ class DaemonScheduler:
             self._execution_ids.pop(code, None)
             return
 
-        self._log(
-            f"Killed PJob {code} (PID {proc.pid}, outcome={outcome}) "
-            f"at stage transition '{stage_name}'"
-        )
-
-        # Update history state file
+        # Terminal-state guard: if background_runner already exited and wrote a
+        # terminal status (e.g. success/failed) while leftover same-pgid members
+        # were cleaned up above, do not clobber the finished execution state.
         eid = self._execution_ids.pop(code, None)
         if eid:
-            from datetime import datetime, timezone
-
             history = ExecutionHistory()
+            state = history.get_runtime_state(code, eid)
+            if state is not None and state.get("status") != "running":
+                self._log(
+                    f"Cleaned up leftover process group for already-finished PJob "
+                    f"{code} (PID {proc.pid}, status={state.get('status')}, outcome={outcome})"
+                )
+                return
+
             finished_at = datetime.now(timezone.utc).astimezone().isoformat()
             try:
-                state = history.get_runtime_state(code, eid)
                 if state and state.get("started_at"):
                     start = datetime.fromisoformat(state["started_at"])
                     dur = (datetime.now(timezone.utc).astimezone() - start).total_seconds()
@@ -281,6 +292,10 @@ class DaemonScheduler:
                 duration_seconds=dur,
             )
 
+        self._log(
+            f"Killed PJob {code} (PID {proc.pid}, outcome={outcome}) "
+            f"at stage transition '{stage_name}'"
+        )
         self._record_history(code, "terminated", stage_name)
 
     def _record_history(self, code: str, status: str, detail: str) -> None:
