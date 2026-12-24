@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, ClassVar, Optional
+from typing import Callable, ClassVar, Iterator, Optional
 
+from zima import get_version
 from zima.webhook.payload import (
     PullRequestLabeledEvent,
     parse_pull_request_labeled,
@@ -26,6 +31,9 @@ _MAX_CONTENT_LENGTH = 1_048_576
 # avoids double-triggering PJobs for the same PR/SHA).
 _DEDUP_WINDOW = 60.0
 _REAPER_INTERVAL = 60.0
+
+# Bounded wait for in-flight HTTP handlers to finish during graceful shutdown.
+SHUTDOWN_DRAIN_SECONDS = 5.0
 
 # Guards the module-global state below, which is mutated by both the
 # request-handler threads (ThreadingHTTPServer) and the reaper daemon thread.
@@ -205,29 +213,162 @@ def trigger_pjobs(event: PullRequestLabeledEvent, routes: list[PjobRoute]) -> di
     return statuses
 
 
+def _is_loopback_address(host: Optional[str]) -> bool:
+    """Return True iff ``host`` is a loopback IP address (fail-closed)."""
+    if not host or not isinstance(host, str):
+        return False
+    cleaned = host.split("%", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _default_smee_status() -> dict:
+    return {
+        "enabled": False,
+        "status": "disabled",
+        "last_activity_age_seconds": None,
+    }
+
+
+class _InFlightTracker:
+    """Track active request handlers so graceful shutdown can drain them."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._count = 0
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        with self._cond:
+            self._count += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._count -= 1
+                if self._count == 0:
+                    self._cond.notify_all()
+
+    def wait_empty(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while self._count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+
 class WebhookRequestHandler(BaseHTTPRequestHandler):
-    """Handle GitHub webhook POST requests."""
+    """Handle GitHub webhook POST requests and local HTTP control plane."""
 
     pjob_routes: ClassVar[Optional[list[PjobRoute]]] = None
     secret: ClassVar[Optional[str]] = None
     skip_draft: ClassVar[bool] = True
     on_event: ClassVar[Optional[Callable[[PullRequestLabeledEvent], None]]] = None
+    started_at: ClassVar[float] = 0.0
+    smee_status: ClassVar[Optional[Callable[[], dict]]] = None
+    on_shutdown: ClassVar[Optional[Callable[[], None]]] = None
+    in_flight: ClassVar[Optional[_InFlightTracker]] = None
+    shutdown_triggered: ClassVar[Optional[threading.Event]] = None
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default logging."""
         pass
 
     def _send_json(self, status: int, body: dict) -> None:
+        encoded = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
-        self.wfile.write(json.dumps(body).encode("utf-8"))
+        self.wfile.write(encoded)
+        self.wfile.flush()
+
+    def _trigger_shutdown(self) -> None:
+        """Trigger server shutdown idempotently without blocking the request thread."""
+        if self.on_shutdown is not None:
+            self.on_shutdown()
+            return
+        gate = self.shutdown_triggered
+        if gate is not None:
+            if gate.is_set():
+                return
+            gate.set()
+        threading.Thread(
+            target=self.server.shutdown,
+            daemon=True,
+            name="zima-webhook-shutdown",
+        ).start()
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path != "/health":
+            self._send_json(404, {"error": "not found"})
+            return
+
+        uptime = (
+            round(max(0.0, time.monotonic() - self.started_at), 3) if self.started_at > 0 else 0.0
+        )
+        if self.smee_status is not None:
+            try:
+                smee_info = self.smee_status()
+            except Exception:  # noqa: BLE001 - /health must stay resilient
+                smee_info = {
+                    "enabled": True,
+                    "status": "unknown",
+                    "last_activity_age_seconds": None,
+                }
+        else:
+            smee_info = _default_smee_status()
+
+        self._send_json(
+            200,
+            {
+                "status": "ok",
+                "pid": os.getpid(),
+                "version": get_version(),
+                "uptime_seconds": uptime,
+                "routes_count": len(self.pjob_routes or []),
+                "smee": smee_info,
+            },
+        )
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/shutdown":
+            tracker = self.in_flight
+            if tracker is not None:
+                with tracker.track():
+                    self._handle_shutdown_post()
+            else:
+                self._handle_shutdown_post()
+            return
+
         if self.path != "/webhook":
             self._send_json(404, {"error": "not found"})
             return
 
+        tracker = self.in_flight
+        if tracker is not None:
+            with tracker.track():
+                self._handle_webhook_post()
+        else:
+            self._handle_webhook_post()
+
+    def _handle_shutdown_post(self) -> None:
+        client_ip = self.client_address[0] if self.client_address else None
+        if not _is_loopback_address(client_ip):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        self._send_json(200, {"status": "shutting_down"})
+        self._trigger_shutdown()
+
+    def _handle_webhook_post(self) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except (ValueError, TypeError):
@@ -285,6 +426,10 @@ def make_handler(
     secret: Optional[str] = None,
     skip_draft: bool = True,
     on_event: Optional[Callable[[PullRequestLabeledEvent], None]] = None,
+    started_at: Optional[float] = None,
+    smee_status: Optional[Callable[[], dict]] = None,
+    on_shutdown: Optional[Callable[[], None]] = None,
+    in_flight: Optional[_InFlightTracker] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -295,6 +440,11 @@ def make_handler(
             "secret": secret,
             "skip_draft": skip_draft,
             "on_event": on_event,
+            "started_at": time.monotonic() if started_at is None else started_at,
+            "smee_status": smee_status,
+            "on_shutdown": on_shutdown,
+            "in_flight": in_flight,
+            "shutdown_triggered": threading.Event(),
         },
     )
 
@@ -305,23 +455,67 @@ def run_server(
     secret: Optional[str] = None,
     skip_draft: bool = True,
     on_listening: Optional[Callable[[], None]] = None,
+    smee_status: Optional[Callable[[], dict]] = None,
 ) -> None:
-    """Run the webhook HTTP server.
+    """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
     ``on_listening`` (if given) is invoked after the listening socket is bound
     but before serving begins, so callers can start dependents (e.g. the smee
     forwarder) that must not race the bind.
     """
-    handler = make_handler(routes=routes, secret=secret, skip_draft=skip_draft)
+    stop_event = threading.Event()
+    server_closed = threading.Event()
+    in_flight = _InFlightTracker()
+
+    handler = make_handler(
+        routes=routes,
+        secret=secret,
+        skip_draft=skip_draft,
+        started_at=time.monotonic(),
+        smee_status=smee_status,
+        on_shutdown=stop_event.set,
+        in_flight=in_flight,
+    )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single
     # worker and stall the whole pipeline.
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+
+    def _watch_stop() -> None:
+        stop_event.wait()
+        if not server_closed.is_set():
+            server.shutdown()
+
+    watcher = threading.Thread(
+        target=_watch_stop, daemon=True, name="zima-webhook-shutdown-watcher"
+    )
+
+    prev_sigterm = None
+    sigterm_installed = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+
+        def _handle_sigterm(signum, frame) -> None:
+            # Signal handlers must never call server.shutdown() directly on the
+            # main thread (deadlock); setting stop_event wakes the watcher thread.
+            stop_event.set()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        sigterm_installed = True
+
     try:
         if on_listening is not None:
             on_listening()
-        server.serve_forever()
+        if not stop_event.is_set():
+            watcher.start()
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        server_closed.set()
+        stop_event.set()
+        in_flight.wait_empty(SHUTDOWN_DRAIN_SECONDS)
         server.server_close()
+        if sigterm_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if watcher.is_alive():
+            watcher.join(timeout=1.0)

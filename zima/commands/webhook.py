@@ -14,7 +14,7 @@ from rich.console import Console
 from zima.utils import validate_code_with_error
 from zima.webhook.payload import is_valid_repo
 from zima.webhook.server import PjobRoute, run_server
-from zima.webhook.smee import run_smee_client
+from zima.webhook.smee import reset_smee_state, run_smee_client
 
 app = typer.Typer(
     name="webhook-server",
@@ -196,10 +196,13 @@ def serve(
             f"[green]✓[/green] Webhook server listening on http://127.0.0.1:{port}/webhook"
         )
 
+    smee_state = reset_smee_state(enabled=bool(smee_url))
+
     run_server(
         port=port,
         routes=routes,
         secret=secret,
         skip_draft=skip_draft,
         on_listening=_on_listening,
+        smee_status=smee_state.snapshot,
     )

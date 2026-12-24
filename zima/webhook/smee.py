@@ -43,6 +43,80 @@ _RESIGN_WARNING_LOGGED = False
 _RESIGN_WARNING_LOCK = threading.Lock()
 
 
+class SmeeState:
+    """Thread-safe connection & heartbeat tracker for the smee.io forwarder.
+
+    Exposes only sanitized status metadata (never ``smee_url`` or ``secret``)
+    so ``GET /health`` can report forwarder health safely.
+    """
+
+    def __init__(self, enabled: bool = False) -> None:
+        self._lock = threading.Lock()
+        self._enabled = enabled
+        self._connected = False
+        self._has_attempted = False
+        self._last_activity: Optional[float] = None
+
+    def mark_connected(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._connected = True
+            self._has_attempted = True
+            self._last_activity = ts
+
+    def mark_activity(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._last_activity = ts
+
+    def mark_disconnected(self) -> None:
+        with self._lock:
+            self._connected = False
+            self._has_attempted = True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._enabled:
+                return {
+                    "enabled": False,
+                    "status": "disabled",
+                    "last_activity_age_seconds": None,
+                }
+            if self._connected:
+                status = "connected"
+            elif self._has_attempted:
+                status = "reconnecting"
+            else:
+                status = "connecting"
+            age: Optional[float] = None
+            if self._last_activity is not None:
+                age = round(max(0.0, time.monotonic() - self._last_activity), 1)
+            return {
+                "enabled": True,
+                "status": status,
+                "last_activity_age_seconds": age,
+            }
+
+
+_DEFAULT_SMEE_STATE_LOCK = threading.Lock()
+_DEFAULT_SMEE_STATE = SmeeState(enabled=False)
+
+
+def reset_smee_state(enabled: bool = False) -> SmeeState:
+    """Create and install a fresh default ``SmeeState`` for this process."""
+    global _DEFAULT_SMEE_STATE
+    state = SmeeState(enabled=enabled)
+    with _DEFAULT_SMEE_STATE_LOCK:
+        _DEFAULT_SMEE_STATE = state
+    return state
+
+
+def get_smee_state() -> SmeeState:
+    """Return the active default ``SmeeState``."""
+    with _DEFAULT_SMEE_STATE_LOCK:
+        return _DEFAULT_SMEE_STATE
+
+
 def parse_smee_event(line: str) -> Optional[dict]:
     """Parse a single SSE data line from smee.io."""
     line = line.strip()
@@ -190,7 +264,12 @@ def _start_watchdog(
     threading.Thread(target=_watch, daemon=True).start()
 
 
-def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None) -> None:
+def run_smee_client(
+    smee_url: str,
+    target_url: str,
+    secret: Optional[str] = None,
+    state: Optional[SmeeState] = None,
+) -> None:
     """Connect to smee.io and forward events to local target URL.
 
     ``secret`` is used to recompute the HMAC signature when a smee.io event
@@ -202,6 +281,7 @@ def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None
     The smee channel is publicly readable and cannot be kept secret; HMAC here
     authenticates "forwarded by our local client", not "originated from GitHub".
     """
+    tracker = state if state is not None else get_smee_state()
     delay = _INITIAL_BACKOFF
     while True:
         try:
@@ -225,6 +305,7 @@ def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None
                 # Successful connection: reset backoff.
                 delay = _INITIAL_BACKOFF
                 activity = [time.monotonic()]
+                tracker.mark_connected(activity[0])
                 probe_pending: list = [None]
                 stop_watchdog = threading.Event()
                 watchdog_fired = threading.Event()
@@ -242,6 +323,7 @@ def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None
                         # streak of stalled POSTs could false-kill a healthy
                         # connection (cost: one benign reconnect).
                         activity[0] = time.monotonic()
+                        tracker.mark_activity(activity[0])
                         if not raw_line:
                             continue
                         line = raw_line.decode("utf-8")
@@ -333,6 +415,7 @@ def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None
                             continue
                 finally:
                     stop_watchdog.set()
+                    tracker.mark_disconnected()
                 if watchdog_fired.is_set():
                     # iter_lines returned cleanly after the watchdog closed the
                     # connection (no exception): route into the same
@@ -341,6 +424,7 @@ def run_smee_client(smee_url: str, target_url: str, secret: Optional[str] = None
                         f"no SSE data for over {_DEAD_AFTER:.0f}s; reconnecting"
                     )
         except Exception as exc:  # noqa: BLE001 - never let the forwarder thread die
+            tracker.mark_disconnected()
             # Any unexpected error (e.g. UnicodeEncodeError on a malformed
             # rawBody, JSON errors) must not kill the forwarding thread; log,
             # back off, and reconnect instead of dying silently.
