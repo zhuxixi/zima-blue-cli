@@ -14,6 +14,7 @@ from http.client import HTTPConnection
 
 import pytest
 
+from zima.execution.history import _is_pid_alive
 from zima.webhook import server as wh_server
 from zima.webhook.server import PjobRoute, run_server
 
@@ -88,7 +89,13 @@ def test_subprocess_health_and_http_shutdown():
     try:
         health = _wait_health(port)
         assert health["status"] == "ok"
-        assert health["pid"] == proc.pid
+        assert isinstance(health["pid"], int) and health["pid"] > 0
+        assert health["pid"] != os.getpid()
+        assert _is_pid_alive(health["pid"])
+        # On Windows, .venv\Scripts\python.exe is a venv launcher wrapper whose
+        # PID (proc.pid) differs from the real Python interpreter child PID.
+        if sys.platform != "win32":
+            assert health["pid"] == proc.pid
         assert health["routes_count"] == 1
         assert health["smee"] == {
             "enabled": False,
@@ -111,6 +118,10 @@ def test_subprocess_health_and_http_shutdown():
         stdout, stderr = proc.communicate(timeout=3.0)
         assert proc.returncode == 0, f"unexpected rc={proc.returncode}, stderr={stderr!r}"
         assert "Traceback" not in stderr
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _is_pid_alive(health["pid"]):
+            time.sleep(0.05)
+        assert not _is_pid_alive(health["pid"])
     finally:
         _cleanup_proc(proc)
 
