@@ -40,16 +40,18 @@ def generate_event_id() -> str:
 
 
 def now_utc_iso() -> str:
-    """Return the current UTC timestamp in canonical ISO-8601 ``...Z`` format."""
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    """Return the current UTC timestamp in canonical fixed-width ``...ffffffZ`` format."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def normalize_utc_timestamp(value: Any, *, field_name: str = "timestamp") -> str:
-    """Validate and canonicalize an ISO-8601 timezone-aware timestamp to UTC ``...Z``.
+    """Validate and canonicalize an ISO-8601 timezone-aware timestamp to fixed-width UTC.
 
-    Rejects non-strings, control characters, date-only strings, and naive
-    timestamps without a UTC offset so lexicographic ordering in SQLite stays
-    strictly chronological.
+    Always emits 6 microsecond digits (``YYYY-MM-DDTHH:MM:SS.ffffffZ``) so
+    lexicographic ordering and range comparisons in SQLite stay strictly
+    chronological even when whole-second and fractional-second timestamps share
+    the same second. Rejects non-strings, control characters, date-only
+    strings, and naive timestamps without a UTC offset.
     """
     if not isinstance(value, str):
         raise ValueError(f"{field_name} must be an ISO-8601 string")
@@ -67,7 +69,7 @@ def normalize_utc_timestamp(value: Any, *, field_name: str = "timestamp") -> str
         raise ValueError(f"{field_name} is not a valid ISO-8601 timestamp: {raw!r}") from exc
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"{field_name} must include timezone info (UTC 'Z' or offset): {raw!r}")
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _validate_scalar_str(
@@ -139,9 +141,15 @@ class EventEnvelope:
             ("received_at", self.received_at),
         ):
             try:
-                normalize_utc_timestamp(ts_val, field_name=ts_field)
+                canonical = normalize_utc_timestamp(ts_val, field_name=ts_field)
             except ValueError as exc:
                 errors.append(str(exc))
+            else:
+                if ts_val != canonical:
+                    errors.append(
+                        f"{ts_field} must be in canonical UTC microsecond format "
+                        f"({canonical!r}, got {ts_val!r})"
+                    )
 
         if not isinstance(self.payload, dict):
             errors.append("payload must be a JSON object (dict)")

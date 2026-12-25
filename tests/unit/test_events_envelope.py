@@ -35,12 +35,16 @@ def _sample_envelope(**overrides) -> EventEnvelope:
 
 class TestTimestampNormalization:
     def test_normalizes_offset_and_z_to_canonical_utc(self):
-        assert normalize_utc_timestamp("2026-12-25T20:00:00+08:00") == "2026-12-25T12:00:00Z"
-        assert normalize_utc_timestamp("2026-12-25T12:00:00z") == "2026-12-25T12:00:00Z"
+        assert normalize_utc_timestamp("2026-12-25T20:00:00+08:00") == "2026-12-25T12:00:00.000000Z"
+        assert normalize_utc_timestamp("2026-12-25T12:00:00z") == "2026-12-25T12:00:00.000000Z"
         assert (
             normalize_utc_timestamp("2026-12-25T12:00:00.123456+00:00")
             == "2026-12-25T12:00:00.123456Z"
         )
+        # Fixed-width microsecond strings preserve chronological lexicographic order within a second.
+        whole = normalize_utc_timestamp("2026-12-25T12:00:47Z")
+        frac = normalize_utc_timestamp("2026-12-25T12:00:47.500000Z")
+        assert whole < frac
 
     @pytest.mark.parametrize(
         "bad",
@@ -64,8 +68,8 @@ class TestTimestampNormalization:
 class TestEventEnvelopeSerializationAndValidation:
     def test_roundtrip_dict_and_json_preserves_all_fields(self):
         env = _sample_envelope()
-        assert env.occurred_at == "2026-12-25T04:00:00Z"
-        assert env.received_at == "2026-12-25T04:00:01Z"
+        assert env.occurred_at == "2026-12-25T04:00:00.000000Z"
+        assert env.received_at == "2026-12-25T04:00:01.000000Z"
 
         as_dict = env.to_dict()
         restored = EventEnvelope.from_dict(as_dict)
@@ -131,3 +135,24 @@ class TestEventEnvelopeSerializationAndValidation:
             _sample_envelope(raw_payload={"blob": "y" * (MAX_RAW_PAYLOAD_BYTES + 10)})
         with pytest.raises(ValueError, match="valid JSON-serializable"):
             _sample_envelope(payload={"bad": float("nan")})
+
+    def test_direct_constructor_validate_rejects_non_canonical_timestamps(self):
+        for bad_ts in (
+            "2026-12-25T20:00:00+08:00",
+            "2026-12-25T12:00:00z",
+            "2026-12-25T12:00:00Z",
+        ):
+            direct = EventEnvelope(
+                event_id="evt_direct_1",
+                source="github",
+                event_type="pr.review_requested",
+                thread_key="github:pr:owner/repo#1",
+                actor="octocat",
+                idempotency_key="idem-direct-1",
+                occurred_at=bad_ts,
+                received_at="2026-12-25T12:00:01.000000Z",
+                payload={},
+                raw_payload=None,
+            )
+            errors = direct.validate()
+            assert any("canonical UTC microsecond format" in e for e in errors)

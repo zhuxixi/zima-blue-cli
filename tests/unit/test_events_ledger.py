@@ -130,6 +130,43 @@ class TestEventLedgerIdempotencyAndPersistence:
         with pytest.raises(ValueError, match="limit"):
             ledger.list_events(limit=5000)
 
+    def test_list_events_orders_mixed_precision_same_second_chronologically(self, tmp_path: Path):
+        ledger = EventLedger(db_path=tmp_path / "events.db")
+        ledger.record(
+            _make_event(
+                event_id="evt_whole_47s000",
+                idempotency_key="k_whole",
+                received_at="2026-12-25T12:00:47Z",
+            )
+        )
+        ledger.record(
+            _make_event(
+                event_id="evt_frac_47s500",
+                idempotency_key="k_frac",
+                received_at="2026-12-25T12:00:47.500000Z",
+            )
+        )
+        ordered = ledger.list_events(limit=10)
+        assert [e.event_id for e in ordered] == ["evt_frac_47s500", "evt_whole_47s000"]
+
+    def test_record_rejects_direct_envelope_with_non_canonical_timestamp(self, tmp_path: Path):
+        ledger = EventLedger(db_path=tmp_path / "events.db")
+        non_canonical = EventEnvelope(
+            event_id="evt_non_canon",
+            source="github",
+            event_type="pr.review_requested",
+            thread_key="github:pr:o/r#1",
+            actor="alice",
+            idempotency_key="k_non_canon",
+            occurred_at="2026-12-25T20:00:00+08:00",
+            received_at="2026-12-25T20:00:01+08:00",
+            payload={},
+            raw_payload=None,
+        )
+        with pytest.raises(ValueError, match="canonical UTC microsecond format"):
+            ledger.record(non_canonical)
+        assert ledger.count() == 0
+
 
 class TestEventLedgerConcurrency:
     def test_multithreaded_concurrent_writes_never_hit_database_locked(self, tmp_path: Path):
