@@ -55,6 +55,12 @@ commands:
     description: "Update environment configuration"
   "zima env validate":
     description: "Validate environment configuration"
+  "zima events":
+    description: "Inspect normalized inbound events stored in the local event ledger"
+  "zima events list":
+    description: "List recent normalized events from the local event ledger"
+  "zima events show":
+    description: "Show full details and payload for a single recorded event"
   "zima pjob":
     description: "PJob management - execute Agent tasks"
   "zima pjob actions":
