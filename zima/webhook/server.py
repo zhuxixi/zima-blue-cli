@@ -263,7 +263,7 @@ def _is_loopback_host_header(host_header: Optional[str]) -> bool:
             host_part = raw
 
     if port_str is not None:
-        if not port_str.isdigit():
+        if not port_str.isascii() or not port_str.isdigit() or len(port_str) > 5:
             return False
         port_num = int(port_str)
         if not (1 <= port_num <= 65535):
@@ -372,9 +372,11 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     pjob_routes: ClassVar[Optional[list[PjobRoute]]] = None
     secret: ClassVar[Optional[str]] = None
     skip_draft: ClassVar[bool] = True
+    webhook_enabled: ClassVar[bool] = True
     on_event: ClassVar[Optional[Callable[[PullRequestLabeledEvent], None]]] = None
     started_at: ClassVar[float] = 0.0
     smee_status: ClassVar[Optional[Callable[[], dict]]] = None
+    health_extra: ClassVar[Optional[Callable[[], dict]]] = None
     on_shutdown: ClassVar[Optional[Callable[[], None]]] = None
     shutdown_triggered: ClassVar[Optional[threading.Event]] = None
 
@@ -431,17 +433,25 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         else:
             smee_info = _default_smee_status()
 
-        self._send_json(
-            200,
-            {
-                "status": "ok",
-                "pid": os.getpid(),
-                "version": get_version(),
-                "uptime_seconds": uptime,
-                "routes_count": len(self.pjob_routes or []),
-                "smee": smee_info,
-            },
-        )
+        payload: dict = {
+            "status": "ok",
+            "pid": os.getpid(),
+            "version": get_version(),
+            "uptime_seconds": uptime,
+            "routes_count": len(self.pjob_routes or []),
+            "smee": smee_info,
+        }
+        if self.health_extra is not None:
+            try:
+                extra = self.health_extra()
+                if isinstance(extra, dict):
+                    for key, value in extra.items():
+                        if key not in payload:
+                            payload[key] = value
+            except Exception:  # noqa: BLE001 - /health must stay resilient
+                pass
+
+        self._send_json(200, payload)
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path == "/shutdown":
@@ -450,6 +460,10 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
 
         if self.path != "/webhook":
             self._send_json(404, {"error": "not found"})
+            return
+
+        if not self.webhook_enabled:
+            self._send_json(404, {"error": "webhook disabled"})
             return
 
         self._handle_webhook_post()
@@ -536,6 +550,8 @@ def make_handler(
     started_at: Optional[float] = None,
     smee_status: Optional[Callable[[], dict]] = None,
     on_shutdown: Optional[Callable[[], None]] = None,
+    webhook_enabled: bool = True,
+    health_extra: Optional[Callable[[], dict]] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -545,10 +561,12 @@ def make_handler(
             "pjob_routes": list(routes),
             "secret": secret,
             "skip_draft": skip_draft,
-            "on_event": on_event,
+            "webhook_enabled": webhook_enabled,
+            "on_event": staticmethod(on_event) if on_event is not None else None,
             "started_at": time.monotonic() if started_at is None else started_at,
-            "smee_status": smee_status,
-            "on_shutdown": on_shutdown,
+            "smee_status": staticmethod(smee_status) if smee_status is not None else None,
+            "health_extra": staticmethod(health_extra) if health_extra is not None else None,
+            "on_shutdown": staticmethod(on_shutdown) if on_shutdown is not None else None,
             "shutdown_triggered": threading.Event(),
         },
     )
@@ -565,6 +583,9 @@ def run_server(
     skip_draft: bool = True,
     on_listening: Optional[Callable[[], None]] = None,
     smee_status: Optional[Callable[[], dict]] = None,
+    webhook_enabled: bool = True,
+    health_extra: Optional[Callable[[], dict]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -572,7 +593,7 @@ def run_server(
     but before serving begins, so callers can start dependents (e.g. the smee
     forwarder) that must not race the bind.
     """
-    stop_event = threading.Event()
+    stop_event = stop_event if stop_event is not None else threading.Event()
     server_closed = threading.Event()
     in_flight = _InFlightTracker()
     sigterm_received = False
@@ -584,6 +605,8 @@ def run_server(
         started_at=time.monotonic(),
         smee_status=smee_status,
         on_shutdown=stop_event.set,
+        webhook_enabled=webhook_enabled,
+        health_extra=health_extra,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single

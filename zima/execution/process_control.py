@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 #: Default grace period between the graceful signal and the force kill.
 TERMINATE_GRACE_SECONDS: float = 5.0
@@ -110,21 +110,113 @@ def _wait(process: subprocess.Popen, timeout: float) -> bool:
         return True
 
 
-def _windows_taskkill(pid: int, *, force: bool) -> Optional[int]:
-    """Run ``taskkill /T`` (optionally ``/F``) against ``pid``.
+def _windows_taskkill(pid: int, *, force: bool, tree: bool = True) -> Optional[int]:
+    """Run ``taskkill`` (with ``/T`` when ``tree=True``, and ``/F`` when ``force=True``).
 
     Returns the ``taskkill`` exit code when available, or ``None`` if invoking
     ``taskkill`` failed or timed out. Never raises.
     """
-    argv = ["taskkill", "/T", "/PID", str(pid)]
+    argv = ["taskkill"]
     if force:
-        argv.insert(1, "/F")
+        argv.append("/F")
+    if tree:
+        argv.append("/T")
+    argv.extend(["/PID", str(pid)])
     try:
         completed = subprocess.run(argv, capture_output=True, check=False, timeout=10)
         rc = getattr(completed, "returncode", None)
         return rc if isinstance(rc, int) else None
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def _pid_alive_default(pid: int) -> bool:
+    """Check PID liveness via ``history._is_pid_alive`` (cross-platform safe)."""
+    from zima.execution.history import _is_pid_alive
+
+    return _is_pid_alive(pid)
+
+
+def _wait_pid_gone(pid: int, timeout: float, is_alive: Callable[[int], bool]) -> bool:
+    """Poll until ``pid`` is no longer alive or ``timeout`` elapses."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if not is_alive(pid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_GROUP_POLL_SECONDS, remaining))
+
+
+def _wait_pid_and_group_gone(
+    pid: int, pgid: int, timeout: float, is_alive: Callable[[int], bool]
+) -> bool:
+    """Wait for both ``pid`` and its process group ``pgid`` within one deadline."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    if not _wait_pid_gone(pid, timeout, is_alive):
+        return False
+    remaining = max(0.0, deadline - time.monotonic())
+    return _wait_group_gone(pgid, remaining)
+
+
+def terminate_pid(
+    pid: int,
+    *,
+    grace_seconds: Optional[float] = None,
+    tree: bool = True,
+    is_alive: Optional[Callable[[int], bool]] = None,
+) -> str:
+    """Terminate an external process by PID -- and with ``tree=True`` its process tree.
+
+    Mirrors :func:`terminate_process` for detached processes where the caller
+    only holds a PID (no ``Popen`` handle), such as ``zima serve stop`` fallback.
+    Never raises for process-lifecycle errors and never signals ``os.getpid()``.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return OUTCOME_EXITED
+
+    alive_fn = _pid_alive_default if is_alive is None else is_alive
+    grace = TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    kill_wait = min(grace, TERMINATE_GRACE_SECONDS)
+
+    if sys.platform == "win32":
+        if not alive_fn(pid):
+            return OUTCOME_EXITED
+        rc = _windows_taskkill(pid, force=False, tree=tree)
+        graceful_rejected = rc is not None and rc != 0
+        if graceful_rejected:
+            if not alive_fn(pid):
+                return OUTCOME_TERMINATED
+        elif _wait_pid_gone(pid, grace, alive_fn):
+            return OUTCOME_TERMINATED
+        _windows_taskkill(pid, force=True, tree=tree)
+        _wait_pid_gone(pid, kill_wait, alive_fn)
+        return OUTCOME_KILLED
+
+    target = _posix_target(pid, tree)
+    kind, value = target
+    if kind == "pgid":
+        if not alive_fn(pid) and _group_gone(value):
+            return OUTCOME_EXITED
+        if not _signal(target, signal.SIGTERM) and _group_gone(value):
+            return OUTCOME_EXITED
+        if _wait_pid_and_group_gone(pid, value, grace, alive_fn):
+            return OUTCOME_TERMINATED
+        _signal(target, signal.SIGKILL)
+        _wait_pid_and_group_gone(pid, value, kill_wait, alive_fn)
+        return OUTCOME_KILLED
+
+    if not alive_fn(pid):
+        return OUTCOME_EXITED
+    if _signal(target, signal.SIGTERM):
+        if _wait_pid_gone(pid, grace, alive_fn):
+            return OUTCOME_TERMINATED
+    elif not alive_fn(pid):
+        return OUTCOME_EXITED
+    _signal(target, signal.SIGKILL)
+    _wait_pid_gone(pid, kill_wait, alive_fn)
+    return OUTCOME_KILLED
 
 
 def _wait_exit(process: subprocess.Popen, pgid: int, grace: float, child_alive: bool) -> bool:
