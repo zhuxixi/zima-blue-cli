@@ -227,6 +227,64 @@ def _is_loopback_address(host: Optional[str]) -> bool:
     return addr.is_loopback
 
 
+def _is_loopback_host_header(host_header: Optional[str]) -> bool:
+    """Return True iff an HTTP ``Host`` header targets localhost or a loopback IP.
+
+    Defends control-plane endpoints against DNS rebinding (e.g. an attacker
+    domain rebinding to 127.0.0.1 still carries ``Host: evil.example``).
+    Accepts ``localhost[:port]``, ``127.x.x.x[:port]``, and ``[::1][:port]``.
+    """
+    if not host_header or not isinstance(host_header, str):
+        return False
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+
+    port_str: Optional[str] = None
+    is_bracketed = False
+    if raw.startswith("["):
+        is_bracketed = True
+        end = raw.find("]")
+        if end == -1:
+            return False
+        host_part = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+    else:
+        if raw.count(":") > 1:
+            # Unbracketed IPv6 literal is not a valid Host header (RFC 3986).
+            return False
+        if ":" in raw:
+            host_part, port_str = raw.rsplit(":", 1)
+        else:
+            host_part = raw
+
+    if port_str is not None:
+        if not port_str.isdigit():
+            return False
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            return False
+
+    if is_bracketed:
+        try:
+            addr = ipaddress.ip_address(host_part)
+        except ValueError:
+            return False
+        if not isinstance(addr, ipaddress.IPv6Address):
+            return False
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped.is_loopback
+        return addr.is_loopback
+
+    if host_part.lower() == "localhost":
+        return True
+    return _is_loopback_address(host_part)
+
+
 def _default_smee_status() -> dict:
     return {
         "enabled": False,
@@ -236,23 +294,35 @@ def _default_smee_status() -> dict:
 
 
 class _InFlightTracker:
-    """Track active request handlers so graceful shutdown can drain them."""
+    """Track active request connections so graceful shutdown can drain them."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._count = 0
 
-    @contextmanager
-    def track(self) -> Iterator[None]:
+    @property
+    def count(self) -> int:
+        with self._cond:
+            return self._count
+
+    def acquire(self) -> None:
         with self._cond:
             self._count += 1
+
+    def release(self) -> None:
+        with self._cond:
+            if self._count > 0:
+                self._count -= 1
+            if self._count == 0:
+                self._cond.notify_all()
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        self.acquire()
         try:
             yield
         finally:
-            with self._cond:
-                self._count -= 1
-                if self._count == 0:
-                    self._cond.notify_all()
+            self.release()
 
     def wait_empty(self, timeout: float) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -265,8 +335,39 @@ class _InFlightTracker:
             return True
 
 
+class _GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that tracks every accepted connection for draining."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        in_flight: _InFlightTracker,
+    ) -> None:
+        self._in_flight = in_flight
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request, client_address) -> None:
+        # Increment synchronously on the accept thread before spawning the worker
+        # so serve_forever() exiting right after accept cannot miss the connection.
+        self._in_flight.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._in_flight.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._in_flight.release()
+
+
 class WebhookRequestHandler(BaseHTTPRequestHandler):
     """Handle GitHub webhook POST requests and local HTTP control plane."""
+
+    timeout = 10.0
 
     pjob_routes: ClassVar[Optional[list[PjobRoute]]] = None
     secret: ClassVar[Optional[str]] = None
@@ -275,7 +376,6 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     started_at: ClassVar[float] = 0.0
     smee_status: ClassVar[Optional[Callable[[], dict]]] = None
     on_shutdown: ClassVar[Optional[Callable[[], None]]] = None
-    in_flight: ClassVar[Optional[_InFlightTracker]] = None
     shutdown_triggered: ClassVar[Optional[threading.Event]] = None
 
     def log_message(self, format: str, *args) -> None:
@@ -312,6 +412,10 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
             return
 
+        if not _is_loopback_host_header(self.headers.get("Host")):
+            self._send_json(403, {"error": "forbidden"})
+            return
+
         uptime = (
             round(max(0.0, time.monotonic() - self.started_at), 3) if self.started_at > 0 else 0.0
         )
@@ -341,28 +445,31 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path == "/shutdown":
-            tracker = self.in_flight
-            if tracker is not None:
-                with tracker.track():
-                    self._handle_shutdown_post()
-            else:
-                self._handle_shutdown_post()
+            self._handle_shutdown_post()
             return
 
         if self.path != "/webhook":
             self._send_json(404, {"error": "not found"})
             return
 
-        tracker = self.in_flight
-        if tracker is not None:
-            with tracker.track():
-                self._handle_webhook_post()
-        else:
-            self._handle_webhook_post()
+        self._handle_webhook_post()
 
     def _handle_shutdown_post(self) -> None:
         client_ip = self.client_address[0] if self.client_address else None
         if not _is_loopback_address(client_ip):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        # Block browser CSRF (simple POSTs always send Origin and/or
+        # Sec-Fetch-Site) and DNS rebinding (non-loopback Host). Local CLI
+        # tools (curl, urllib, HTTPConnection) send a loopback Host and neither
+        # browser header.
+        if not _is_loopback_host_header(self.headers.get("Host")):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if self.headers.get("Origin") is not None:
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if self.headers.get("Sec-Fetch-Site") is not None:
             self._send_json(403, {"error": "forbidden"})
             return
         self._send_json(200, {"status": "shutting_down"})
@@ -429,7 +536,6 @@ def make_handler(
     started_at: Optional[float] = None,
     smee_status: Optional[Callable[[], dict]] = None,
     on_shutdown: Optional[Callable[[], None]] = None,
-    in_flight: Optional[_InFlightTracker] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -443,10 +549,13 @@ def make_handler(
             "started_at": time.monotonic() if started_at is None else started_at,
             "smee_status": smee_status,
             "on_shutdown": on_shutdown,
-            "in_flight": in_flight,
             "shutdown_triggered": threading.Event(),
         },
     )
+
+
+#: Poll interval for the shutdown watcher to observe a lock-free SIGTERM flag.
+_SIGTERM_POLL_SECONDS = 0.05
 
 
 def run_server(
@@ -466,6 +575,7 @@ def run_server(
     stop_event = threading.Event()
     server_closed = threading.Event()
     in_flight = _InFlightTracker()
+    sigterm_received = False
 
     handler = make_handler(
         routes=routes,
@@ -474,15 +584,16 @@ def run_server(
         started_at=time.monotonic(),
         smee_status=smee_status,
         on_shutdown=stop_event.set,
-        in_flight=in_flight,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single
-    # worker and stall the whole pipeline.
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    # worker and stall the whole pipeline; wrapper tracks accepted connections
+    # across their full lifecycle for graceful drain.
+    server = _GracefulThreadingHTTPServer(("127.0.0.1", port), handler, in_flight)
 
     def _watch_stop() -> None:
-        stop_event.wait()
+        while not stop_event.is_set() and not sigterm_received:
+            stop_event.wait(timeout=_SIGTERM_POLL_SECONDS)
         if not server_closed.is_set():
             server.shutdown()
 
@@ -495,17 +606,21 @@ def run_server(
     if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
 
         def _handle_sigterm(signum, frame) -> None:
-            # Signal handlers must never call server.shutdown() directly on the
-            # main thread (deadlock); setting stop_event wakes the watcher thread.
-            stop_event.set()
+            # Pure lock-free flag assignment only: never call Event.set() or
+            # server.shutdown() in a signal handler (Event.set acquires a
+            # non-reentrant Condition lock and can self-deadlock the main
+            # thread if a second SIGTERM arrives during finally cleanup).
+            nonlocal sigterm_received
+            sigterm_received = True
 
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         sigterm_installed = True
 
     try:
-        if on_listening is not None:
-            on_listening()
-        if not stop_event.is_set():
+        if not stop_event.is_set() and not sigterm_received:
+            if on_listening is not None:
+                on_listening()
+        if not stop_event.is_set() and not sigterm_received:
             watcher.start()
             server.serve_forever()
     except KeyboardInterrupt:
@@ -513,9 +628,18 @@ def run_server(
     finally:
         server_closed.set()
         stop_event.set()
-        in_flight.wait_empty(SHUTDOWN_DRAIN_SECONDS)
-        server.server_close()
-        if sigterm_installed:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        if watcher.is_alive():
-            watcher.join(timeout=1.0)
+        try:
+            if not in_flight.wait_empty(SHUTDOWN_DRAIN_SECONDS):
+                print(
+                    f"[webhook] graceful shutdown drain timed out after "
+                    f"{SHUTDOWN_DRAIN_SECONDS}s ({in_flight.count} request(s) still in-flight)",
+                    file=sys.stderr,
+                )
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+            if sigterm_installed:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if watcher.is_alive():
+                watcher.join(timeout=1.0)

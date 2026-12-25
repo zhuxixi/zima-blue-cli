@@ -17,7 +17,9 @@ from zima.webhook.server import (
     PjobRoute,
     _InFlightTracker,
     _is_loopback_address,
+    _is_loopback_host_header,
     make_handler,
+    run_server,
 )
 from zima.webhook.smee import SmeeState, get_smee_state, reset_smee_state, run_smee_client
 
@@ -49,6 +51,49 @@ class TestIsLoopbackAddress:
     )
     def test_non_loopback_or_invalid_addresses_rejected(self, addr):
         assert _is_loopback_address(addr) is False
+
+
+class TestIsLoopbackHostHeader:
+    """Pure unit tests for anti-DNS-rebinding Host header validation."""
+
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "127.0.0.1",
+            "127.0.0.1:8765",
+            "127.0.0.2:80",
+            "localhost",
+            "LOCALHOST:8765",
+            "[::1]",
+            "[::1]:8765",
+        ],
+    )
+    def test_loopback_host_headers_accepted(self, host):
+        assert _is_loopback_host_header(host) is True
+
+    @pytest.mark.parametrize(
+        "host",
+        [
+            None,
+            "",
+            "evil.example",
+            "evil.example:8765",
+            "127.0.0.1.evil.example:8765",
+            "localhost.evil.example",
+            "192.168.1.1:8765",
+            "0.0.0.0:8765",
+            "::1",
+            "[::1",
+            "[localhost]",
+            "[127.0.0.1]",
+            "[::1]:0",
+            "[::1]:70000",
+            "127.0.0.1:abc",
+            "127.0.0.1:8765 extra",
+        ],
+    )
+    def test_non_loopback_or_malformed_host_headers_rejected(self, host):
+        assert _is_loopback_host_header(host) is False
 
 
 class TestSmeeState:
@@ -303,3 +348,134 @@ class TestControlPlaneEndpoints:
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "https://evil.example"},
+            {"Origin": "http://127.0.0.1:8765"},
+            {"Origin": "null"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-origin"},
+            {"Host": "evil.example:8765"},
+        ],
+    )
+    def test_post_shutdown_blocks_browser_csrf_and_dns_rebinding_headers(self, headers):
+        shutdown_called = threading.Event()
+        handler = make_handler(
+            routes=[PjobRoute("zima-cr")],
+            secret="secret",
+            on_shutdown=shutdown_called.set,
+        )
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+            conn.request("POST", "/shutdown", body=b"", headers=headers)
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+
+            assert resp.status == 403
+            assert body == {"error": "forbidden"}
+            assert not shutdown_called.is_set()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_get_health_blocks_non_loopback_host_header(self):
+        handler = make_handler(routes=[PjobRoute("zima-cr")], secret=None)
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+            conn.request("GET", "/health", headers={"Host": "rebind.evil.example:8765"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+
+            assert resp.status == 403
+            assert body == {"error": "forbidden"}
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class TestRunServerLifecycleGuards:
+    """Unit tests for lock-free SIGTERM handler, early stop, and drain timeout logging."""
+
+    def test_sigterm_handler_is_lock_free_and_skips_on_listening_when_early(self, monkeypatch):
+        """A SIGTERM arriving before serve_forever (or while Event lock is held)
+        must not deadlock and must skip on_listening()."""
+        import signal as sig_mod
+
+        captured_handlers: list = []
+        on_listening_called = False
+
+        def on_listening():
+            nonlocal on_listening_called
+            on_listening_called = True
+
+        # Trigger the captured SIGTERM handler right inside signal.signal registration
+        # so sigterm_received becomes True before on_listening() runs.
+        def register_and_fire(signum, handler):
+            captured_handlers.append(handler)
+            if callable(handler) and len(captured_handlers) == 1:
+                handler(signum, None)
+            return sig_mod.SIG_DFL
+
+        monkeypatch.setattr(wh_server.signal, "signal", register_and_fire)
+        run_server(port=0, routes=[PjobRoute("zima-cr")], on_listening=on_listening)
+
+        assert on_listening_called is False
+        # First call installs handler, second call in finally restores previous handler.
+        assert len(captured_handlers) == 2
+        assert captured_handlers[1] == sig_mod.SIG_DFL
+
+    def test_drain_timeout_logs_warning_and_still_closes_server(self, monkeypatch, capsys):
+        monkeypatch.setattr(wh_server, "SHUTDOWN_DRAIN_SECONDS", 0.01)
+
+        closed = threading.Event()
+        real_cls = wh_server._GracefulThreadingHTTPServer
+
+        class _FakeServer(real_cls):
+            def serve_forever(self, poll_interval: float = 0.5) -> None:
+                # Hold one active connection count to force wait_empty timeout.
+                self._in_flight._count = 1
+                raise KeyboardInterrupt()
+
+            def server_close(self) -> None:
+                closed.set()
+                super().server_close()
+
+        monkeypatch.setattr(wh_server, "_GracefulThreadingHTTPServer", _FakeServer)
+        run_server(port=0, routes=[PjobRoute("zima-cr")])
+
+        assert closed.is_set()
+        err = capsys.readouterr().err
+        assert "drain timed out" in err
+        assert "1 request(s) still in-flight" in err
+
+    def test_second_keyboard_interrupt_during_drain_still_closes_server(self, monkeypatch):
+        closed = threading.Event()
+        real_cls = wh_server._GracefulThreadingHTTPServer
+
+        class _InterruptOnDrainServer(real_cls):
+            def serve_forever(self, poll_interval: float = 0.5) -> None:
+                raise KeyboardInterrupt()
+
+            def server_close(self) -> None:
+                closed.set()
+                super().server_close()
+
+        monkeypatch.setattr(wh_server, "_GracefulThreadingHTTPServer", _InterruptOnDrainServer)
+        monkeypatch.setattr(
+            wh_server._InFlightTracker,
+            "wait_empty",
+            lambda self, timeout: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+
+        run_server(port=0, routes=[PjobRoute("zima-cr")])
+        assert closed.is_set()
