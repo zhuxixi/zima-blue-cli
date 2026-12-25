@@ -279,8 +279,19 @@ class TestDispatchWorkerConcurrencyContracts:
     def test_default_background_runner_launcher_spawns_and_closes_log_fd(
         self, isolated_zima_home, monkeypatch
     ):
-        """launch_pjob_background_runner spawns background_runner with overrides and log file."""
+        """launch_pjob_background_runner pre-writes runtime state and spawns background_runner."""
+        from zima.config.manager import ConfigManager
+        from zima.execution.history import ExecutionHistory
+        from zima.models.pjob import PJobConfig
         from zima.queue.dispatcher import launch_pjob_background_runner
+
+        pjob = PJobConfig.create(
+            code="zima-cr",
+            name="Zima CR",
+            agent="pi-cr-agent",
+            workflow="cr-workflow",
+        )
+        ConfigManager().save_config("pjob", "zima-cr", pjob.to_dict())
 
         captured: dict = {}
 
@@ -314,6 +325,40 @@ class TestDispatchWorkerConcurrencyContracts:
         assert "--overrides" in captured["cmd"]
         # Parent log file handle must already be closed (critical for Windows cleanup)
         assert captured["kwargs"]["stdout"].closed is True
+
+        # Pre-written runtime state carries log_path, agent, workflow, command, and pid
+        state = ExecutionHistory().get_runtime_state("zima-cr", launched.execution_id)
+        assert state is not None
+        assert state["status"] == "running"
+        assert state["pid"] == 54321
+        assert state["agent"] == "pi-cr-agent"
+        assert state["workflow"] == "cr-workflow"
+        assert state["command"] == captured["cmd"]
+        assert state["log_path"].endswith(f"zima-cr-{launched.execution_id}.log")
+
+    def test_default_background_runner_launcher_marks_runtime_state_failed_on_spawn_error(
+        self, isolated_zima_home, monkeypatch
+    ):
+        """Spawn OSError marks pre-written runtime state failed (no ghost running entry)."""
+        from zima.execution.history import ExecutionHistory
+        from zima.queue.dispatcher import launch_pjob_background_runner
+
+        def _failing_popen(cmd, **kwargs):
+            raise OSError("spawn failed")
+
+        monkeypatch.setattr("zima.queue.dispatcher.subprocess.Popen", _failing_popen)
+        store = DispatchQueueStore()
+        task = store.enqueue(thread_key="github:pr:o/r#6", pjob_code="zima-cr")
+
+        with pytest.raises(OSError, match="spawn failed"):
+            launch_pjob_background_runner(task)
+
+        history = ExecutionHistory()
+        assert history.get_all_running() == []
+        records = history.get_history("zima-cr", limit=5)
+        assert len(records) == 1
+        assert records[0].status == "failed"
+        assert "spawn failed" in records[0].error_detail
 
 
 class TestWebhookQueueIntegrationAndCli:

@@ -8,11 +8,13 @@ import sys
 import threading
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from zima.config.manager import ConfigManager
 from zima.execution.history import ExecutionHistory, _is_pid_alive
 from zima.execution.process_control import terminate_process
-from zima.models.pjob import Overrides
+from zima.models.pjob import Overrides, PJobConfig
 from zima.queue.store import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_MAX_CONCURRENCY,
@@ -43,7 +45,10 @@ def launch_pjob_background_runner(task: DispatchTask) -> LaunchedTask:
     Unlike ``zima pjob run`` (which double-forks and exits immediately), spawning
     ``background_runner`` directly keeps a handle to the real long-lived worker
     process so concurrency limits, per-thread locks, and PID-based crash recovery
-    accurately reflect true execution duration.
+    accurately reflect true execution duration. Pre-writes the initial
+    ``ExecutionHistory`` runtime state (with ``log_path``, ``agent``,
+    ``workflow``, ``command``, and ``pid``) so ``zima pjob ps`` / ``status``
+    display full metadata identical to ``zima pjob run`` and ``DaemonScheduler``.
     """
     execution_id = str(uuid.uuid4())[:8]
     overrides = Overrides(variable_values={k: str(v) for k, v in task.variables.items()})
@@ -52,6 +57,18 @@ def launch_pjob_background_runner(task: DispatchTask) -> LaunchedTask:
     log_dir = get_zima_home() / "logs" / "background"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{task.pjob_code}-{execution_id}.log"
+    started_at = datetime.now(timezone.utc).astimezone().isoformat()
+
+    agent_code = ""
+    workflow_code = ""
+    try:
+        manager = ConfigManager()
+        if manager.config_exists("pjob", task.pjob_code):
+            pjob_cfg = PJobConfig.from_dict(manager.load_config("pjob", task.pjob_code))
+            agent_code = pjob_cfg.spec.agent or ""
+            workflow_code = pjob_cfg.spec.workflow or ""
+    except Exception:  # noqa: BLE001 - best-effort metadata enrichment
+        pass
 
     cmd = [
         sys.executable,
@@ -64,6 +81,29 @@ def launch_pjob_background_runner(task: DispatchTask) -> LaunchedTask:
         overrides_json,
     ]
 
+    history = ExecutionHistory()
+    history.write_runtime_state(
+        task.pjob_code,
+        execution_id,
+        {
+            "execution_id": execution_id,
+            "pjob_code": task.pjob_code,
+            "status": "running",
+            "pid": None,
+            "command": cmd,
+            "started_at": started_at,
+            "finished_at": None,
+            "duration_seconds": None,
+            "returncode": None,
+            "stdout_preview": "",
+            "stderr_preview": "",
+            "error_detail": "",
+            "log_path": str(log_path),
+            "agent": agent_code,
+            "workflow": workflow_code,
+        },
+    )
+
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
     }
@@ -74,11 +114,23 @@ def launch_pjob_background_runner(task: DispatchTask) -> LaunchedTask:
     else:
         popen_kwargs["start_new_session"] = True
 
-    log_file = open(log_path, "w", encoding="utf-8")
     try:
-        proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **popen_kwargs)
-    finally:
-        log_file.close()
+        log_file = open(log_path, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **popen_kwargs)
+        finally:
+            log_file.close()
+    except Exception as exc:
+        history.update_runtime_state(
+            task.pjob_code,
+            execution_id,
+            status="failed",
+            error_detail=str(exc),
+            finished_at=datetime.now(timezone.utc).astimezone().isoformat(),
+        )
+        raise
+
+    history.update_runtime_state(task.pjob_code, execution_id, pid=proc.pid)
 
     return LaunchedTask(
         pid=proc.pid,
