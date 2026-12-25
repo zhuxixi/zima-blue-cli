@@ -1029,6 +1029,7 @@ zima serve [OPTIONS] COMMAND [ARGS]...
 | `repo` | `--repo` | TEXT | no | `` | — | yes | no |
 | `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
 | `port` | `--port` | INTEGER | no | `8765` | — | no | no |
+| `host` | `--host` | TEXT | no | `127.0.0.1` | — | no | no |
 | `secret` | `--secret` | TEXT | no | — | — | no | no |
 | `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
 | `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |

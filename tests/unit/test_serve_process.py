@@ -35,6 +35,7 @@ from zima.serve.runtime import (
     build_routes,
     read_pid_file,
     remove_pid_file_if_owned,
+    validate_bind_host,
     validate_gateway_config,
     write_pid_file_atomic,
 )
@@ -117,6 +118,50 @@ class TestGatewayValidation:
         )
         cfg = GatewayConfig(schedule="idle-sched")
         assert validate_gateway_config(cfg, config_store=config_manager) == []
+
+    def test_validate_bind_host_and_non_loopback_secret_guard(self):
+        assert validate_bind_host("127.0.0.1") == (True, True, "")
+        assert validate_bind_host("localhost") == (True, True, "")
+        assert validate_bind_host("0.0.0.0") == (True, False, "")
+        for bad in ("", "   ", "example.com", "127.0.0.1 0.0.0.0", "::1"):
+            ok, _, err = validate_bind_host(bad)
+            assert ok is False
+            assert err
+
+        # Non-loopback host + --allow-no-secret must fail closed.
+        cfg_insecure = GatewayConfig(
+            host="0.0.0.0",
+            routes=[PjobRoute(code="cr-job")],
+            allow_no_secret=True,
+        )
+        errors = validate_gateway_config(cfg_insecure)
+        assert any("--allow-no-secret" in e for e in errors)
+
+        # Non-loopback host WITH secret is valid.
+        cfg_secure = GatewayConfig(
+            host="0.0.0.0",
+            routes=[PjobRoute(code="cr-job")],
+            secret="s3cr3t",
+        )
+        assert validate_gateway_config(cfg_secure) == []
+
+    def test_cli_respects_zima_serve_port_and_host_envvars(self, monkeypatch):
+        captured: list[GatewayConfig] = []
+
+        def fake_run_gateway(cfg: GatewayConfig, **kwargs):
+            captured.append(cfg)
+
+        monkeypatch.setattr("zima.commands.serve.run_gateway", fake_run_gateway)
+        monkeypatch.setenv("ZIMA_SERVE_PORT", "9123")
+        monkeypatch.setenv("ZIMA_SERVE_HOST", "0.0.0.0")
+        monkeypatch.setenv("ZIMA_WEBHOOK_SECRET", "env-secret")
+
+        result = runner.invoke(app, ["serve", "--foreground", "--pjob", "demo-cr"])
+        assert result.exit_code == 0, strip_ansi(result.stdout)
+        assert len(captured) == 1
+        assert captured[0].port == 9123
+        assert captured[0].host == "0.0.0.0"
+        assert captured[0].secret == "env-secret"
 
     def test_missing_schedule_rejected(self, config_manager):
         cfg = GatewayConfig(schedule="does-not-exist")

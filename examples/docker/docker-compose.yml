@@ -1,0 +1,75 @@
+# Example Docker Compose stack for running Zima Blue CLI without systemd (#313).
+#
+# Quick start:
+#   cp examples/docker/.env.example examples/docker/.env
+#   # Edit examples/docker/.env with your ZIMA_WEBHOOK_SECRET and SMEE_URL
+#   docker compose -f examples/docker/docker-compose.yml up -d --build
+#
+# Full guide: docs/guides/docker.md
+
+services:
+  zima-gateway:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      # Match host UID/GID if using a host bind mount for ZIMA_HOME:
+      # args:
+      #   ZIMA_UID: 1000
+      #   ZIMA_GID: 1000
+    image: zima-blue-cli:local
+    container_name: zima-gateway
+    restart: unless-stopped
+    # Allow enough time for in-flight HTTP requests (5s) plus scheduled PJob
+    # graceful termination (20s) before Docker escalates to SIGKILL.
+    stop_grace_period: 30s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ZIMA_HOME: /data/.zima
+      ZIMA_SERVE_PORT: "${ZIMA_SERVE_PORT:-8765}"
+      # Keep 127.0.0.1 when using --smee-url (zero exposed ports).
+      # Set ZIMA_SERVE_HOST=0.0.0.0 only if publishing the port to a reverse
+      # proxy or host loopback (requires ZIMA_WEBHOOK_SECRET; --allow-no-secret
+      # is rejected on non-loopback binds).
+      ZIMA_SERVE_HOST: "${ZIMA_SERVE_HOST:-127.0.0.1}"
+      ZIMA_WEBHOOK_SECRET: "${ZIMA_WEBHOOK_SECRET:?Set ZIMA_WEBHOOK_SECRET in .env or shell}"
+      # Provider API keys (inject via .env or Docker secrets, never bake into image):
+      # ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      # KIMI_API_KEY: "${KIMI_API_KEY:-}"
+      # GH_TOKEN: "${GH_TOKEN:-}"
+    # Mode A (default): smee.io relay inside container — no host port needed.
+    command:
+      - zima
+      - serve
+      - --foreground
+      - --smee-url
+      - "${SMEE_URL:?Set SMEE_URL in .env or shell}"
+      - --pjob
+      - "${ZIMA_PJOB:-demo-cr}"
+      # Optional: bind PJob to a specific repo (pair 1:1 with --pjob):
+      # - --repo
+      # - "owner/repo"
+      # Optional: co-host a 32-cycle DaemonScheduler in the same container:
+      # - --schedule
+      # - "daily-schedule"
+    # Mode B (optional): direct webhook delivery via host loopback / reverse proxy.
+    # Requires ZIMA_SERVE_HOST=0.0.0.0 and ZIMA_WEBHOOK_SECRET.
+    # ports:
+    #   - "127.0.0.1:${ZIMA_SERVE_PORT:-8765}:${ZIMA_SERVE_PORT:-8765}"
+    volumes:
+      # Persistent ZIMA_HOME storing configs/, history/, logs/, and serve/ state.
+      # Swap to a bind mount (e.g. ~/.zima:/data/.zima) to share host YAML configs.
+      - zima_home:/data/.zima
+      # Optional read-only mounts for external Git/GitHub CLI credentials:
+      # - ~/.gitconfig:/home/zima/.gitconfig:ro
+      # - ~/.config/gh:/home/zima/.config/gh:ro
+    healthcheck:
+      test: ["CMD", "/opt/venv/bin/python", "-m", "zima.serve.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  zima_home:

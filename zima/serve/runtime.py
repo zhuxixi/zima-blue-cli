@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import sys
@@ -28,6 +29,7 @@ class GatewayConfig:
     """Configuration for a unified ``zima serve`` gateway instance."""
 
     port: int = 8765
+    host: str = "127.0.0.1"
     routes: list[PjobRoute] = field(default_factory=list)
     secret: Optional[str] = None
     allow_no_secret: bool = False
@@ -40,6 +42,30 @@ class GatewayConfig:
     def webhook_enabled(self) -> bool:
         """Return True when at least one webhook PJob route is configured."""
         return bool(self.routes)
+
+
+def validate_bind_host(host: str) -> tuple[bool, bool, str]:
+    """Validate a gateway bind host and report ``(is_valid, is_loopback, error)``.
+
+    Accepts ``localhost`` and valid IPv4 addresses (e.g. ``127.0.0.1`` or
+    ``0.0.0.0`` for container port-publishing). Rejects empty strings,
+    hostnames, and unsupported IPv6 literals fail-closed.
+    """
+    if not isinstance(host, str) or not host or any(ch.isspace() for ch in host):
+        return False, False, "must be 'localhost' or a valid IPv4 address (e.g. 127.0.0.1, 0.0.0.0)"
+    if host.lower() == "localhost":
+        return True, True, ""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False, False, "must be 'localhost' or a valid IPv4 address (e.g. 127.0.0.1, 0.0.0.0)"
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return (
+            False,
+            False,
+            "only IPv4 addresses (e.g. 127.0.0.1, 0.0.0.0) or 'localhost' are supported",
+        )
+    return True, addr.is_loopback, ""
 
 
 def validate_smee_url(url: str) -> tuple[bool, str]:
@@ -96,6 +122,15 @@ def validate_gateway_config(
 
     if isinstance(cfg.port, bool) or not isinstance(cfg.port, int) or not (1 <= cfg.port <= 65535):
         errors.append(f"Invalid --port '{cfg.port}': expected an integer between 1 and 65535")
+
+    host_valid, host_is_loopback, host_err = validate_bind_host(cfg.host)
+    if not host_valid:
+        errors.append(f"Invalid --host '{cfg.host}': {host_err}")
+    elif not host_is_loopback and cfg.allow_no_secret:
+        errors.append(
+            "--allow-no-secret is only permitted on loopback hosts (e.g. 127.0.0.1); "
+            "set ZIMA_WEBHOOK_SECRET when binding to a non-loopback address."
+        )
 
     if not cfg.routes and not cfg.schedule:
         errors.append("At least one of --pjob or --schedule is required")
@@ -303,10 +338,13 @@ def run_gateway(
             "schedule": _schedule_snapshot(scheduler, cfg.schedule),
         }
 
+    bind_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
+    loopback_target = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
+
     def _on_listening() -> None:
         nonlocal scheduler_thread
         if cfg.smee_url:
-            target_url = f"http://127.0.0.1:{cfg.port}/webhook"
+            target_url = f"http://{loopback_target}:{cfg.port}/webhook"
             threading.Thread(
                 target=_run_smee_forwarder,
                 args=(cfg.smee_url, target_url, cfg.secret, stop_event),
@@ -326,7 +364,7 @@ def run_gateway(
                 cfg.pid_file,
                 {
                     "pid": os.getpid(),
-                    "host": "127.0.0.1",
+                    "host": loopback_target,
                     "port": cfg.port,
                     "started_at": datetime.now(timezone.utc).astimezone().isoformat(),
                     "webhook_enabled": cfg.webhook_enabled,
@@ -339,6 +377,7 @@ def run_gateway(
     try:
         run_server(
             port=cfg.port,
+            host=bind_host,
             routes=cfg.routes,
             secret=cfg.secret,
             skip_draft=cfg.skip_draft,

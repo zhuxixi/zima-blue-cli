@@ -44,6 +44,7 @@ def _enable_line_buffered_stdout() -> None:
 def _build_validated_config(
     *,
     port: int,
+    host: str = "127.0.0.1",
     pjob: List[str],
     repo: List[str],
     smee_url: Optional[str],
@@ -60,6 +61,7 @@ def _build_validated_config(
 
     cfg = GatewayConfig(
         port=port,
+        host=host,
         routes=routes,
         secret=secret,
         allow_no_secret=allow_no_secret,
@@ -97,7 +99,18 @@ def serve_callback(
         help="Repo (owner/name) paired 1:1 with --pjob; omit for broadcast mode",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
-    port: int = typer.Option(DEFAULT_SERVE_PORT, "--port", help="Local HTTP control/webhook port"),
+    port: int = typer.Option(
+        DEFAULT_SERVE_PORT,
+        "--port",
+        envvar="ZIMA_SERVE_PORT",
+        help="Local HTTP control/webhook port (or ZIMA_SERVE_PORT env var)",
+    ),
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        envvar="ZIMA_SERVE_HOST",
+        help="Bind host for foreground mode (default 127.0.0.1; use 0.0.0.0 inside containers)",
+    ),
     secret: Optional[str] = typer.Option(
         None,
         "--secret",
@@ -133,6 +146,7 @@ def serve_callback(
     _enable_line_buffered_stdout()
     cfg = _build_validated_config(
         port=port,
+        host=host,
         pjob=pjob,
         repo=repo,
         smee_url=smee_url,
@@ -142,21 +156,24 @@ def serve_callback(
         schedule=schedule,
     )
 
+    display_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
+    health_host = "127.0.0.1" if display_host == "0.0.0.0" else display_host
+
     def _on_ready() -> None:
         if cfg.smee_url:
             console.print(
                 f"[green]✓[/green] Connected to smee.io, forwarding to "
-                f"http://127.0.0.1:{cfg.port}/webhook"
+                f"http://{health_host}:{cfg.port}/webhook"
             )
         if cfg.webhook_enabled:
             console.print(
                 f"[green]✓[/green] Gateway webhook listening on "
-                f"http://127.0.0.1:{cfg.port}/webhook ({len(cfg.routes)} route(s))"
+                f"http://{display_host}:{cfg.port}/webhook ({len(cfg.routes)} route(s))"
             )
         if cfg.schedule:
             console.print(f"[green]✓[/green] Gateway scheduler active (schedule: {cfg.schedule})")
         console.print(
-            f"[green]✓[/green] Gateway control plane ready at http://127.0.0.1:{cfg.port}/health"
+            f"[green]✓[/green] Gateway control plane ready at http://{health_host}:{cfg.port}/health"
         )
 
     try:
@@ -175,7 +192,12 @@ def start_cmd(
         help="Repo (owner/name) paired 1:1 with --pjob; omit for broadcast mode",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
-    port: int = typer.Option(DEFAULT_SERVE_PORT, "--port", help="Local HTTP control/webhook port"),
+    port: int = typer.Option(
+        DEFAULT_SERVE_PORT,
+        "--port",
+        envvar="ZIMA_SERVE_PORT",
+        help="Local HTTP control/webhook port (or ZIMA_SERVE_PORT env var)",
+    ),
     secret: Optional[str] = typer.Option(
         None,
         "--secret",

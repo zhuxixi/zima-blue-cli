@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from zima.execution.history import ExecutionHistory
-from zima.execution.process_control import OUTCOME_EXITED, terminate_process
+from zima.execution.process_control import OUTCOME_EXITED, _group_gone, terminate_process
 from zima.models.schedule import ScheduleConfig
 from zima.utils import get_zima_home
 
@@ -350,13 +350,53 @@ class DaemonScheduler:
             timer.cancel()
         self._timers.clear()
 
+    def _reap_finished_pjobs(self) -> list[str]:
+        """Non-blockingly reap exited direct PJob children without losing stray pgids.
+
+        On POSIX, ``proc.poll()`` immediately reaps an exited direct child so
+        it does not linger as a ``<defunct>`` zombie until the next stage
+        transition. We only drop the entry from ``active_pjobs`` and close its
+        log handle once the process group is also empty (``_group_gone``),
+        preserving stage-end ``killpg`` cleanup for any stray same-pgid
+        descendants.
+        """
+        reaped: list[str] = []
+        with self._lock:
+            for code, proc in list(self.active_pjobs.items()):
+                try:
+                    rc = proc.poll()
+                except Exception:
+                    rc = -1
+                if rc is None:
+                    continue
+                if sys.platform != "win32":
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int) and pid > 0 and not _group_gone(pid):
+                        continue
+                self.active_pjobs.pop(code, None)
+                self._execution_ids.pop(code, None)
+                log_fh = self._pjob_log_handles.pop(code, None)
+                if log_fh:
+                    try:
+                        log_fh.close()
+                    except OSError:
+                        pass
+                reaped.append(code)
+            if reaped:
+                try:
+                    self._save_state()
+                except OSError:
+                    pass
+        return reaped
+
     def _sleep(self, seconds: float) -> None:
-        """Sleep in small chunks so stop() is responsive."""
+        """Sleep in small chunks so stop() is responsive and exited PJobs are reaped."""
         end = time.time() + seconds
         while time.time() < end and self.running:
             if self._stop_check and self._stop_check():
                 break
-            time.sleep(min(1.0, end - time.time()))
+            self._reap_finished_pjobs()
+            time.sleep(min(1.0, max(0.0, end - time.time())))
 
     def _current_cycle_num(self, dt: datetime) -> int:
         """Compute which 45-minute cycle we're in (0-31) based on midnight."""
