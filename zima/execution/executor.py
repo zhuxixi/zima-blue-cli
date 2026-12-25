@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import queue
 import re
@@ -22,47 +21,36 @@ from zima.config.manager import ConfigManager
 from zima.execution.actions_runner import (
     ActionsRunner,
     SkipAction,
-    normalize_pr_number,
-    pr_number_ok,
-    repo_ok,
 )
 from zima.execution.failure_guard import (
     FailureGuard,
     GuardStateError,
     classify_execution_result,
     has_valid_review_signal,
-    normalize_target,
 )
 from zima.execution.history import ExecutionHistory
 from zima.execution.process_control import terminate_process
+from zima.execution.target_resolver import (
+    _DISCOVERED_TEXT_MAX_BYTES,
+    ExecutionTarget,
+    reconcile_post_exec_pr_env,
+    resolve_execution_target,
+    sanitize_pr_dynamic_vars,
+    truncate_utf8_bytes,
+)
 from zima.execution.usage_collector import collect_usage
 from zima.models.config_bundle import ConfigBundle
 from zima.models.pjob import Overrides, PJobConfig
 from zima.review.parser import ReviewParser
 from zima.utils import generate_timestamp, get_zima_home
 
-# Well-formed owner/name (same charset contract as zima.webhook.payload's
-# repo allow-list). Scan-provided repo values must match before they may
-# drive rendering or postExec gh targets (#158).
-
-# Byte-based cap for free-text scan values (pr_title/pr_url/pr_diff).
-# The kernel limits a single argv/envp string to MAX_ARG_STRLEN = 131072
-# BYTES (incl. the "KEY=" prefix and trailing NUL), so a char-based cap
-# cannot bound byte length for CJK text (1 char = 3 bytes UTF-8) — #158's
-# 1 MiB char cap never actually prevented E2BIG (#201).
-_DISCOVERED_TEXT_MAX_BYTES = 100_000
-
-
-def truncate_utf8_bytes(text: str, limit: int) -> str:
-    """Truncate text to at most ``limit`` UTF-8 bytes without splitting a
-    codepoint; the partial tail is dropped via errors="ignore" (#201).
-
-    The kernel counts envp strings in bytes, so env-injected free text must
-    be capped in bytes, not characters.
-    """
-    if limit < 0:
-        raise ValueError(f"limit must be >= 0, got {limit}")
-    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+__all__ = [
+    "_DISCOVERED_TEXT_MAX_BYTES",
+    "truncate_utf8_bytes",
+    "ExecutionStatus",
+    "ExecutionResult",
+    "PJobExecutor",
+]
 
 
 class ExecutionStatus(Enum):
@@ -119,6 +107,8 @@ class ExecutionResult:
     pid: Optional[int] = None  # 执行的进程 PID
     action_errors: list[str] = field(default_factory=list)
     scan_pr_result: Optional[dict] = None
+    target_key: Optional[str] = None
+    target_revision: Optional[str] = None
     usage: Optional[dict] = None
 
     def to_dict(self) -> dict:
@@ -405,9 +395,13 @@ class PJobExecutor:
             result.env = env_vars
 
             # 5. Execute preExec actions (before rendering so dynamic vars are available)
-            # Skip preExec in dry_run to avoid side effects (e.g. GitHub API calls)
-            if pjob.spec.actions and pjob.spec.actions.pre_exec and not dry_run:
-                try:
+            # and resolve execution target for dedup + FailureGuard (#318).
+            # Skip preExec in dry_run to avoid side effects (e.g. GitHub API calls).
+            target: Optional[ExecutionTarget] = None
+            dynamic_vars: dict = {}
+            scan_valid = True
+            try:
+                if pjob.spec.actions and pjob.spec.actions.pre_exec and not dry_run:
                     # Merge variable config values into env for {{var}} substitution
                     pre_env = env_vars.copy()
                     for k, v in bundle.get_variable_values().items():
@@ -423,229 +417,15 @@ class PJobExecutor:
                         for k, v in (runtime_overrides or Overrides()).variable_values.items()
                         if v is not None
                     }
-                    dynamic_vars = self._actions_runner.run_pre(
+                    raw_dynamic_vars = self._actions_runner.run_pre(
                         pjob.spec.actions,
                         pre_env,
                         workdir=bundle.work_dir,
                         pin_env=pin_env,
                     )
-                    # A stale/empty pr value — wherever it lives (static
-                    # spec.overrides variableValues/envVars, the runtime
-                    # overrides object, the resolved env_vars, or the Variable
-                    # config values it was deep-merged into) — must not pin
-                    # rendering + postExec to a different (or empty) PR than
-                    # the one actually scanned (#158 R6/R7). Values are
-                    # REWRITTEN to the scanned number (not popped) so the
-                    # {{pr}} alias channel also renders it. The caller's
-                    # Overrides object is never mutated: we rebind copies.
-                    # Scan-path execution with a non-empty runtime pr pin is
-                    # impossible (the pinned branch short-circuits), so any
-                    # differing value here is static/legacy.
-                    _scan_valid = True  # no pr_number -> nothing to validate
-                    if "pr_number" in dynamic_vars:
-                        _scanned_pr = normalize_pr_number(dynamic_vars["pr_number"])
-                        # Length limits are part of validity: an overlong value
-                        # is treated as invalid and discarded entirely, so the
-                        # persisted copy can never diverge (truncate) from the
-                        # in-memory value flowing through holders (#158 R14)
-                        _scan_valid = pr_number_ok(_scanned_pr)
-                        if not _scan_valid:
-                            # Third-party providers (entry-point extension) may
-                            # return PR dicts with missing/non-numeric numbers.
-                            # Single invariant: an invalid scan is discarded
-                            # ENTIRELY — every scan-discovered key (pr aliases,
-                            # repo, the pr_* family; prefix-based) is dropped so
-                            # merge-back / injection / postExec all keep
-                            # configured values, and NOTHING is persisted: no
-                            # skip-set registration, no history payload. A
-                            # persistently-broken provider is therefore retried
-                            # each cycle — accepted as the safer side of the
-                            # trade (retrying a broken scan can never act on a
-                            # wrong PR, unlike any partial trust of its
-                            # output) (#158 R13 simplification).
-                            print(
-                                f"Warning: scan returned invalid pr_number "
-                                f"(non-numeric or overlong; len={len(_scanned_pr)}); "
-                                f"discarding the scan result entirely (#158)"
-                            )
-                            dynamic_vars = {
-                                k: v
-                                for k, v in dynamic_vars.items()
-                                if k not in ("pr_number", "pr", "repo") and not k.startswith("pr_")
-                            }
-                        else:
-                            _scanned_repo = str(dynamic_vars.get("repo") or "").strip()
-                            if _scanned_repo and not repo_ok(_scanned_repo):
-                                # Same trust boundary as the finally net: a
-                                # malformed repo never enters holders — it is
-                                # dropped from dynamic_vars entirely below
-                                # (#158 R12/R13)
-                                _scanned_repo = ""
-                            bundle.overrides = copy.copy(bundle.overrides)
-                            bundle.overrides.variable_values = dict(
-                                bundle.overrides.variable_values
-                            )
-                            bundle.overrides.env_vars = dict(bundle.overrides.env_vars)
-                            if bundle.variable:
-                                bundle.variable = copy.copy(bundle.variable)
-                                bundle.variable.values = dict(bundle.variable.values)
-                            _changed: set = set()
-                            for _holder in (
-                                bundle.overrides.variable_values,
-                                bundle.overrides.env_vars,
-                                env_vars,
-                            ):
-                                for _k in ("pr_number", "pr"):
-                                    if _k not in _holder:
-                                        continue
-                                    _raw = str(_holder[_k])
-                                    if _raw == _scanned_pr:
-                                        continue  # already in canonical form
-                                    _holder[_k] = _scanned_pr
-                                    # Warn only when the normalized value points
-                                    # at a DIFFERENT PR; same-PR format variants
-                                    # ('#123', padded) rewrite silently (#158 R8)
-                                    if normalize_pr_number(_raw) != _scanned_pr and _raw.strip():
-                                        _changed.add(_k)
-                                _cur_repo_h = str(_holder.get("repo") or "").strip()
-                                if (
-                                    _scanned_repo
-                                    and _cur_repo_h
-                                    and _cur_repo_h.lower() != _scanned_repo.lower()
-                                ):
-                                    _holder["repo"] = _scanned_repo
-                                    _changed.add("repo")
-                            if bundle.variable:
-                                for _k in ("pr_number", "pr"):
-                                    if _k in bundle.variable.values:
-                                        _raw = str(bundle.variable.values[_k])
-                                        if _raw == _scanned_pr:
-                                            continue
-                                        bundle.variable.values[_k] = _scanned_pr
-                                        if (
-                                            normalize_pr_number(_raw) != _scanned_pr
-                                            and _raw.strip()
-                                        ):
-                                            _changed.add(_k)
-                                _cur_repo_v = str(bundle.variable.values.get("repo") or "").strip()
-                                if (
-                                    _scanned_repo
-                                    and _cur_repo_v
-                                    and _cur_repo_v.lower() != _scanned_repo.lower()
-                                ):
-                                    bundle.variable.values["repo"] = _scanned_repo
-                                    _changed.add("repo")
-                            if _changed:
-                                print(
-                                    f"Warning: stale/empty override/config value(s) "
-                                    f"{sorted(_changed)} differ from scanned "
-                                    f"pr_number={_scanned_pr}; using the scanned "
-                                    f"value for rendering and postExec"
-                                )
-                            # Canonicalize the scan values themselves so the
-                            # later inject_dynamic_vars cannot overwrite the
-                            # holder rewrites with the raw ('#N', padded) forms
-                            # (#158 R9/R10). A repo rejected by the format gate
-                            # is removed entirely — never backfilled as ""
-                            # over configured values (#158 R12).
-                            dynamic_vars = {
-                                **dynamic_vars,
-                                "pr_number": _scanned_pr,
-                            }
-                            if _scanned_repo:
-                                dynamic_vars["repo"] = _scanned_repo
-                            else:
-                                # Empty/whitespace-only/malformed scanned repo:
-                                # drop the key loudly so env merge + inject
-                                # keep the configured value (#158 R12/R13/R19)
-                                print(
-                                    "Warning: scan returned invalid repo "
-                                    "(format/length gate failed); dropping it "
-                                    "— configured repo will be used (#158)"
-                                )
-                                dynamic_vars.pop("repo", None)
-                    # Single-sink repo gate: whatever shape run_pre returned
-                    # (repo with or without pr_number, third-party providers
-                    # included), the repo that flows into merge/inject/persist
-                    # always passed the format+length gate — the invariant does
-                    # not rely on run_pre always emitting both keys (#158 R19).
-                    _KEYS_PR = ("pr_number", "pr")
-
-                    # pr validity via the shared predicate (issue 3)
-
-                    for _pk in _KEYS_PR:
-                        # Alias-family single sink: a run_pre return shape with
-                        # pr (or pr-only) but no pr_number bypasses the gate
-                        # above; validate here or drop, mirroring the repo gate
-                        # (#158 R20: issue 67). len() reports the RAW input so
-                        # '####' (normalizes empty) is not reported as len=0
-                        # (#158 R21: issue 71).
-                        if _pk in dynamic_vars:
-                            _raw_pk = str(dynamic_vars[_pk])
-                            _pv = normalize_pr_number(_raw_pk)
-                            if _pv and pr_number_ok(_pv):
-                                dynamic_vars[_pk] = _pv
-                            else:
-                                print(
-                                    f"Warning: discovered {_pk} is invalid "
-                                    f"(non-numeric or overlong; len={len(_raw_pk)}); "
-                                    f"dropping it (#158)"
-                                )
-                                dynamic_vars.pop(_pk, None)
-                    # Alias reconciliation: pr_number is authoritative (it
-                    # won the gate above or is the runtime override — which
-                    # has the HIGHEST precedence and also wins here); a
-                    # differing pr is stale and silently synced (#158 R21/R23)
-                    _auth_pr = normalize_pr_number(
-                        bundle.overrides.variable_values.get("pr_number")
-                        or dynamic_vars.get("pr_number")
-                        or ""
+                    dynamic_vars, scan_valid = sanitize_pr_dynamic_vars(
+                        raw_dynamic_vars, bundle, env_vars
                     )
-                    # The authoritative value must itself be valid before it
-                    # may override the alias (#158 R24: issue 18)
-                    if not pr_number_ok(_auth_pr):
-                        _auth_pr = ""
-                    if _auth_pr and "pr" in dynamic_vars:
-                        dynamic_vars["pr"] = _auth_pr
-                    if "pr_url" in dynamic_vars:
-                        _pu = str(dynamic_vars.get("pr_url") or "").strip()
-                        if _pu and not (
-                            _pu.lower().startswith("https://") or _pu.lower().startswith("http://")
-                        ):
-                            print(
-                                f"Warning: discovered pr_url is invalid "
-                                f"(scheme gate failed; len={len(_pu)}); "
-                                f"dropping it (#158 R23/R24)"
-                            )
-                            dynamic_vars.pop("pr_url", None)
-                    if "repo" in dynamic_vars:
-                        _dv_repo = str(dynamic_vars.get("repo") or "").strip()
-                        if _dv_repo and repo_ok(_dv_repo):
-                            dynamic_vars["repo"] = _dv_repo
-                        else:
-                            print(
-                                f"Warning: discovered repo is invalid "
-                                f"(format/length gate failed; len={len(_dv_repo)}); "
-                                f"dropping it — configured repo will be used (#158)"
-                            )
-                            dynamic_vars.pop("repo", None)
-
-                    # Remaining scan-discovered values (pr_title / pr_url /
-                    # pr_diff) are provider/author-controlled free text: cap
-                    # them BYTES-wise before they enter the agent subprocess
-                    # env (E2BIG / MAX_ARG_STRLEN is a per-string byte limit)
-                    # and Jinja2 rendering. A cap hit means a pathological
-                    # payload, so the value is truncated loudly (#201).
-                    for _dk in [k for k in dynamic_vars if k.startswith("pr_")]:
-                        _dv = str(dynamic_vars[_dk])
-                        if len(_dv.encode("utf-8")) > _DISCOVERED_TEXT_MAX_BYTES:
-                            print(
-                                f"Warning: discovered {_dk} exceeds "
-                                f"{_DISCOVERED_TEXT_MAX_BYTES} bytes "
-                                f"(len={len(_dv)} chars); truncating (#201)"
-                            )
-                            dynamic_vars[_dk] = truncate_utf8_bytes(_dv, _DISCOVERED_TEXT_MAX_BYTES)
-
                     # Merge discovered vars into env (for postExec substitution)
                     # Skip keys that already exist in runtime overrides (higher priority)
                     for key, value in dynamic_vars.items():
@@ -656,124 +436,32 @@ class PJobExecutor:
                             env_vars[key] = value
                     # Merge discovered vars into bundle (for Jinja2 rendering)
                     bundle.inject_dynamic_vars(dynamic_vars)
-                    # Persist scan_pr_result for skip logic (valid scans only;
-                    # invalid scans persist nothing — see the branch above)
-                    _persistable_pr = normalize_pr_number(dynamic_vars.get("pr_number") or "")
-                    _persistable_repo = str(dynamic_vars.get("repo") or "").strip()
-                    # head_sha only exists for webhook-triggered runs
-                    # (--set-var=head_sha); normalize to lowercase hex.
-                    _persistable_head = (
-                        str(bundle.overrides.variable_values.get("head_sha") or "").strip().lower()
+
+                target = resolve_execution_target(
+                    pjob_code=pjob_code,
+                    dynamic_vars=dynamic_vars,
+                    scan_valid=scan_valid,
+                    runtime_overrides=runtime_overrides,
+                    bundle_overrides=bundle.overrides,
+                )
+                if target is not None:
+                    self._persist_and_guard_target(
+                        pjob_code=pjob_code,
+                        execution_id=execution_id,
+                        target=target,
+                        result=result,
+                        dry_run=dry_run,
+                        dedup_off=dedup_off,
+                        failure_guard_off=bool(
+                            runtime_overrides and runtime_overrides.failure_guard_off
+                        ),
                     )
-                    if _scan_valid and (_persistable_pr or _persistable_repo):
-                        # Not persisted for invalid scans: a garbage pr_number
-                        # would pollute the (repo, pr_number) failure skip-set
-                        # with an empty/garbage key that never matches a real
-                        # candidate PR (#158 R10)
-                        # Values are already length-validated upstream
-                        # (<=64 / <=256), so the persisted copy is identical
-                        # to the in-memory one (#158 R14)
-                        # Empty-string fields are omitted (not persisted as
-                        # dead skip-set entries, #158 R22)
-                        result.scan_pr_result = {
-                            k: v
-                            for k, v in {
-                                "repo": _persistable_repo,
-                                "pr_number": _persistable_pr,
-                                "head_sha": _persistable_head,
-                            }.items()
-                            if v
-                        }
-                        # Persist immediately: concurrent streams (webhook /
-                        # manual / daemon) must see this target while the
-                        # agent is still running (#181). dry_run writes
-                        # nothing (it renders only). Read-merge-write:
-                        # update_runtime_state is a no-op when the state
-                        # file does not exist (e.g. executor invoked
-                        # directly without the CLI layer writing it first).
-                        if not dry_run:
-                            _state = self._history.get_runtime_state(pjob_code, execution_id)
-                            if _state is None:
-                                _state = {
-                                    "execution_id": execution_id,
-                                    "pjob_code": pjob_code,
-                                    "status": "running",
-                                    "pid": os.getpid(),
-                                    "started_at": result.started_at,
-                                }
-                            _state["scan_pr_result"] = result.scan_pr_result
-                            self._history.write_runtime_state(pjob_code, execution_id, _state)
-                        # Same-(repo, pr, head) dedup guard (#181): skip when
-                        # another stream is already reviewing this target
-                        # (running) or reviewed it recently (success within
-                        # the window). Runs inside the preExec try block so
-                        # SkipAction yields SKIPPED (no postExec, no label
-                        # changes).
-                        if not dry_run and not dedup_off and result.scan_pr_result:
-                            _dup = self._history.find_recent_duplicate(
-                                pjob_code=pjob_code,
-                                repo=result.scan_pr_result.get("repo", ""),
-                                pr_number=result.scan_pr_result.get("pr_number", ""),
-                                head_sha=result.scan_pr_result.get("head_sha", ""),
-                                exclude_execution_id=execution_id,
-                            )
-                            if _dup:
-                                _dup_spr = _dup.get("scan_pr_result") or {}
-                                raise SkipAction(
-                                    "dedup: duplicate review skipped — execution "
-                                    f"'{_dup.get('execution_id')}' "
-                                    f"(status={_dup.get('status')}) already covers "
-                                    f"({_dup_spr.get('repo')}, PR "
-                                    f"#{_dup_spr.get('pr_number')}); re-run with "
-                                    "--dedup-off to force"
-                                )
-                        # Failure guard (#202): stop burning paid calls on a
-                        # target whose recent executions produced no valid
-                        # review. Independent of the dedup guard above:
-                        # --dedup-off bypasses dedup ONLY; only the explicit
-                        # failure-guard override bypasses this check.
-                        # Same predicate as the finally-block recording below
-                        # (repo AND pr_number): a repo-only scan would probe a
-                        # bucket that is never written.
-                        _fg_spr = result.scan_pr_result or {}
-                        if (
-                            not dry_run
-                            and _fg_spr.get("repo")
-                            and _fg_spr.get("pr_number")
-                            and not (runtime_overrides and runtime_overrides.failure_guard_off)
-                        ):
-                            _fg_target = normalize_target(
-                                pjob_code=pjob_code,
-                                repo=_fg_spr.get("repo", ""),
-                                pr_number=_fg_spr.get("pr_number", ""),
-                                head_sha=_fg_spr.get("head_sha", ""),
-                            )
-                            try:
-                                _fg_reason = FailureGuard().check(_fg_target)
-                                _fg_status = "cooldown_skip"
-                            except GuardStateError as _fg_exc:
-                                _fg_reason = (
-                                    "failure-guard: state unreadable — refusing to "
-                                    f"start a paid execution (fail closed): {_fg_exc}"
-                                )
-                                _fg_status = "guard_error"
-                            if _fg_reason:
-                                self._history.update_runtime_state(
-                                    pjob_code,
-                                    execution_id,
-                                    failure_guard={
-                                        "status": _fg_status,
-                                        "target": _fg_target.to_dict(),
-                                        "reason": _fg_reason,
-                                    },
-                                )
-                                raise SkipAction(_fg_reason)
-                except SkipAction as e:
-                    result.status = ExecutionStatus.SKIPPED
-                    result.returncode = 0
-                    result.stderr = str(e)
-                    result.finished_at = generate_timestamp()
-                    return result
+            except SkipAction as e:
+                result.status = ExecutionStatus.SKIPPED
+                result.returncode = 0
+                result.stderr = str(e)
+                result.finished_at = generate_timestamp()
+                return result
 
             # 6. Render workflow template (after preExec so dynamic vars are available)
             prompt_file = self._render_workflow(bundle, temp_dir)
@@ -870,57 +558,9 @@ class PJobExecutor:
                             for k, v in _bundle.overrides.variable_values.items():
                                 if v is not None:
                                     action_env.setdefault(k, str(v))
-                            # Safety net on top of the pre-merge stale-key pop:
-                            # whatever pr/pr_number value action_env ended up
-                            # with, the actually-scanned PR must win (#158 R4/R6:
-                            # alias symmetry, '#'-normalization, no raw echo,
-                            # empty-override bypass).
-                            _spr = getattr(result, "scan_pr_result", None) or {}
-                            _scanned = normalize_pr_number(_spr.get("pr_number") or "")
-                            if _scanned and not pr_number_ok(_scanned):
-                                # Same validation as the pre-merge rewrite: an
-                                # invalid (non-numeric or overlong) scan value
-                                # must not be forced into postExec substitution
-                                # (#158 R9/R18)
-                                print(
-                                    f"Warning: scan returned invalid pr_number "
-                                    f"(non-numeric or overlong; len={len(_scanned)}); "
-                                    f"skipping pr correction in postExec"
-                                )
-                                _scanned = ""
-                            if _scanned:
-                                for _k in ("pr_number", "pr"):
-                                    _cur = normalize_pr_number(action_env.get(_k) or "")
-                                    if _cur != _scanned:
-                                        if _cur:
-                                            print(
-                                                f"Warning: override {_k} (len={len(_cur)}) "
-                                                f"differs from scanned pr_number={_scanned}; "
-                                                f"using the scanned value for postExec"
-                                            )
-                                        action_env[_k] = _scanned
-                            # Repo correction is independent of pr_number
-                            # validity (#158 R9); case-insensitive — GitHub repo
-                            # paths are case-insensitive, format-only variants
-                            # must not warn (#158 R9)
-                            _scanned_repo = str(_spr.get("repo") or "").strip()
-                            # Only a well-formed owner/name may drive postExec
-                            # substitution — a misbehaving provider cannot
-                            # smuggle arbitrary strings into gh targets (#158 R10)
-                            if not repo_ok(_scanned_repo):
-                                _scanned_repo = ""
-                            _cur_repo = str(action_env.get("repo") or "").strip()
-                            if (
-                                _scanned_repo
-                                and _cur_repo
-                                and _cur_repo.lower() != _scanned_repo.lower()
-                            ):
-                                print(
-                                    f"Warning: override repo differs from scanned "
-                                    f"repo={_scanned_repo}; using the scanned "
-                                    f"value for postExec"
-                                )
-                                action_env["repo"] = _scanned_repo
+                            reconcile_post_exec_pr_env(
+                                action_env, getattr(result, "scan_pr_result", None)
+                            )
                         self._run_post_exec_actions(_pjob, result, action_env)
                 except Exception as e:
                     import traceback
@@ -937,73 +577,22 @@ class PJobExecutor:
                 result.status = ExecutionStatus.FAILED
                 result.returncode = 1
 
-            # Failure-guard accounting (#202): once the terminal status is
-            # final, record whether this execution produced a valid review.
-            # Skipped / dry-run executions never touch the guard; the operator
-            # override bypasses the check but still records outcomes so the
-            # streak stays truthful. Recording failures must not fail the run.
-            _fg_spr = getattr(result, "scan_pr_result", None) or {}
+            # Failure-guard accounting (#202, generalized in #318): record
+            # whether this terminal execution succeeded or counts toward
+            # cooldown. Skipped / dry-run executions never touch the guard.
+            _active_target = locals().get("target")
             if (
                 not dry_run
                 and result.status != ExecutionStatus.SKIPPED
-                and _fg_spr.get("repo")
-                and _fg_spr.get("pr_number")
+                and _active_target is not None
+                and _active_target.has_failure_guard_key
             ):
-                try:
-                    # Timeout/cancel output is diagnostic only, never a review
-                    # signal: a review signal would win over the timeout status
-                    # and wrongly clear the failure-guard streak (#244 spec §2).
-                    _fg_stdout = (
-                        ""
-                        if result.status in (ExecutionStatus.TIMEOUT, ExecutionStatus.CANCELLED)
-                        else result.stdout
-                    )
-                    _fg_outcome = classify_execution_result(
-                        status=result.status.value,
-                        returncode=result.returncode,
-                        stdout=_fg_stdout,
-                        expect_review_verdict=True,
-                    )
-                    _fg_target = normalize_target(
-                        pjob_code=pjob_code,
-                        repo=_fg_spr.get("repo", ""),
-                        pr_number=_fg_spr.get("pr_number", ""),
-                        head_sha=_fg_spr.get("head_sha", ""),
-                    )
-                    FailureGuard().record(_fg_target, _fg_outcome, execution_id=execution_id)
-                    if _fg_outcome.countable_failure:
-                        self._history.update_runtime_state(
-                            pjob_code,
-                            execution_id,
-                            failure_guard={
-                                "status": "recorded_failure",
-                                "kind": _fg_outcome.kind,
-                            },
-                        )
-                    elif _fg_outcome.clears_streak:
-                        self._history.update_runtime_state(
-                            pjob_code,
-                            execution_id,
-                            failure_guard={"status": "cleared"},
-                        )
-                except Exception as _fg_exc:  # noqa: BLE001 - observability must not fail the run
-                    print(f"Warning: failure-guard record failed: {_fg_exc}")
-                    # Spec §6.1-3: guard errors must leave a runtime-state
-                    # trace. A corrupt state file first surfacing at record
-                    # time would otherwise leave this execution unmarked
-                    # until the next run's check (#202 advisory 5).
-                    try:
-                        self._history.update_runtime_state(
-                            pjob_code,
-                            execution_id,
-                            failure_guard={
-                                "status": "guard_error",
-                                "phase": "record",
-                                "reason": str(_fg_exc),
-                            },
-                        )
-                    except Exception:  # noqa: BLE001 - observability must not fail the run
-                        pass
+                self._record_failure_guard_outcome(
+                    pjob_code=pjob_code,
+                    execution_id=execution_id,
+                    target=_active_target,
+                    result=result,
+                )
 
             # 14. Collect the usage ledger while the session files still exist
             # (the temp dir is removed right below). Fail-open by design (#213).
@@ -1033,6 +622,152 @@ class PJobExecutor:
             self._current_process = None
 
         return result
+
+    def _persist_and_guard_target(
+        self,
+        *,
+        pjob_code: str,
+        execution_id: str,
+        target: ExecutionTarget,
+        result: ExecutionResult,
+        dry_run: bool,
+        dedup_off: bool,
+        failure_guard_off: bool,
+    ) -> None:
+        """Persist target identity to runtime state and enforce dedup + FailureGuard."""
+        result.target_key = target.target_key
+        result.target_revision = target.revision or None
+        if target.kind == "pr":
+            result.scan_pr_result = target.to_scan_pr_result()
+
+        if not dry_run:
+            state = self._history.get_runtime_state(pjob_code, execution_id)
+            if state is None:
+                state = {
+                    "execution_id": execution_id,
+                    "pjob_code": pjob_code,
+                    "status": "running",
+                    "pid": os.getpid(),
+                    "started_at": result.started_at,
+                }
+            if target.kind == "pr" and result.scan_pr_result:
+                state["scan_pr_result"] = result.scan_pr_result
+            state["target_key"] = target.target_key
+            if target.revision:
+                state["target_revision"] = target.revision
+            self._history.write_runtime_state(pjob_code, execution_id, state)
+
+        if not dry_run and not dedup_off:
+            if target.kind == "pr" and result.scan_pr_result:
+                dup = self._history.find_recent_duplicate(
+                    pjob_code=pjob_code,
+                    repo=result.scan_pr_result.get("repo", ""),
+                    pr_number=result.scan_pr_result.get("pr_number", ""),
+                    head_sha=result.scan_pr_result.get("head_sha", ""),
+                    exclude_execution_id=execution_id,
+                )
+                if dup:
+                    dup_spr = dup.get("scan_pr_result") or {}
+                    raise SkipAction(
+                        "dedup: duplicate review skipped — execution "
+                        f"'{dup.get('execution_id')}' "
+                        f"(status={dup.get('status')}) already covers "
+                        f"({dup_spr.get('repo')}, PR "
+                        f"#{dup_spr.get('pr_number')}); re-run with "
+                        "--dedup-off to force"
+                    )
+            elif target.kind == "generic":
+                dup = self._history.find_recent_duplicate_target(
+                    pjob_code=pjob_code,
+                    target_key=target.target_key,
+                    revision=target.revision,
+                    exclude_execution_id=execution_id,
+                )
+                if dup:
+                    raise SkipAction(
+                        "dedup: duplicate execution skipped — execution "
+                        f"'{dup.get('execution_id')}' "
+                        f"(status={dup.get('status')}) already covers "
+                        f"target '{target.target_key}'; re-run with "
+                        "--dedup-off to force"
+                    )
+
+        if not dry_run and target.has_failure_guard_key and not failure_guard_off:
+            fg_target = target.to_failure_target()
+            try:
+                fg_reason = FailureGuard().check(fg_target)
+                fg_status = "cooldown_skip"
+            except GuardStateError as fg_exc:
+                fg_reason = (
+                    "failure-guard: state unreadable — refusing to "
+                    f"start a paid execution (fail closed): {fg_exc}"
+                )
+                fg_status = "guard_error"
+            if fg_reason:
+                self._history.update_runtime_state(
+                    pjob_code,
+                    execution_id,
+                    failure_guard={
+                        "status": fg_status,
+                        "target": fg_target.to_dict(),
+                        "reason": fg_reason,
+                    },
+                )
+                raise SkipAction(fg_reason)
+
+    def _record_failure_guard_outcome(
+        self,
+        *,
+        pjob_code: str,
+        execution_id: str,
+        target: ExecutionTarget,
+        result: ExecutionResult,
+    ) -> None:
+        """Record terminal execution outcome into FailureGuard (observability never fails run)."""
+        try:
+            # Timeout/cancel output is diagnostic only, never a review signal (#244).
+            fg_stdout = (
+                ""
+                if result.status in (ExecutionStatus.TIMEOUT, ExecutionStatus.CANCELLED)
+                else result.stdout
+            )
+            fg_outcome = classify_execution_result(
+                status=result.status.value,
+                returncode=result.returncode,
+                stdout=fg_stdout,
+                expect_review_verdict=target.expect_review_verdict,
+            )
+            fg_target = target.to_failure_target()
+            FailureGuard().record(fg_target, fg_outcome, execution_id=execution_id)
+            if fg_outcome.countable_failure:
+                self._history.update_runtime_state(
+                    pjob_code,
+                    execution_id,
+                    failure_guard={
+                        "status": "recorded_failure",
+                        "kind": fg_outcome.kind,
+                    },
+                )
+            elif fg_outcome.clears_streak:
+                self._history.update_runtime_state(
+                    pjob_code,
+                    execution_id,
+                    failure_guard={"status": "cleared"},
+                )
+        except Exception as fg_exc:  # noqa: BLE001 - observability must not fail the run
+            print(f"Warning: failure-guard record failed: {fg_exc}")
+            try:
+                self._history.update_runtime_state(
+                    pjob_code,
+                    execution_id,
+                    failure_guard={
+                        "status": "guard_error",
+                        "phase": "record",
+                        "reason": str(fg_exc),
+                    },
+                )
+            except Exception:  # noqa: BLE001 - observability must not fail the run
+                pass
 
     def _load_pjob(self, code: str) -> PJobConfig:
         """Load PJob configuration."""

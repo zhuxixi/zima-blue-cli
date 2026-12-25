@@ -97,12 +97,31 @@ class GuardStateError(Exception):
 
 @dataclass(frozen=True)
 class FailureTarget:
-    """Normalized identity of a review target."""
+    """Normalized identity of an execution target (PR review or generic target_key).
+
+    For legacy PR targets (``target_key == ""``), ``key()`` and ``to_dict()``
+    preserve the exact on-disk filename and JSON format established in #202.
+    For generic non-PR targets (``target_key != ""``), state files live under a
+    distinct ``<pjob>--target--<target_key>--<revision>`` namespace.
+    """
 
     pjob_code: str
-    repo: str
-    pr_number: str
-    head_sha: str
+    repo: str = ""
+    pr_number: str = ""
+    head_sha: str = ""
+    target_key: str = ""
+
+    @classmethod
+    def from_generic(
+        cls,
+        pjob_code: str,
+        target_key: str,
+        revision: str = "",
+    ) -> "FailureTarget":
+        """Construct a normalized generic (non-PR) FailureTarget."""
+        return normalize_generic_target(
+            pjob_code=pjob_code, target_key=target_key, revision=revision
+        )
 
     def key(self) -> str:
         """Filesystem-safe unique key for this target.
@@ -111,20 +130,37 @@ class FailureTarget:
         ``_MAX_KEY_LEN`` are truncated and suffixed with a hash of the full
         key so the filename stays unique and under the 255-byte name limit.
         """
-        full = "--".join(
-            [
-                _sanitize(self.pjob_code, "nopjob"),
-                _sanitize(self.repo.replace("/", "__"), "norepo"),
-                _sanitize(self.pr_number, "nopr"),
-                _sanitize(self.head_sha, "nohead"),
-            ]
-        )
+        if self.target_key:
+            sanitized_target = self.target_key.replace("/", "__").replace(":", "__")
+            full = "--".join(
+                [
+                    _sanitize(self.pjob_code, "nopjob"),
+                    "target",
+                    _sanitize(sanitized_target, "notarget"),
+                    _sanitize(self.head_sha, "norev"),
+                ]
+            )
+        else:
+            full = "--".join(
+                [
+                    _sanitize(self.pjob_code, "nopjob"),
+                    _sanitize(self.repo.replace("/", "__"), "norepo"),
+                    _sanitize(self.pr_number, "nopr"),
+                    _sanitize(self.head_sha, "nohead"),
+                ]
+            )
         if len(full) <= _MAX_KEY_LEN:
             return full
         digest = hashlib.sha256(full.encode("utf-8")).hexdigest()[:12]
         return f"{full[:_MAX_KEY_LEN - 14]}--{digest}"
 
     def to_dict(self) -> dict:
+        if self.target_key:
+            return {
+                "pjob": self.pjob_code,
+                "target_key": self.target_key,
+                "revision": self.head_sha,
+            }
         return {
             "pjob": self.pjob_code,
             "repo": self.repo,
@@ -134,12 +170,21 @@ class FailureTarget:
 
 
 def normalize_target(pjob_code: str, repo: str, pr_number: str, head_sha: str) -> FailureTarget:
-    """Normalize a target the same way executor scan validation does."""
+    """Normalize a PR review target the same way executor scan validation does."""
     return FailureTarget(
         pjob_code=str(pjob_code or "").strip(),
         repo=str(repo or "").strip().lower(),
         pr_number=normalize_pr_number(pr_number or ""),
         head_sha=str(head_sha or "").strip().lower(),
+    )
+
+
+def normalize_generic_target(pjob_code: str, target_key: str, revision: str = "") -> FailureTarget:
+    """Normalize a generic non-PR target (e.g. thread_key + optional revision)."""
+    return FailureTarget(
+        pjob_code=str(pjob_code or "").strip(),
+        head_sha=str(revision or "").strip().lower(),
+        target_key=str(target_key or "").strip().lower(),
     )
 
 
@@ -406,6 +451,13 @@ class FailureGuard:
             )
         if self._now() >= until:
             return None  # expired — allow this attempt; streak kept for the next failure
+        if target.target_key:
+            return (
+                f"failure-guard: cooldown active for (target={target.target_key}, "
+                f"revision={target.head_sha or 'unknown'}) after "
+                f"{state.failure_streak} invalid executions; next allowed at "
+                f"{state.cooldown_until}; override with --failure-guard-off"
+            )
         return (
             f"failure-guard: cooldown active for ({target.repo}, PR "
             f"#{target.pr_number}, head={target.head_sha or 'unknown'}) after "
