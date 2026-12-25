@@ -27,6 +27,7 @@ layers:
   - {name: bootstrap,      packages: ["zima.__main__"]}
   - {name: router,         packages: ["zima.cli"]}
   - {name: commands,       packages: ["zima.commands"]}
+  - {name: serve,          packages: ["zima.serve"]}
   - {name: entry_adapters, packages: ["zima.daemon_runner", "zima.webhook"]}
   - {name: runtime,        packages: ["zima.core"]}
   - {name: providers,      packages: ["zima.providers"]}

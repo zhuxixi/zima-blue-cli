@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -108,11 +109,115 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+_CMDLINE_SERVE_MODULE_RE = re.compile(
+    r"""(?:^|\s)-m(?:\s+['"]?zima\.serve['"]?|zima\.serve)(?:\s|$)"""
+)
+_CMDLINE_SERVE_FG_RE = re.compile(
+    r"""(?:^|[/\\]|-m\s+)(?:zima(?:\.exe)?)['"]?\s+serve\b.*--foreground\b"""
+)
+
+
+def _argv_is_zima_serve(tokens: list[str]) -> bool:
+    """Return True iff an argv token list represents a ``zima serve`` process."""
+    for idx, token in enumerate(tokens):
+        if token == "-mzima.serve":
+            return True
+        if token == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "zima.serve":
+            return True
+    if not tokens:
+        return False
+    # Also recognize foreground invocations (`zima serve --foreground` or `python -m zima serve --foreground`).
+    exe_name = os.path.basename(tokens[0]).lower()
+    is_zima_cli = exe_name in {"zima", "zima.exe"} or any(
+        tokens[i] == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "zima"
+        for i in range(len(tokens))
+    )
+    return is_zima_cli and "serve" in tokens and "--foreground" in tokens
+
+
+def _cmdline_is_zima_serve(cmdline: str) -> bool:
+    """Return True iff a flat command line string represents a ``zima serve`` process."""
+    if not cmdline:
+        return False
+    return bool(_CMDLINE_SERVE_MODULE_RE.search(cmdline) or _CMDLINE_SERVE_FG_RE.search(cmdline))
+
+
+def _identify_gateway_process(pid: int) -> Optional[bool]:
+    """Verify whether ``pid`` is a live ``zima serve`` gateway process.
+
+    Returns:
+        ``True``  — process is alive and its command line matches ``zima serve``.
+        ``False`` — process is dead, owned by another user, or confirmed to be an
+                    unrelated process (PID reuse).
+        ``None``  — process is alive, but OS command-line inspection failed
+                    unexpectedly (fail-closed: callers must NOT signal ``pid``).
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if not _is_pid_alive(pid):
+        return False
+
+    if sys.platform == "win32":
+        try:
+            ps_cmd = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+        if res.returncode != 0:
+            return None
+        text = res.stdout.strip()
+        if not text:
+            # Empty CommandLine on Windows means the process exited or belongs
+            # to an elevated/different account — not our gateway.
+            return False
+        return _cmdline_is_zima_serve(text)
+
+    if Path("/proc").is_dir():
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            return False
+        except OSError:
+            return None
+        if not raw:
+            return False
+        tokens = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+        return _argv_is_zima_serve(tokens)
+
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode != 0:
+        return False
+    text = res.stdout.strip()
+    if not text:
+        return False
+    return _cmdline_is_zima_serve(text)
+
+
 def _is_zima_health_payload(payload: Any) -> bool:
-    """Verify a JSON payload matches Zima's ``GET /health`` contract."""
+    """Verify a JSON payload matches the ``zima serve`` ``GET /health`` contract."""
     if not isinstance(payload, dict):
         return False
     if payload.get("status") != "ok":
+        return False
+    if payload.get("service") != "zima-serve":
         return False
     pid = payload.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -212,7 +317,7 @@ def probe_gateway(
         clean_stale_pid
         and pid_data is not None
         and (port is None or pid_data["port"] == port)
-        and not _is_pid_alive(pid_data["pid"])
+        and _identify_gateway_process(pid_data["pid"]) is False
     ):
         remove_pid_file_if_owned(pid_path, pid_data["pid"])
 
@@ -252,7 +357,7 @@ def get_gateway_status(
     remaining_pid_data = read_pid_file(pid_path)
     unreachable_pid: Optional[int] = None
     if remaining_pid_data is not None and (port is None or remaining_pid_data["port"] == port):
-        if _is_pid_alive(remaining_pid_data["pid"]):
+        if _identify_gateway_process(remaining_pid_data["pid"]) is not False:
             unreachable_pid = remaining_pid_data["pid"]
 
     return GatewayStatus(
@@ -422,29 +527,47 @@ def stop_gateway(
     """Stop the running gateway: prefer ``POST /shutdown``, fall back to ``terminate_pid``."""
     pid_path = get_pid_file() if pid_file is None else pid_file
     had_pid_before = pid_path.exists()
-    pid_data = read_pid_file(pid_path)
     probe = probe_gateway(port=port, clean_stale_pid=True, pid_file=pid_path)
 
     if probe is None:
         stale_cleaned = had_pid_before and not pid_path.exists()
-        # Handle a hung gateway whose PID is still alive even though /health failed.
-        if (
-            pid_data is not None
-            and (port is None or pid_data["port"] == port)
-            and _is_pid_alive(pid_data["pid"])
-        ):
-            hung_pid = pid_data["pid"]
-            terminate_pid(hung_pid, grace_seconds=min(timeout, 5.0), tree=True)
-            if _wait_stopped(pid_data["host"], pid_data["port"], hung_pid, timeout=2.0):
-                remove_pid_file_if_owned(pid_path, hung_pid)
-                return StopResult(ok=True, stopped=True, method="signal", pid=hung_pid)
-            return StopResult(
-                ok=False,
-                stopped=False,
-                method="timeout",
-                pid=hung_pid,
-                error=f"Unresponsive gateway (PID {hung_pid}) did not exit after force kill",
-            )
+        remaining_pid_data = read_pid_file(pid_path)
+        # Handle a hung gateway whose PID is still alive even though /health failed,
+        # ONLY after verifying the PID still belongs to a zima.serve process.
+        if remaining_pid_data is not None and (port is None or remaining_pid_data["port"] == port):
+            hung_pid = remaining_pid_data["pid"]
+            identity = _identify_gateway_process(hung_pid)
+            if identity is True:
+                terminate_pid(hung_pid, grace_seconds=min(timeout, 5.0), tree=True)
+                if _wait_stopped(
+                    remaining_pid_data["host"],
+                    remaining_pid_data["port"],
+                    hung_pid,
+                    timeout=2.0,
+                ):
+                    remove_pid_file_if_owned(pid_path, hung_pid)
+                    return StopResult(ok=True, stopped=True, method="signal", pid=hung_pid)
+                return StopResult(
+                    ok=False,
+                    stopped=False,
+                    method="timeout",
+                    pid=hung_pid,
+                    error=f"Unresponsive gateway (PID {hung_pid}) did not exit after force kill",
+                )
+            if identity is None:
+                return StopResult(
+                    ok=False,
+                    stopped=False,
+                    method="timeout",
+                    pid=hung_pid,
+                    error=(
+                        f"Refusing to terminate PID {hung_pid}: "
+                        "unable to verify it belongs to a zima serve gateway"
+                    ),
+                )
+            # identity is False (process exited or PID reused between probe and check)
+            remove_pid_file_if_owned(pid_path, hung_pid)
+            stale_cleaned = had_pid_before and not pid_path.exists()
         return StopResult(
             ok=True,
             stopped=False,
@@ -457,6 +580,30 @@ def stop_gateway(
         if _wait_stopped(host, target_port, pid, timeout=timeout):
             remove_pid_file_if_owned(pid_path, pid)
             return StopResult(ok=True, stopped=True, method="http", pid=pid)
+
+    identity = _identify_gateway_process(pid)
+    if identity is False:
+        if http_health_check(host, target_port, timeout=0.5) is None:
+            remove_pid_file_if_owned(pid_path, pid)
+            return StopResult(ok=True, stopped=True, method="http", pid=pid)
+        return StopResult(
+            ok=False,
+            stopped=False,
+            method="timeout",
+            pid=pid,
+            error=f"Refusing to terminate PID {pid}: process no longer matches zima serve",
+        )
+    if identity is None:
+        return StopResult(
+            ok=False,
+            stopped=False,
+            method="timeout",
+            pid=pid,
+            error=(
+                f"Refusing to terminate PID {pid}: "
+                "unable to verify it belongs to a zima serve gateway"
+            ),
+        )
 
     terminate_pid(pid, grace_seconds=min(timeout, 5.0), tree=True)
     if _wait_stopped(host, target_port, pid, timeout=2.0):

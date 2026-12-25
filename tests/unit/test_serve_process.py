@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import threading
 import urllib.request
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +19,10 @@ from tests.conftest import strip_ansi
 from zima.cli import app
 from zima.serve import process as serve_process
 from zima.serve.process import (
+    _argv_is_zima_serve,
     _build_child_argv,
     _build_child_env,
+    _cmdline_is_zima_serve,
     _is_zima_health_payload,
     get_gateway_status,
     probe_gateway,
@@ -32,7 +38,7 @@ from zima.serve.runtime import (
     validate_gateway_config,
     write_pid_file_atomic,
 )
-from zima.webhook.server import PjobRoute
+from zima.webhook.server import PjobRoute, make_handler
 
 runner = CliRunner()
 
@@ -40,6 +46,7 @@ runner = CliRunner()
 def _valid_health(pid: int = 12345, **extra: Any) -> dict[str, Any]:
     return {
         "status": "ok",
+        "service": "zima-serve",
         "pid": pid,
         "version": "0.10.0",
         "uptime_seconds": 1.2,
@@ -174,22 +181,100 @@ class TestChildSpawnSecurityAndHealthValidation:
         cfg_no_sec = GatewayConfig(routes=[PjobRoute("cr-a")], allow_no_secret=True)
         assert "ZIMA_WEBHOOK_SECRET" not in _build_child_env(cfg_no_sec)
 
-    def test_zima_health_payload_rejects_unrelated_http_services(self):
+    def test_zima_health_payload_rejects_unrelated_and_legacy_http_services(self):
         assert _is_zima_health_payload(_valid_health()) is True
         assert _is_zima_health_payload({"status": "ok"}) is False
+        # Legacy `zima webhook-server` omits `service: "zima-serve"` and must NOT match
+        legacy_payload = {
+            "status": "ok",
+            "pid": 12345,
+            "version": "0.10.0",
+            "uptime_seconds": 5.0,
+            "routes_count": 1,
+            "smee": {"enabled": False, "status": "disabled", "last_activity_age_seconds": None},
+        }
+        assert _is_zima_health_payload(legacy_payload) is False
+        assert _is_zima_health_payload({**legacy_payload, "service": "webhook-server"}) is False
         assert (
             _is_zima_health_payload(
-                {"status": "ok", "pid": True, "version": "1", "routes_count": 0}
+                {
+                    "status": "ok",
+                    "service": "zima-serve",
+                    "pid": True,
+                    "version": "1",
+                    "routes_count": 0,
+                }
             )
             is False
         )
         assert (
             _is_zima_health_payload(
-                {"status": "error", "pid": 123, "version": "1", "routes_count": 0}
+                {
+                    "status": "error",
+                    "service": "zima-serve",
+                    "pid": 123,
+                    "version": "1",
+                    "routes_count": 0,
+                }
             )
             is False
         )
         assert _is_zima_health_payload("ok") is False
+
+    def test_serve_status_and_stop_do_not_mistake_or_stop_legacy_webhook_server(
+        self, tmp_path: Path
+    ):
+        shutdown_called = threading.Event()
+        handler = make_handler(
+            routes=[PjobRoute("legacy-cr")],
+            on_shutdown=shutdown_called.set,
+        )
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            pid_file = tmp_path / "serve.pid"
+            st = get_gateway_status(port=port, pid_file=pid_file)
+            assert st.running is False
+
+            stop_res = stop_gateway(port=port, pid_file=pid_file)
+            assert stop_res.ok is True
+            assert stop_res.stopped is False
+            assert stop_res.method == "not_running"
+            assert not shutdown_called.is_set()
+
+            # Legacy webhook-server is completely undisturbed
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_gateway_process_identity_matching(self):
+        assert _argv_is_zima_serve(["/usr/bin/python3", "-m", "zima.serve", "--port", "8765"])
+        assert _argv_is_zima_serve(["python", "-mzima.serve", "--port", "8765"])
+        assert _argv_is_zima_serve(["/venv/bin/zima", "serve", "--foreground", "--port", "8765"])
+        assert _argv_is_zima_serve(
+            ["python3", "-m", "zima", "serve", "--foreground", "--port", "8765"]
+        )
+        assert not _argv_is_zima_serve(["/usr/sbin/sshd", "-D"])
+        assert not _argv_is_zima_serve(["grep", "zima.serve", "file.log"])
+        assert not _argv_is_zima_serve(["python3", "-m", "zima.webhook"])
+        assert not _argv_is_zima_serve(["python3", "-m", "zima.serve_other"])
+        assert not _argv_is_zima_serve(["/venv/bin/zima", "serve", "status"])
+
+        assert _cmdline_is_zima_serve(
+            r"C:\Python313\python.exe -m zima.serve --port 8765 --pid-file C:\a\serve.pid"
+        )
+        assert _cmdline_is_zima_serve("/usr/bin/python3 -m 'zima.serve' --port 8765")
+        assert _cmdline_is_zima_serve("/usr/local/bin/zima serve --foreground --port 8765")
+        assert not _cmdline_is_zima_serve("/bin/bash -c 'echo zima.serve'")
+        assert not _cmdline_is_zima_serve("python3 -m zima.serve_fake --port 8765")
+        assert not _cmdline_is_zima_serve("zima serve status --json")
 
     def test_http_health_check_bypasses_http_proxy(self, monkeypatch):
         captured_handlers: list = []
@@ -242,18 +327,86 @@ class TestProbeStartStopStateMachine:
         assert probe_gateway(clean_stale_pid=True, pid_file=pid_file) is None
         assert not pid_file.exists()
 
-    def test_status_reports_unreachable_live_pid_without_claiming_running(
+    def test_status_reports_unreachable_live_gateway_pid_without_claiming_running(
         self, tmp_path: Path, monkeypatch
     ):
         pid_file = tmp_path / "serve.pid"
         write_pid_file_atomic(pid_file, {"pid": 8888, "host": "127.0.0.1", "port": 9010})
         monkeypatch.setattr(serve_process, "http_health_check", lambda *a, **kw: None)
-        monkeypatch.setattr(serve_process, "_is_pid_alive", lambda pid: True)
+        monkeypatch.setattr(serve_process, "_identify_gateway_process", lambda pid: True)
 
         st = get_gateway_status(clean_stale_pid=True, pid_file=pid_file)
         assert st.running is False
         assert st.stale_pid_cleaned is False
         assert st.unreachable_pid == 8888
+        assert pid_file.exists()
+
+    def test_reused_unrelated_pid_is_cleaned_as_stale_and_never_killed(
+        self, tmp_path: Path, monkeypatch
+    ):
+        # Use our own live pytest PID: guaranteed alive and NOT a zima.serve process.
+        unrelated_pid = os.getpid()
+        pid_file = tmp_path / "serve.pid"
+        write_pid_file_atomic(pid_file, {"pid": unrelated_pid, "host": "127.0.0.1", "port": 9015})
+        monkeypatch.setattr(serve_process, "http_health_check", lambda *a, **kw: None)
+
+        st = get_gateway_status(clean_stale_pid=True, pid_file=pid_file)
+        assert st.running is False
+        assert st.stale_pid_cleaned is True
+        assert st.unreachable_pid is None
+        assert not pid_file.exists()
+
+        # Re-create stale PID file pointing to unrelated live PID and call stop_gateway:
+        # must clean PID file, return not_running, and NEVER call terminate_pid.
+        write_pid_file_atomic(pid_file, {"pid": unrelated_pid, "host": "127.0.0.1", "port": 9015})
+        killed: list[int] = []
+        monkeypatch.setattr(
+            serve_process,
+            "terminate_pid",
+            lambda pid, **kw: killed.append(pid) or "killed",
+        )
+        stop_res = stop_gateway(pid_file=pid_file)
+        assert stop_res.ok is True
+        assert stop_res.stopped is False
+        assert stop_res.method == "not_running"
+        assert stop_res.stale_pid_cleaned is True
+        assert killed == []
+        assert not pid_file.exists()
+
+    def test_stop_hung_gateway_kills_verified_pid_and_refuses_unverified_pid(
+        self, tmp_path: Path, monkeypatch
+    ):
+        pid_file = tmp_path / "serve.pid"
+        monkeypatch.setattr(serve_process.time, "sleep", lambda s: None)
+        monkeypatch.setattr(serve_process, "http_health_check", lambda *a, **kw: None)
+
+        # Case A: verified hung zima.serve process -> killed via terminate_pid
+        write_pid_file_atomic(pid_file, {"pid": 7777, "host": "127.0.0.1", "port": 9016})
+        alive = {"flag": True}
+        monkeypatch.setattr(serve_process, "_identify_gateway_process", lambda pid: True)
+        monkeypatch.setattr(serve_process, "_is_pid_alive", lambda pid: alive["flag"])
+        killed: list[int] = []
+
+        def fake_kill(pid, **kw):
+            killed.append(pid)
+            alive["flag"] = False
+            return "killed"
+
+        monkeypatch.setattr(serve_process, "terminate_pid", fake_kill)
+        res = stop_gateway(pid_file=pid_file)
+        assert res.ok is True and res.stopped is True and res.method == "signal"
+        assert killed == [7777]
+        assert not pid_file.exists()
+
+        # Case B: unverifiable PID identity (None) -> fail-closed, refuse to signal
+        write_pid_file_atomic(pid_file, {"pid": 7778, "host": "127.0.0.1", "port": 9016})
+        killed.clear()
+        monkeypatch.setattr(serve_process, "_identify_gateway_process", lambda pid: None)
+        res_unverified = stop_gateway(pid_file=pid_file)
+        assert res_unverified.ok is False
+        assert res_unverified.stopped is False
+        assert "unable to verify" in res_unverified.error
+        assert killed == []
         assert pid_file.exists()
 
     def test_start_rejects_already_running_and_handles_immediate_exit(
@@ -364,6 +517,7 @@ class TestProbeStartStopStateMachine:
             lambda *a, **kw: _valid_health(pid=5555) if state2["alive"] else None,
         )
         monkeypatch.setattr(serve_process, "_is_pid_alive", lambda pid: state2["alive"])
+        monkeypatch.setattr(serve_process, "_identify_gateway_process", lambda pid: state2["alive"])
         monkeypatch.setattr(serve_process, "http_shutdown", lambda *a, **kw: False)
         term_calls: list[int] = []
 
