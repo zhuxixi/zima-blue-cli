@@ -255,24 +255,56 @@ class TestChildSpawnSecurityAndHealthValidation:
             httpd.server_close()
 
     def test_gateway_process_identity_matching(self):
+        # Detached background module form
         assert _argv_is_zima_serve(["/usr/bin/python3", "-m", "zima.serve", "--port", "8765"])
         assert _argv_is_zima_serve(["python", "-mzima.serve", "--port", "8765"])
+        # Foreground CLI forms (direct binary, python -m zima, and POSIX shebang console script)
         assert _argv_is_zima_serve(["/venv/bin/zima", "serve", "--foreground", "--port", "8765"])
+        assert _argv_is_zima_serve(
+            ["/venv/bin/python", "/usr/local/bin/zima", "serve", "--foreground", "--port", "8765"]
+        )
+        assert _argv_is_zima_serve(
+            [
+                "/venv/bin/python3.13",
+                "-u",
+                "/venv/bin/zima",
+                "serve",
+                "--port",
+                "8765",
+                "--foreground",
+            ]
+        )
         assert _argv_is_zima_serve(
             ["python3", "-m", "zima", "serve", "--foreground", "--port", "8765"]
         )
+        # Non-gateway processes must NOT match
         assert not _argv_is_zima_serve(["/usr/sbin/sshd", "-D"])
         assert not _argv_is_zima_serve(["grep", "zima.serve", "file.log"])
+        assert not _argv_is_zima_serve(["grep", "zima", "serve", "--foreground"])
+        assert not _argv_is_zima_serve(["/bin/bash", "-c", "zima serve --foreground"])
+        assert not _argv_is_zima_serve(["python3", "-c", "zima serve --foreground"])
         assert not _argv_is_zima_serve(["python3", "-m", "zima.webhook"])
         assert not _argv_is_zima_serve(["python3", "-m", "zima.serve_other"])
         assert not _argv_is_zima_serve(["/venv/bin/zima", "serve", "status"])
+        assert not _argv_is_zima_serve(
+            ["/venv/bin/python", "/usr/local/bin/zima", "serve", "status"]
+        )
+        assert not _argv_is_zima_serve(
+            ["/venv/bin/python", "/usr/local/bin/zima", "webhook-server", "--foreground"]
+        )
 
+        # Flat cmdline path uses the exact same rule as argv tokens
         assert _cmdline_is_zima_serve(
             r"C:\Python313\python.exe -m zima.serve --port 8765 --pid-file C:\a\serve.pid"
         )
+        assert _cmdline_is_zima_serve(r'"C:\Program Files\zima.exe" serve --foreground --port 8765')
         assert _cmdline_is_zima_serve("/usr/bin/python3 -m 'zima.serve' --port 8765")
         assert _cmdline_is_zima_serve("/usr/local/bin/zima serve --foreground --port 8765")
+        assert _cmdline_is_zima_serve(
+            "/venv/bin/python /usr/local/bin/zima serve --foreground --port 8765"
+        )
         assert not _cmdline_is_zima_serve("/bin/bash -c 'echo zima.serve'")
+        assert not _cmdline_is_zima_serve("/bin/bash -c 'zima serve --foreground'")
         assert not _cmdline_is_zima_serve("python3 -m zima.serve_fake --port 8765")
         assert not _cmdline_is_zima_serve("zima serve status --json")
 

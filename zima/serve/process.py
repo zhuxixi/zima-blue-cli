@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import shlex
 import subprocess
 import sys
 import time
@@ -109,37 +109,96 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-_CMDLINE_SERVE_MODULE_RE = re.compile(
-    r"""(?:^|\s)-m(?:\s+['"]?zima\.serve['"]?|zima\.serve)(?:\s|$)"""
-)
-_CMDLINE_SERVE_FG_RE = re.compile(
-    r"""(?:^|[/\\]|-m\s+)(?:zima(?:\.exe)?)['"]?\s+serve\b.*--foreground\b"""
-)
+def _basename_any_os(path: str) -> str:
+    """Return the lowercased basename for either POSIX or Windows paths."""
+    return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _is_zima_bin(token: str) -> bool:
+    return _basename_any_os(token) in {"zima", "zima.exe", "zima-script.py"}
+
+
+def _is_python_bin(token: str) -> bool:
+    name = _basename_any_os(token)
+    return name.startswith("python") or name.startswith("pypy")
 
 
 def _argv_is_zima_serve(tokens: list[str]) -> bool:
-    """Return True iff an argv token list represents a ``zima serve`` process."""
+    """Return True iff an argv token list represents a ``zima serve`` process.
+
+    Recognizes all canonical launch forms consistently across platforms:
+    - Detached background child: ``python -m zima.serve ...``
+    - Direct foreground CLI: ``zima serve --foreground ...`` (or ``zima.exe``)
+    - Shebang console script on POSIX: ``python [flags] /path/to/zima serve --foreground ...``
+    - Module foreground CLI: ``python -m zima serve --foreground ...``
+    """
+    if not tokens:
+        return False
+
+    # 1. Detached background child: `python ... -m zima.serve ...`
     for idx, token in enumerate(tokens):
         if token == "-mzima.serve":
             return True
         if token == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "zima.serve":
             return True
-    if not tokens:
-        return False
-    # Also recognize foreground invocations (`zima serve --foreground` or `python -m zima serve --foreground`).
-    exe_name = os.path.basename(tokens[0]).lower()
-    is_zima_cli = exe_name in {"zima", "zima.exe"} or any(
-        tokens[i] == "-m" and i + 1 < len(tokens) and tokens[i + 1] == "zima"
-        for i in range(len(tokens))
-    )
-    return is_zima_cli and "serve" in tokens and "--foreground" in tokens
+
+    # 2. Direct foreground CLI: `zima serve ... --foreground ...`
+    if _is_zima_bin(tokens[0]):
+        return len(tokens) >= 3 and tokens[1] == "serve" and "--foreground" in tokens[2:]
+
+    # 3. Module foreground CLI: `python ... -m zima serve ... --foreground ...`
+    for idx, token in enumerate(tokens):
+        sub_idx: Optional[int] = None
+        if token == "-mzima":
+            sub_idx = idx + 1
+        elif token == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "zima":
+            sub_idx = idx + 2
+        if sub_idx is not None:
+            return (
+                sub_idx < len(tokens)
+                and tokens[sub_idx] == "serve"
+                and "--foreground" in tokens[sub_idx + 1 :]
+            )
+
+    # 4. POSIX shebang console script: `<python> [flags] <.../zima> serve ... --foreground ...`
+    if _is_python_bin(tokens[0]):
+        i = 1
+        while i < len(tokens) and tokens[i].startswith("-"):
+            flag = tokens[i]
+            if flag == "-c":
+                return False
+            if flag in {"-W", "-X"}:
+                i += 2
+                continue
+            i += 1
+        if (
+            i < len(tokens)
+            and _is_zima_bin(tokens[i])
+            and i + 1 < len(tokens)
+            and tokens[i + 1] == "serve"
+            and "--foreground" in tokens[i + 2 :]
+        ):
+            return True
+
+    return False
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
+        return token[1:-1]
+    return token
 
 
 def _cmdline_is_zima_serve(cmdline: str) -> bool:
     """Return True iff a flat command line string represents a ``zima serve`` process."""
-    if not cmdline:
+    if not cmdline or not cmdline.strip():
         return False
-    return bool(_CMDLINE_SERVE_MODULE_RE.search(cmdline) or _CMDLINE_SERVE_FG_RE.search(cmdline))
+    try:
+        raw_tokens = shlex.split(cmdline, posix=False)
+    except ValueError:
+        raw_tokens = cmdline.split()
+    tokens = [_strip_outer_quotes(t) for t in raw_tokens if t]
+    return _argv_is_zima_serve(tokens)
 
 
 def _identify_gateway_process(pid: int) -> Optional[bool]:
