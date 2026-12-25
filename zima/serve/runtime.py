@@ -1,0 +1,367 @@
+"""In-process gateway runtime combining Webhook HTTP, smee, and DaemonScheduler (#312)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+from zima.config.manager import ConfigManager
+from zima.core.daemon_scheduler import DaemonScheduler
+from zima.models.schedule import ScheduleConfig
+from zima.utils import get_zima_home, validate_code_with_error
+from zima.webhook.payload import is_valid_repo
+from zima.webhook.server import PjobRoute, _is_loopback_address, run_server
+from zima.webhook.smee import reset_smee_state, run_smee_client
+
+_ALLOWED_SMEE_HOSTS = {"smee.io"}
+
+
+@dataclass
+class GatewayConfig:
+    """Configuration for a unified ``zima serve`` gateway instance."""
+
+    port: int = 8765
+    routes: list[PjobRoute] = field(default_factory=list)
+    secret: Optional[str] = None
+    allow_no_secret: bool = False
+    skip_draft: bool = True
+    smee_url: Optional[str] = None
+    schedule: Optional[str] = None
+    pid_file: Optional[Path] = None
+
+    @property
+    def webhook_enabled(self) -> bool:
+        """Return True when at least one webhook PJob route is configured."""
+        return bool(self.routes)
+
+
+def validate_smee_url(url: str) -> tuple[bool, str]:
+    """Validate that ``url`` is an https smee.io URL (SSRF guard)."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return False, "must be an https:// URL"
+    if parsed.hostname not in _ALLOWED_SMEE_HOSTS:
+        return False, f"must point at smee.io (got {parsed.hostname or 'no host'})"
+    return True, ""
+
+
+def build_routes(pjobs: list[str], repos: list[str]) -> tuple[list[PjobRoute], list[str]]:
+    """Build validated PJob routes from paired ``--pjob`` and ``--repo`` options."""
+    errors: list[str] = []
+    if repos and not pjobs:
+        errors.append("--repo requires at least one --pjob")
+        return [], errors
+
+    for code in pjobs:
+        is_valid, err = validate_code_with_error(code)
+        if not is_valid:
+            errors.append(f"Invalid PJob code '{code}': {err}")
+
+    if repos:
+        if len(repos) != len(pjobs):
+            errors.append(
+                f"--repo count ({len(repos)}) must equal --pjob count ({len(pjobs)}): "
+                "they are paired in order. Drop all --repo to keep broadcast mode."
+            )
+            return [], errors
+        for value in repos:
+            if not is_valid_repo(value):
+                errors.append(
+                    f"Invalid --repo '{value}': expected 'owner/name' "
+                    "(letters, digits, '.', '_', '-' only)."
+                )
+        if errors:
+            return [], errors
+        return [PjobRoute(code=code, repo=bound) for code, bound in zip(pjobs, repos)], []
+
+    if errors:
+        return [], errors
+    return [PjobRoute(code=code) for code in pjobs], []
+
+
+def validate_gateway_config(
+    cfg: GatewayConfig,
+    *,
+    config_store: Optional[ConfigManager] = None,
+) -> list[str]:
+    """Validate a :class:`GatewayConfig` fail-closed before starting any server or child."""
+    errors: list[str] = []
+
+    if isinstance(cfg.port, bool) or not isinstance(cfg.port, int) or not (1 <= cfg.port <= 65535):
+        errors.append(f"Invalid --port '{cfg.port}': expected an integer between 1 and 65535")
+
+    if not cfg.routes and not cfg.schedule:
+        errors.append("At least one of --pjob or --schedule is required")
+
+    for route in cfg.routes:
+        is_valid, err = validate_code_with_error(route.code)
+        if not is_valid:
+            errors.append(f"Invalid PJob code '{route.code}': {err}")
+        if route.repo is not None and not is_valid_repo(route.repo):
+            errors.append(
+                f"Invalid --repo '{route.repo}': expected 'owner/name' "
+                "(letters, digits, '.', '_', '-' only)."
+            )
+
+    if cfg.smee_url:
+        if not cfg.routes:
+            errors.append("--smee-url requires at least one --pjob")
+        ok, serr = validate_smee_url(cfg.smee_url)
+        if not ok:
+            errors.append(f"Invalid --smee-url: {serr}")
+        if not cfg.secret:
+            errors.append(
+                "--smee-url requires --secret (or ZIMA_WEBHOOK_SECRET): "
+                "smee.io channels are publicly readable, so without a secret anyone "
+                "who discovers the channel URL can forge events."
+            )
+
+    if cfg.routes and not cfg.secret and not cfg.allow_no_secret:
+        errors.append(
+            "A webhook secret is required when --pjob is enabled (set --secret or the "
+            "ZIMA_WEBHOOK_SECRET env var). Pass --allow-no-secret only for local loopback testing."
+        )
+
+    if cfg.schedule is not None:
+        is_valid, err = validate_code_with_error(cfg.schedule)
+        if not is_valid:
+            errors.append(f"Invalid schedule code '{cfg.schedule}': {err}")
+        else:
+            store = config_store if config_store is not None else ConfigManager()
+            if not store.config_exists("schedule", cfg.schedule):
+                errors.append(f"Schedule '{cfg.schedule}' not found")
+            else:
+                try:
+                    data = store.load_config("schedule", cfg.schedule)
+                    schedule_cfg = ScheduleConfig.from_dict(data)
+                    sched_errors = schedule_cfg.validate(resolve_refs=True, config_store=store)
+                    for item in sched_errors:
+                        errors.append(f"Schedule '{cfg.schedule}': {item}")
+                except Exception as exc:  # noqa: BLE001 - surface config load error cleanly
+                    errors.append(f"Failed to load schedule '{cfg.schedule}': {exc}")
+
+    return errors
+
+
+def read_pid_file(path: Path) -> Optional[dict[str, Any]]:
+    """Read and validate a gateway PID metadata JSON file; return None if missing or corrupt."""
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    port = raw.get("port")
+    host = raw.get("host", "127.0.0.1")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return None
+    if not isinstance(host, str) or (
+        host.lower() != "localhost" and not _is_loopback_address(host)
+    ):
+        return None
+    return {
+        **raw,
+        "pid": pid,
+        "host": host,
+        "port": port,
+    }
+
+
+def write_pid_file_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write PID metadata JSON via same-directory temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def remove_pid_file_if_owned(path: Path, owner_pid: Optional[int]) -> bool:
+    """Remove ``path`` only when it is corrupt or its recorded PID matches ``owner_pid``.
+
+    Prevents an exiting older gateway process from deleting the PID file written
+    by a newly restarted gateway instance.
+    """
+    if not path.exists():
+        return False
+    current = read_pid_file(path)
+    if current is None or owner_pid is None or current.get("pid") == owner_pid:
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _run_smee_forwarder(
+    smee_url: str,
+    target_url: str,
+    secret: Optional[str],
+    stop_event: threading.Event,
+) -> None:
+    """Run the smee forwarder until ``stop_event`` is set, restarting on transient crashes."""
+    while not stop_event.is_set():
+        try:
+            run_smee_client(smee_url, target_url, secret)
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:  # noqa: BLE001 - restart instead of dying
+            if stop_event.is_set():
+                break
+            print(f"[smee] forwarder crashed ({exc}); restarting", file=sys.stderr)
+            stop_event.wait(timeout=1.0)
+            continue
+        if stop_event.is_set():
+            break
+        print("[smee] forwarder returned unexpectedly; restarting", file=sys.stderr)
+        stop_event.wait(timeout=1.0)
+
+
+def _schedule_snapshot(
+    scheduler: Optional[DaemonScheduler], schedule_code: Optional[str]
+) -> dict[str, Any]:
+    """Return a JSON-safe snapshot of the hosted DaemonScheduler state."""
+    if schedule_code is None:
+        return {
+            "enabled": False,
+            "code": None,
+            "running": False,
+            "current_cycle": None,
+            "current_stage": None,
+            "active_pjobs": [],
+        }
+    if scheduler is None:
+        return {
+            "enabled": True,
+            "code": schedule_code,
+            "running": False,
+            "current_cycle": None,
+            "current_stage": None,
+            "active_pjobs": [],
+        }
+    with scheduler._lock:
+        return {
+            "enabled": True,
+            "code": schedule_code,
+            "running": bool(scheduler.running),
+            "current_cycle": scheduler.current_cycle,
+            "current_stage": scheduler.current_stage,
+            "active_pjobs": list(scheduler.active_pjobs.keys()),
+        }
+
+
+def run_gateway(
+    cfg: GatewayConfig,
+    *,
+    config_store: Optional[ConfigManager] = None,
+    on_ready: Optional[Callable[[], None]] = None,
+) -> None:
+    """Run the unified Zima gateway in the current process until stopped.
+
+    Hosts the HTTP control plane (``/health``, ``/shutdown``), optional webhook
+    receiver (``/webhook``) and smee forwarder, and optional 32-cycle
+    ``DaemonScheduler`` thread. Exits cleanly on ``SIGTERM``, ``SIGINT``, or
+    ``POST /shutdown``.
+    """
+    store = config_store if config_store is not None else ConfigManager()
+    errors = validate_gateway_config(cfg, config_store=store)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    scheduler: Optional[DaemonScheduler] = None
+    scheduler_thread: Optional[threading.Thread] = None
+    if cfg.schedule is not None:
+        schedule_data = store.load_config("schedule", cfg.schedule)
+        schedule_cfg = ScheduleConfig.from_dict(schedule_data)
+        scheduler_dir = get_zima_home() / "serve" / "scheduler"
+        scheduler = DaemonScheduler(schedule_cfg, scheduler_dir)
+
+    stop_event = threading.Event()
+    smee_state = reset_smee_state(enabled=bool(cfg.smee_url))
+
+    def _health_extra() -> dict[str, Any]:
+        return {
+            "service": "zima-serve",
+            "webhook_enabled": cfg.webhook_enabled,
+            "schedule": _schedule_snapshot(scheduler, cfg.schedule),
+        }
+
+    def _on_listening() -> None:
+        nonlocal scheduler_thread
+        if cfg.smee_url:
+            target_url = f"http://127.0.0.1:{cfg.port}/webhook"
+            threading.Thread(
+                target=_run_smee_forwarder,
+                args=(cfg.smee_url, target_url, cfg.secret, stop_event),
+                daemon=True,
+                name="zima-serve-smee",
+            ).start()
+        if scheduler is not None:
+            scheduler_thread = threading.Thread(
+                target=scheduler.run,
+                kwargs={"stop_check": stop_event.is_set},
+                daemon=True,
+                name="zima-serve-scheduler",
+            )
+            scheduler_thread.start()
+        if cfg.pid_file is not None:
+            write_pid_file_atomic(
+                cfg.pid_file,
+                {
+                    "pid": os.getpid(),
+                    "host": "127.0.0.1",
+                    "port": cfg.port,
+                    "started_at": datetime.now(timezone.utc).astimezone().isoformat(),
+                    "webhook_enabled": cfg.webhook_enabled,
+                    "schedule": cfg.schedule,
+                },
+            )
+        if on_ready is not None:
+            on_ready()
+
+    try:
+        run_server(
+            port=cfg.port,
+            routes=cfg.routes,
+            secret=cfg.secret,
+            skip_draft=cfg.skip_draft,
+            on_listening=_on_listening,
+            smee_status=smee_state.snapshot,
+            webhook_enabled=cfg.webhook_enabled,
+            health_extra=_health_extra,
+            stop_event=stop_event,
+        )
+    finally:
+        stop_event.set()
+        if scheduler is not None:
+            scheduler.running = False
+            try:
+                scheduler.stop()
+            except Exception as exc:  # noqa: BLE001 - ensure cleanup finishes
+                print(f"[serve] error stopping scheduler: {exc}", file=sys.stderr)
+        if scheduler_thread is not None and scheduler_thread.is_alive():
+            scheduler_thread.join(timeout=5.0)
+        if scheduler is not None and (scheduler._timers or scheduler.active_pjobs):
+            try:
+                scheduler.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[serve] error finalizing scheduler shutdown: {exc}", file=sys.stderr)
+        if cfg.pid_file is not None:
+            remove_pid_file_if_owned(cfg.pid_file, os.getpid())

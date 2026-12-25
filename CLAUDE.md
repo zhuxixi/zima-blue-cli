@@ -213,7 +213,7 @@ To add a new **Configuration Entity**:
 ### Architecture Governance (dependency direction)
 
 - `.arch-governance.yml` 是依赖方向的单一事实源；改它而非 `.importlinter`（后者由前者生成，CI 的 `uv run lint-imports` 读它），详见 ADR-005
-- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`daemon_runner|webhook`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
+- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`serve`→`daemon_runner|webhook`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
 - `zima.models` 是框架无关的领域核（最内层）：禁止 import `subprocess`/`jinja2`/`requests`/`typer`/`rich`（`yaml`/`platform` 刻意不禁）
 - 框架 IO 走 `zima/execution` 适配层（`secret_resolver.py` 解密钥、`template_renderer.py` 渲染 jinja2）；`models` 经 `models/ports.py` 的 `ConfigStore` Protocol 依赖抽象，不直接依赖具体 `ConfigManager`
 - 内置 github provider 走 entry-point（`pyproject.toml` 的 `zima.action_providers`）注册，`actions` 层不 import `providers`

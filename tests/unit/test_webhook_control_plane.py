@@ -479,3 +479,77 @@ class TestRunServerLifecycleGuards:
 
         run_server(port=0, routes=[PjobRoute("zima-cr")])
         assert closed.is_set()
+
+
+class TestServerExtensionsForServe:
+    """Unit tests for #312 extensions to webhook server control plane."""
+
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "127.0.0.1:\u00b2",  # Latin-1 superscript digit 2
+            "localhost:\u00b9\u00b3",
+            "127.0.0.1:" + "9" * 5000,  # >4300-digit int conversion guard
+            "127.0.0.1:123456",
+        ],
+    )
+    def test_non_ascii_or_oversized_port_rejected_without_raising(self, host):
+        assert _is_loopback_host_header(host) is False
+
+    def test_webhook_disabled_returns_404_while_health_merges_extra(self):
+        handler = make_handler(
+            routes=[],
+            webhook_enabled=False,
+            health_extra=lambda: {
+                "service": "zima-serve",
+                "webhook_enabled": False,
+                "status": "spoofed",  # core key must not be overwritten
+                "schedule": {"enabled": True, "code": "daily"},
+            },
+        )
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body["status"] == "ok"
+            assert body["service"] == "zima-serve"
+            assert body["webhook_enabled"] is False
+            assert body["schedule"] == {"enabled": True, "code": "daily"}
+
+            conn.request("POST", "/webhook", body=b"{}", headers={"Content-Length": "2"})
+            resp2 = conn.getresponse()
+            body2 = json.loads(resp2.read().decode("utf-8"))
+            assert resp2.status == 404
+            assert body2["error"] == "webhook disabled"
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            t.join(timeout=2)
+
+    def test_health_extra_exception_does_not_break_health(self):
+        def broken_extra():
+            raise RuntimeError("boom")
+
+        handler = make_handler(routes=[], health_extra=broken_extra)
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.handle_request, daemon=True)
+        t.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/health", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body["status"] == "ok"
+            conn.close()
+        finally:
+            httpd.server_close()
+            t.join(timeout=2)

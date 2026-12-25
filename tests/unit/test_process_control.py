@@ -25,6 +25,7 @@ from zima.execution.process_control import (
     _wait,
     _wait_group_gone,
     _windows_taskkill,
+    terminate_pid,
     terminate_process,
 )
 
@@ -429,3 +430,76 @@ def test_never_raises_when_signal_raises_oserror(posix):
     posix.setattr(os, "killpg", _raising(OSError("boom")), raising=False)
     # group probe raises OSError -> treated as alive; signalling fails -> falls through to kill
     assert terminate_process(proc, grace_seconds=0.01) == OUTCOME_KILLED
+
+
+# --- terminate_pid (#312) -------------------------------------------------
+
+
+def test_terminate_pid_rejects_invalid_and_self_pid(posix):
+    assert terminate_pid(0) == OUTCOME_EXITED
+    assert terminate_pid(-5) == OUTCOME_EXITED
+    assert terminate_pid(True) == OUTCOME_EXITED  # type: ignore[arg-type]
+    assert terminate_pid(os.getpid()) == OUTCOME_EXITED
+
+
+def test_terminate_pid_posix_pgid_graceful_then_escalates(posix):
+    proc = FakeProcess(alive=True)
+    rec = KillpgRecorder(proc, obey_sigterm=True)
+    posix.setattr(os, "killpg", rec, raising=False)
+    assert terminate_pid(PID, grace_seconds=0.05, tree=True, is_alive=lambda p: proc.alive) == (
+        OUTCOME_TERMINATED
+    )
+    assert (PGID, int(signal.SIGTERM)) in rec.calls
+
+    proc2 = FakeProcess(alive=True)
+    rec2 = KillpgRecorder(proc2, obey_sigterm=False, gone_after_sigkill=True)
+    posix.setattr(os, "killpg", rec2, raising=False)
+    assert terminate_pid(PID, grace_seconds=0.01, tree=True, is_alive=lambda p: proc2.alive) == (
+        OUTCOME_KILLED
+    )
+    assert (PGID, int(signal.SIGTERM)) in rec2.calls
+    assert (PGID, int(signal.SIGKILL)) in rec2.calls
+
+
+def test_terminate_pid_posix_already_exited_returns_exited(posix):
+    proc = FakeProcess(alive=False)
+    rec = KillpgRecorder(proc)
+    posix.setattr(os, "killpg", rec, raising=False)
+    assert terminate_pid(PID, tree=True, is_alive=lambda p: False) == OUTCOME_EXITED
+
+
+def test_terminate_pid_posix_own_group_uses_pid_only(posix):
+    posix.setattr(os, "getpgrp", lambda: PGID, raising=False)
+    killed: list[tuple[int, int]] = []
+    state = {"alive": True}
+
+    def fake_kill(pid, sig):
+        killed.append((pid, sig))
+        if sig == int(signal.SIGTERM):
+            state["alive"] = False
+
+    posix.setattr(os, "kill", fake_kill, raising=False)
+    assert terminate_pid(PID, grace_seconds=0.05, tree=True, is_alive=lambda p: state["alive"]) == (
+        OUTCOME_TERMINATED
+    )
+    assert killed == [(PID, int(signal.SIGTERM))]
+
+
+def test_terminate_pid_windows_escalates_on_rejected_graceful(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(process_control.time, "sleep", lambda s: None)
+    calls: list[list[str]] = []
+    state = {"alive": True}
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if "/F" in argv:
+            state["alive"] = False
+            return subprocess.CompletedProcess(argv, 0)
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    outcome = terminate_pid(PID, grace_seconds=0.05, tree=True, is_alive=lambda p: state["alive"])
+    assert outcome == OUTCOME_KILLED
+    assert calls[0] == ["taskkill", "/T", "/PID", str(PID)]
+    assert calls[1] == ["taskkill", "/F", "/T", "/PID", str(PID)]

@@ -1012,6 +1012,94 @@ zima schedule validate [OPTIONS] CODE
 | `code` | `CODE` | TEXT | yes | — | — | no | no |
 | `strict` | `--strict / --no-strict` | BOOL | no | `true` | — | no | yes |
 
+## `zima serve`
+
+Unified cross-platform gateway hosting Webhook, smee, and Schedule
+
+**Usage**:
+
+```text
+zima serve [OPTIONS] COMMAND [ARGS]...
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `foreground` | `--foreground` | BOOL | no | `false` | — | no | yes |
+| `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
+| `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
+| `port` | `--port` | INTEGER | no | `8765` | — | no | no |
+| `secret` | `--secret` | TEXT | no | — | — | no | no |
+| `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
+| `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
+| `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
+
+## `zima serve logs`
+
+Show background gateway logs
+
+**Usage**:
+
+```text
+zima serve logs [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `tail` | `--tail, -n` | INTEGER | no | `50` | — | no | no |
+
+## `zima serve start`
+
+Start the gateway in the background
+
+**Usage**:
+
+```text
+zima serve start [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
+| `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
+| `port` | `--port` | INTEGER | no | `8765` | — | no | no |
+| `secret` | `--secret` | TEXT | no | — | — | no | no |
+| `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
+| `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
+| `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
+| `timeout` | `--timeout` | FLOAT | no | `15.0` | — | no | no |
+
+## `zima serve status`
+
+Show gateway status via /health
+
+**Usage**:
+
+```text
+zima serve status [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `port` | `--port` | INTEGER | no | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima serve stop`
+
+Stop the background gateway gracefully
+
+**Usage**:
+
+```text
+zima serve stop [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `port` | `--port` | INTEGER | no | — | — | no | no |
+| `timeout` | `--timeout` | FLOAT | no | `10.0` | — | no | no |
+
 ## `zima variable`
 
 Variable management commands

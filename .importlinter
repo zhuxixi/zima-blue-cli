@@ -9,6 +9,7 @@ layers =
     zima.__main__
     zima.cli
     zima.commands
+    zima.serve
     zima.daemon_runner | zima.webhook
     zima.core
     zima.providers

@@ -133,6 +133,16 @@ commands:
     description: "Update Schedule metadata"
   "zima schedule validate":
     description: "Validate a Schedule"
+  "zima serve":
+    description: "Unified cross-platform gateway hosting Webhook, smee, and Schedule"
+  "zima serve logs":
+    description: "Show background gateway logs"
+  "zima serve start":
+    description: "Start the gateway in the background"
+  "zima serve status":
+    description: "Show gateway status via /health"
+  "zima serve stop":
+    description: "Stop the background gateway gracefully"
   "zima variable":
     description: "Variable management commands"
   "zima variable create":
