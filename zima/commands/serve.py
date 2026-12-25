@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from pathlib import Path
 from typing import List, Optional
 
+import click
 import typer
 from rich.console import Console
 
@@ -25,6 +28,7 @@ from zima.serve.runtime import (
     run_gateway,
     validate_gateway_config,
 )
+from zima.serve.service import load_serve_env_file
 
 app = typer.Typer(
     name="serve",
@@ -130,6 +134,12 @@ def serve_callback(
         "-s",
         help="Optional Schedule code to run 32-cycle scheduling inside the gateway",
     ),
+    env_file: Optional[Path] = typer.Option(
+        None,
+        "--env-file",
+        envvar="ZIMA_SERVE_ENV_FILE",
+        help="Optional 0600 KEY=VALUE env file loaded before starting (used by macOS launchd)",
+    ),
 ) -> None:
     """Run unified gateway in foreground (`--foreground`) or manage background instance."""
     if ctx.invoked_subcommand is not None:
@@ -142,6 +152,29 @@ def serve_callback(
         )
         console.print("   Run [bold]zima serve --help[/bold] for all subcommands and options.")
         raise typer.Exit(1)
+
+    if env_file is not None:
+        try:
+            loaded_env = load_serve_env_file(env_file.expanduser())
+        except ValueError as exc:
+            console.print(f"[red]✗[/red] {exc}")
+            raise typer.Exit(1) from exc
+        for key, val in loaded_env.items():
+            os.environ[key] = val
+        cmd_source = click.core.ParameterSource.COMMANDLINE
+        if ctx.get_parameter_source("secret") != cmd_source and "ZIMA_WEBHOOK_SECRET" in loaded_env:
+            secret = loaded_env["ZIMA_WEBHOOK_SECRET"] or None
+        if ctx.get_parameter_source("host") != cmd_source and "ZIMA_SERVE_HOST" in loaded_env:
+            host = loaded_env["ZIMA_SERVE_HOST"]
+        if ctx.get_parameter_source("port") != cmd_source and "ZIMA_SERVE_PORT" in loaded_env:
+            raw_port = loaded_env["ZIMA_SERVE_PORT"].strip()
+            if not raw_port.isascii() or not raw_port.isdigit() or len(raw_port) > 5:
+                console.print(
+                    f"[red]✗[/red] Invalid ZIMA_SERVE_PORT '{raw_port}' in {env_file}: "
+                    "expected an integer between 1 and 65535"
+                )
+                raise typer.Exit(1)
+            port = int(raw_port)
 
     _enable_line_buffered_stdout()
     cfg = _build_validated_config(

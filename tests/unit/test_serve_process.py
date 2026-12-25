@@ -163,6 +163,69 @@ class TestGatewayValidation:
         assert captured[0].host == "0.0.0.0"
         assert captured[0].secret == "env-secret"
 
+    def test_cli_env_file_loads_secret_port_path_and_cli_takes_precedence(
+        self, monkeypatch, tmp_path: Path
+    ):
+        captured: list[GatewayConfig] = []
+
+        def fake_run_gateway(cfg: GatewayConfig, **kwargs):
+            captured.append(cfg)
+
+        env_file = tmp_path / "serve.env"
+        env_file.write_text(
+            "ZIMA_WEBHOOK_SECRET=from-env-file\n"
+            "ZIMA_SERVE_PORT=9222\n"
+            "ZIMA_SERVE_HOST=0.0.0.0\n"
+            "CUSTOM_AGENT_TOKEN=tok-123\n",
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            os.chmod(env_file, 0o600)
+
+        monkeypatch.setattr("zima.commands.serve.run_gateway", fake_run_gateway)
+        monkeypatch.delenv("ZIMA_WEBHOOK_SECRET", raising=False)
+        monkeypatch.delenv("ZIMA_SERVE_PORT", raising=False)
+        monkeypatch.delenv("ZIMA_SERVE_HOST", raising=False)
+        monkeypatch.delenv("CUSTOM_AGENT_TOKEN", raising=False)
+
+        # Env file supplies secret, port, host, and arbitrary child env vars
+        res = runner.invoke(
+            app,
+            ["serve", "--foreground", "--env-file", str(env_file), "--pjob", "demo-cr"],
+        )
+        assert res.exit_code == 0, strip_ansi(res.stdout)
+        assert captured[-1].secret == "from-env-file"
+        assert captured[-1].port == 9222
+        assert captured[-1].host == "0.0.0.0"
+        assert os.environ.get("CUSTOM_AGENT_TOKEN") == "tok-123"
+
+        # Explicit CLI --port overrides ZIMA_SERVE_PORT from env file
+        res2 = runner.invoke(
+            app,
+            [
+                "serve",
+                "--foreground",
+                "--env-file",
+                str(env_file),
+                "--port",
+                "9333",
+                "--pjob",
+                "demo-cr",
+            ],
+        )
+        assert res2.exit_code == 0, strip_ansi(res2.stdout)
+        assert captured[-1].port == 9333
+
+        # POSIX: insecure 0644 env file fails closed
+        if os.name != "nt":
+            os.chmod(env_file, 0o644)
+            res_bad = runner.invoke(
+                app,
+                ["serve", "--foreground", "--env-file", str(env_file), "--pjob", "demo-cr"],
+            )
+            assert res_bad.exit_code == 1
+            assert "chmod 600" in strip_ansi(res_bad.stdout)
+
     def test_missing_schedule_rejected(self, config_manager):
         cfg = GatewayConfig(schedule="does-not-exist")
         errors = validate_gateway_config(cfg, config_store=config_manager)
