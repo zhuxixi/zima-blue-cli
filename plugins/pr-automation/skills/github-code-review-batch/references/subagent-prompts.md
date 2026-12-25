@@ -373,7 +373,8 @@
 - 对于未修复的问题，保持原描述不变，并保留原 `severity` 与显式 boolean `blocking`；旧 finding 缺少 `blocking` 时由下游按 severity 派生
 - resolved / acknowledged / unresolved buckets 都必须携带原 finding 的 `severity` 和已有 `blocking`，不得因 bucket 转移丢失策略字段
 - 新问题使用新的 `id`，不影响原有 issue 编号
-- 新发现的 issue（`new_issues`）必须含 `severity`（critical/high/medium/low，#119）；仅在有充分理由覆盖默认时可含 boolean `blocking`
+- 新发现的 issue（`new_issues`）必须含 `severity`（critical/high/medium/low，#119）；**不要重复写默认 `blocking`**，仅在有充分理由覆盖默认策略时才显式给 JSON boolean `blocking`
+- **收敛与分层纪律（#326）**：非运行时文件（`*.md`/`docs/`/`tests/`）在 Round 2+ 新发现的 `medium` 与任意文件在 Round 3+ 新发现的 `medium` 会被 `issue_policy.py` 自动降为 advisory；增量轮新增 `new_issues` 聚焦真实回归与高信号问题，不要为罕见前提下的防御性边角反复开单，且新增 advisory 优先控制在 ≤ 3 条
 - `pass` 只检查未 acknowledged/wontfix、`status=open` 且 effective `blocking=true` 的 findings；open advisory 不阻塞 pass
 
 ### 推荐 prompt
@@ -397,8 +398,8 @@
    - 未修改 → 加入 unresolved_issues
 3. 审查 diff 中其他新增/修改的代码，发现新问题 → 加入 new_issues
    - **特别注意**：修复 commit 可能引入新的问题，不要只关注原有问题的修复状态
-   - 仔细审查修复代码本身的正确性
-   - new issue 必须给 severity；仅在有充分理由覆盖默认策略时可给 JSON boolean blocking
+   - 仔细审查修复代码本身的正确性；对非运行时文件（`*.md`/`docs/`/`tests/`）的 Round 2+ 与全部文件的 Round 3+，只对 `critical`/`high` 真实回归保持阻塞门槛，罕见前提下的防御性边角给 `low` 且本轮新增 advisory 优先控制在 ≤ 3 条
+   - new issue 必须给 severity；普通发现不要写默认 `blocking`，仅在有充分理由覆盖默认策略时才显式给 JSON boolean blocking
 4. 忽略已确认 resolved 的旧问题
 5. 对于规范类问题，确认规则是否仍适用于当前变更
 6. pass 只由 effective blocking 的 actionable open findings 决定；下游会为缺少 blocking 的 finding 按 severity 规范化

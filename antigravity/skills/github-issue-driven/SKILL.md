@@ -66,7 +66,7 @@ description: Use in Antigravity when starting work on a GitHub issue — scannin
    - `stepwise` 档：暂停汇报改动摘要与测试结果，等用户明确许可后再 push 与 `gh pr create`；
    - `design-only` / `auto` 档：直接 push 并开 PR，汇报首行标注 `[auth] gate=<档位> · 依据 <授权文件绝对路径>`。
 4. **PR 审查与等待**：
-   - 若目标仓库启用了 Zima CR webhook：打标签 `gh pr edit <N> --add-label zima:needs-review`，调用 `zima-pr-monitor`（在 Antigravity 下用后台 `run_command` + `NotificationTimeoutSeconds` 等待系统异步唤醒，收敛后进入合并前确认）；
+   - 若目标仓库启用了 Zima CR webhook：打标签 `gh pr edit <N> --add-label zima:needs-review`，调用 `zima-pr-monitor`（在 Antigravity 下用后台 `run_command` + `NotificationTimeoutSeconds` 等待系统异步唤醒，收敛后进入合并前确认）；进入修复循环时遵守**只修 `effective blocking=true`、默认不顺手批量修改 `advisory`** 的纪律（防打地鼠循环，#326）；
    - 若仓库未挂 Zima bot：等待 CI 全绿（`gh pr checks`）与人工审阅。
 5. **合并与清理（合并前永远需要用户明确许可）**：
    - 任何授权档位的上限均为「可合并判定」，执行 `gh pr merge <N> --squash --delete-branch` 前必须获得用户明确同意；

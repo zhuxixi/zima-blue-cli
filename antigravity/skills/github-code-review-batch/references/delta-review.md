@@ -30,7 +30,7 @@
 
 ```bash
 gh pr diff <PR> > "$TMP_DIR/pr-full.diff"
-git diff <previous_head_sha> <current_head_sha> -- . ':(exclude)tests' ':(exclude)test' \
+git diff <previous_head_sha> <current_head_sha> \
     | python3 <skill-dir>/scripts/run_cr_script.py compress_diff.py \
         --filter-tests --max-len 12000 --meta-file "$TMP_DIR/delta-meta.json" \
     > "$TMP_DIR/delta-hunk.txt"
@@ -42,9 +42,12 @@ git diff <previous_head_sha> <current_head_sha> -- . ':(exclude)tests' ':(exclud
 
 按 [subagent-prompts.md#delta-reviewer](subagent-prompts.md#delta-reviewer) 的契约，对照 PR 完整 diff、`previous_issues`（含 committer 回应）与相关规范文件，将旧 issues 归类为 `resolved_issues`、`acknowledged_issues`、`unresolved_issues`，并识别明显新问题写入 `new_issues`。
 
-### Step Δ2a: 扫描新增 hunk（防回归）
+### Step Δ2a: 条件门控扫描新增 hunk（#326，防回归且控成本）
 
-修复 commit 是回归高发区，单一对照视角容易因“确认偏误”漏报新引入的问题。读取 `$TMP_DIR/delta-hunk.txt` 后，额外按 [bug-scanner](subagent-prompts.md#bug-scanner) 与 [logic-analyzer](subagent-prompts.md#logic-analyzer) 两个视角独立审查本次新增/修改的 hunk（默认在单会话内顺序切换视角；若调用方显式要求隔离，可用只读 `invoke_subagent` `TypeName: "research"`）。新增 hunk 为空（纯删除/revert）时返回空列表。
+修复 commit 的运行时代码变更仍是回归高发区，但纯文档或小型补丁无需拉起重度深挖。读取 Step Δ1 产出的 `$TMP_DIR/delta-meta.json` 中的 `runtime_files` 与 `runtime_added_lines` 按以下确定性规则分流：
+- **`runtime_files` 为空**（纯文档/Markdown/测试变更）：**跳过 Step Δ2a**，仅由 delta-reviewer 完成核对与明显回归检查；
+- **`runtime_files` 非空且 `runtime_added_lines < 20`**（小型运行时修复或纯删除）：仅执行 [bug-scanner](subagent-prompts.md#bug-scanner) 视角，跳过 logic-analyzer；
+- **`runtime_files` 非空且 `runtime_added_lines >= 20`**（实质运行时改动）：执行 [bug-scanner](subagent-prompts.md#bug-scanner) 与 [logic-analyzer](subagent-prompts.md#logic-analyzer) 两个视角（默认在单会话内顺序切换；若调用方显式要求隔离，可用只读 `invoke_subagent` `TypeName: "research"`）；在 **Round 3+** 时聚焦 `critical` / `high` 级真实回归。
 
 ### Step Δ3: 收集 delta-reviewer 结果
 
@@ -108,7 +111,7 @@ git diff <previous_head_sha> <current_head_sha> -- . ':(exclude)tests' ':(exclud
 - `resolved_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="resolved"`，`resolution="resolved"`
 - `acknowledged_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="open"`，`resolution="acknowledged"`，保留 `committer_note`
 - `unresolved_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="open"`，`resolution=null`
-- `new_issues` → 合并 [Step Δ2a](#step-Δ2a) 的 bug-scanner / logic-analyzer 结果（按 [Step 6](flow.md#step-6) 去重：相同 file+lines+reason 合并），统一生成新 `id`（如 `"issue-{max_id+1}"`），标记 `status="open"`，`first_round = current_round`，再按 severity/override 规范化 `blocking`
+- `new_issues` → 合并 [Step Δ2a](#step-Δ2a) 的扫描结果（按 [Step 6](flow.md#step-6) 去重：相同 file+lines+reason 合并），统一生成新 `id`（如 `"issue-{max_id+1}"`），标记 `status="open"`，`first_round = current_round`，再交由 `issue_policy.py` 按 severity、轮次阻尼（Round 3+ 新 `medium` 降 advisory）、非运行时文件分层（Round 2+ 新 `medium` 降 advisory）与显式 override 规范化 `blocking`；本轮新增 advisory 优先保留 ≤ 3 条最高价值建议
 
 全量 `new_count` 仍包含 advisory；`blocking_new_count` 只统计 effective `blocking=true` 的 new findings。`blocking_open_count` 只统计未 acknowledged/wontfix、`status="open"` 且 effective `blocking=true` 的 carried/new findings。
 

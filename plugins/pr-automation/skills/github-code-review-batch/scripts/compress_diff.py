@@ -9,11 +9,12 @@ Steps:
 Input (stdin): unified diff (output of `gh pr diff <PR>`).
 Output (stdout): compressed diff.
 
---meta-file PATH (#120): also write a coverage-meta JSON sidecar
+--meta-file PATH (#120 / #326): also write a coverage-meta JSON sidecar
 ({diff_truncated, total_files, kept_files, covered_files, dropped_test_files,
-truncated_dropped_files, input_chars, output_chars}) so the status report can
-surface partial coverage instead of silently dropping the diff tail. Omit it to
-keep the legacy stdout-only behavior.
+truncated_dropped_files, runtime_files, runtime_added_lines, input_chars,
+output_chars}) so the status report can surface partial coverage and delta
+reviews can deterministically gate Step Δ2a. Omit it to keep the legacy
+stdout-only behavior.
 
 Examples:
     gh pr diff 123 | python compress_diff.py --max-len 4000
@@ -27,22 +28,19 @@ import json
 import re
 import sys
 
-TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__)/"
-    r"|(^|/)[^/]+_(test|tests|spec)\.[A-Za-z0-9]+$"
-    r"|\.(test|spec)\.[A-Za-z0-9]+$"
+from issue_policy import (
+    DOC_PATH_RE as DOC_PATH_RE,
 )
+from issue_policy import (
+    TEST_PATH_RE as TEST_PATH_RE,
+)
+from issue_policy import (
+    is_non_runtime_file,
+    is_test_path,
+)
+
 FILE_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 HUNK_HEADER_RE = re.compile(r"^@@ ")
-
-# #169: docs are down-weighted in reorder priority — they burn review budget
-# without helping code review (PR #11/#166 evidence: plan+spec docs ate 31.6KB
-# of a 4K budget and the core source file was never seen).
-DOC_PATH_RE = re.compile(r"(^|/)docs?/|\.(md|mdx|rst|txt)$", re.IGNORECASE)
-
-
-def is_test_path(path: str) -> bool:
-    return bool(TEST_PATH_RE.search(path))
 
 
 def split_files(diff: str) -> list[list[str]]:
@@ -64,19 +62,70 @@ def split_files(diff: str) -> list[list[str]]:
     return files
 
 
-def _block_path(block: list[str]) -> str | None:
-    """The 'a/...' path of a file-block, or None for stray preamble."""
+def _block_paths(block: list[str]) -> tuple[str, str] | None:
+    """Return the `(a_path, b_path)` pair for a file-block, or None for stray preamble."""
     header = block[0] if block else ""
     m = FILE_HEADER_RE.match(header)
-    return m.group(1) if m else None
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _block_path(block: list[str]) -> str | None:
+    """The 'a/...' path of a file-block, or None for stray preamble."""
+    paths = _block_paths(block)
+    return paths[0] if paths else None
 
 
 def _block_is_test(block: list[str]) -> bool:
-    header = block[0] if block else ""
-    m = FILE_HEADER_RE.match(header)
-    if not m:
+    paths = _block_paths(block)
+    if not paths:
         return False
-    return is_test_path(m.group(1)) or is_test_path(m.group(2))
+    return is_test_path(paths[0]) or is_test_path(paths[1])
+
+
+def _count_added_lines(block: list[str]) -> int:
+    """Count added content lines inside a file-block, excluding diff headers."""
+    body = block[1:]
+    has_hunk = any(HUNK_HEADER_RE.match(line) for line in body)
+    if not has_hunk:
+        return sum(1 for line in body if line.startswith("+") and not line.startswith("+++ "))
+
+    in_hunk = False
+    count = 0
+    for line in body:
+        if HUNK_HEADER_RE.match(line):
+            in_hunk = True
+            continue
+        if in_hunk and line.startswith("+"):
+            count += 1
+    return count
+
+
+def _runtime_diff_stats(blocks: list[list[str]]) -> tuple[list[str], int]:
+    """Compute changed runtime file paths and total added lines across raw blocks (#326).
+
+    Computed before test filtering and length truncation so Step Δ2a gating
+    always reflects the true runtime change scope.
+    """
+    runtime_files: list[str] = []
+    seen: set[str] = set()
+    runtime_added_lines = 0
+
+    for block in blocks:
+        paths = _block_paths(block)
+        if not paths:
+            continue
+        a_path, b_path = paths
+        a_runtime = not is_non_runtime_file(a_path)
+        b_runtime = not is_non_runtime_file(b_path)
+        if not (a_runtime or b_runtime):
+            continue
+        canonical = b_path if b_runtime else a_path
+        if canonical not in seen:
+            seen.add(canonical)
+            runtime_files.append(canonical)
+        runtime_added_lines += _count_added_lines(block)
+
+    return runtime_files, runtime_added_lines
 
 
 def keep_hunks_only(diff: str, context_lines: int = 2) -> str:
@@ -130,7 +179,7 @@ def compress(
     max_len: int,
     reorder: bool = True,
 ) -> tuple[str, dict]:
-    """Compress the diff and report coverage meta (#120).
+    """Compress the diff and report coverage meta (#120 / #326).
 
     Returns (compressed_diff, meta). `meta["diff_truncated"]` is True iff the
     hard char-ceiling cut content — the signal the status report surfaces so the
@@ -140,6 +189,7 @@ def compress(
     total_files = sum(1 for b in blocks if _block_path(b))
     if reorder:
         blocks = reorder_blocks(blocks)
+    runtime_files, runtime_added_lines = _runtime_diff_stats(blocks)
 
     if filter_tests:
         kept = [b for b in blocks if not _block_is_test(b)]
@@ -174,6 +224,8 @@ def compress(
         "covered_files": len(covered_set),
         "dropped_test_files": dropped_test_files,
         "truncated_dropped_files": truncated_dropped_files,
+        "runtime_files": runtime_files,
+        "runtime_added_lines": runtime_added_lines,
         "input_chars": len(diff),
         "output_chars": len(out),
     }
