@@ -84,7 +84,7 @@ PR 编号提取规则（依次尝试）：
 - **不依赖任何 MCP 工具（如 `pull_request_read`、`add_issue_comment`）**：保持 skill 在不同环境间可移植，避免对接环境时被 MCP 配置卡住
 - **每轮发布新评论，不编辑旧评论**：metadata 是审查历史的事实记录，覆写会丢失中间状态——下游 fix agent 与人类 reviewer 都依赖完整的轮次链
 - **Acknowledged issues 不计入 active open**：尊重 committer 决策，避免跨轮反复打扰；调度器只对未 acknowledged/wontfix、`status: open` 且 effective `blocking=true` 的 findings 调度 fix agent
-- **Low 默认 advisory**：下游确定性规范化 `severity=low` → `blocking=false`，其余 severity → `blocking=true`；只有显式 JSON boolean `blocking` 可覆盖，旧 metadata 缺字段时按 severity 派生（缺失/非法 severity 按 medium，因此 blocking）
+- **Low 默认 advisory 与收敛阻尼（#183 / #326）**：下游 `issue_policy.py` 确定性规范化 `blocking`——显式 JSON boolean 优先；否则 `severity=low` 与规范文件元数据锚点均为 `blocking=false`；**Round 3+ 新发现的 `medium`**（全文件）以及 **Round 2+ 非运行时文件（`*.md`/`docs/`/`tests/`）新发现的 `medium`** 自动降为 `blocking=false`（仅 `critical`/`high` 默认阻塞），早期轮次未修复的 carried 阻塞项不受阻尼影响；旧 metadata 缺字段时按 severity 派生（缺失/非法 severity 按 medium）。Markdown 折叠区每组默认最多展示前 3 条 advisory（metadata 保留全量事实计数）
 - **合并形态是父流程注入的变量（#253）**：`squash` / `rebase` / `merge` / `unknown` 由 [Step 2.5](references/flow.md#step-2-5) 的 `scripts/merge_strategy.py` 每完整轮探测一次，随输入包注入 checker 与 validator；各 checker **不得自行**运行 `git log` / `gh pr view --json commits` 反推落地形态，元数据类 finding 一律 `severity: low`、不派生 blocking
 
 ## 输出契约

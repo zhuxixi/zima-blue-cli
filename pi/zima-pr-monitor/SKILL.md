@@ -100,6 +100,12 @@ gh pr view <N> --json state,labels,statusCheckRollup,reviews
 - 有 effective blocking 的 open finding → 读 finding → **worktree** 修 → push → `gh pr edit <N> --add-label zima:needs-review`（重打触发下轮）；仅 advisory open findings 不进入 fix 循环。
 - 仍 needs-review / CI pending → 等。
 
+### 修复纪律（防打地鼠循环，#326）
+
+- **默认只修 `blocking`**：进入修复循环时，只修复 `status: open` 且 effective `blocking=true` 的 findings；**禁止顺手批量修改 `advisory` findings**（顺手扩大改动面会不断堆叠防御代码，反过来触发下一轮新阻塞项）。
+- **唯一例外**：零副作用、单行即可改完的明显笔误或文档计数同步，可按需顺带修复；涉及逻辑重写或新增防御分支的 advisory 一律留作非阻塞披露。
+- **拒绝修复走 `wontfix`**：对确认属于设计如此或无需修复的 blocking finding，在 PR 评论中明确回复 `wontfix` 及理由，让下一轮 Step 0.2a 将其转入 `acknowledged`，不要为了迎合意见强行把代码改复杂。
+
 ## ⚠️ 收敛判定（最易踩坑）
 
 **`blocking_new_count == 0` 仍不单独等于可合并！** 它只计本轮新发现的 blocking findings，不带历史 carried open。真正可合并 = 该 PR 的 CR bot（cc、pi 或 agy，看 meta 前缀）最新 round 同时满足：

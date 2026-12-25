@@ -294,8 +294,8 @@ gh api repos/<owner>/<repo>/pulls/<PR>/commits --jq '.[].commit.message | split(
 | ---------- | ------ |
 | `critical` | 数据损坏、安全漏洞、崩溃/不可恢复错误、阻塞主流程 |
 | `high` | 资源泄漏、错误处理缺失、很可能触发的边界 bug |
-| `medium` | 偶发边界、逻辑健壮性、规范硬性违规 |
-| `low` | 命名/风格类规范、轻微不一致 |
+| `medium` | 偶发边界、逻辑健壮性、规范硬性违规（非运行时文件仅限静默损毁数据、凭据泄露或主路径必然报错，常规防御性边角归 `low`） |
+| `low` | 命名/风格类规范、轻微不一致、非运行时文件的罕见前提防御性边角 |
 
 issue-validator 验证时若 agent 未给 severity，按 `medium` 兜底。Agent 通常只需提供 severity；显式 JSON boolean `blocking` 仅用于有充分理由的策略覆盖。`build_review_body.py` 渲染时按 severity 降序排列（critical 在前），metadata `issues[]` 保留原始顺序并补齐规范化后的 `blocking`。
 
@@ -334,9 +334,18 @@ issue-validator 验证时若 agent 未给 severity，按 `medium` 兜底。Agent
 
    最终渲染顺序由 `build_review_body.py` 保证（见 [output-examples.md](output-examples.md)）。
 
-**确定性 blocking 策略（#183）**：每个通过验证、去重后的 finding 都必须规范化 `blocking`。显式 JSON boolean 覆盖默认策略；否则 `severity=low` → `blocking=false`，`medium` / `high` / `critical` → `blocking=true`。非 boolean override 被忽略。旧 metadata 缺少 `blocking` 时也按 severity 派生；severity 缺失或非法沿用 `medium` fallback，因此为 blocking。
+**确定性 blocking 与收敛阻尼策略（#183 / #326）**：每个通过验证、去重后的 finding 都必须由 `issue_policy.py` 规范化 `blocking`：
+1. 显式 JSON boolean 覆盖默认策略（非 boolean override 被忽略）；
+2. `severity=low` 或锚定到 `CLAUDE.md`/`AGENTS.md` 的规范元数据 finding → `blocking=false`；
+3. **轮次阻尼与非运行时分层（#326）**：
+   - 运行时代码（`.py`/`.ts`/`.js`/`.go` 等）：Round 1–2 的 `medium`/`high`/`critical` → `blocking=true`；**Round 3+ 新发现**（`first_round >= 3`）的 `medium` 自动降为 `blocking=false`，仅 `critical`/`high` 阻塞；
+   - 非运行时文件（`*.md`/`docs/`/`tests/`/`*_test.*`/`test_*.*`/`*.spec.*`）：Round 1 保留 `medium+` 阻塞，**Round 2+ 新发现**（`first_round >= 2`）的 `medium` 自动降为 `blocking=false`，仅 `critical`/`high` 阻塞；
+   - **Carried 保活**：早期轮次遗留未修复的阻塞项保留其原始 `first_round`，不因 PR 进入 Round 3+ 而自动失效；
+4. 旧 metadata 缺少 `blocking` 且无轮次信息时按 severity 派生（缺失/非法 severity 按 `medium` 回退，因此为 blocking）。
 
-`status` 仍只表示生命周期（`status: open` / `status: resolved`），不得用 `suppressed` 表示 low 策略。`metadata issues[]` 保留所有 findings 及输入顺序；`total_issues` / `new_count` 继续记录所有 finding 的事实数量（包含 advisory），而 `blocking_open_count` / `blocking_new_count` 驱动 Status、fix 和收敛，`advisory_open_count` / `advisory_new_count` 只作披露。PR 评论把 `blocking=true` findings 放在主列表，把 `blocking=false` findings 完整放入折叠的 `Advisory / non-blocking findings` 小节。
+**advisory 降噪预算（#326）**：本轮保留的新增 `advisory` 优先控制在 **≤ 3 条最高价值建议**，丢弃低信号细枝末节；`build_review_body.py` 也会在 Markdown 折叠区对每组默认最多渲染前 **3 条**（`--max-advisories`，`0` 禁用截断，超出附一行省略说明），同时保持 `metadata issues[]` 与所有 `*_count` 为全量事实记录。
+
+`status` 仍只表示生命周期（`status: open` / `status: resolved`），不得用 `suppressed` 表示 low 策略。`metadata issues[]` 保留所有 findings 及输入顺序；`total_issues` / `new_count` 继续记录所有 finding 的事实数量（包含 advisory），而 `blocking_open_count` / `blocking_new_count` 驱动 Status、fix 和收敛，`advisory_open_count` / `advisory_new_count` 只作披露。PR 评论把 `blocking=true` findings 放在主列表，把 `blocking=false` findings 放入折叠的 `Advisory / non-blocking findings` 小节。
 
 去重规则：
 

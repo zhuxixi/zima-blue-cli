@@ -328,7 +328,9 @@ class TestCcMergeStrategyMirror:
 
     # --- Script parity (verbatim copy, no harness literals) ---
 
-    @pytest.mark.parametrize("script_name", ("merge_strategy.py", "issue_policy.py"))
+    @pytest.mark.parametrize(
+        "script_name", ("merge_strategy.py", "issue_policy.py", "compress_diff.py")
+    )
     def test_shared_scripts_are_byte_identical(self, script_name):
         pi_script = self.PI_ROOT / "scripts" / script_name
         cc_script = _script(script_name)
@@ -408,3 +410,42 @@ class TestCcMergeStrategyMirror:
     def test_cc_skill_overview_lists_step_2_5(self, texts):
         assert "| Step 2.5 |" in texts["skill"]
         assert "references/flow.md#step-2-5" in texts["skill"]
+
+    def test_cc_convergence_policy_and_delta_gate_parity(self, texts):
+        delta_doc = (PLUGIN_ROOT / "references" / "delta-review.md").read_text(encoding="utf-8")
+        assert "runtime_files" in delta_doc
+        assert "runtime_added_lines" in delta_doc
+        assert "< 20" in delta_doc
+        assert "PI_CR_FAST_MODEL" not in delta_doc
+        assert "Round 3+" in texts["flow"]
+        assert "Round 2+" in texts["flow"]
+
+        payload = {
+            "round": 3,
+            "pr_number": 326,
+            "head_sha": HEAD_SHA_A,
+            "previous_head_sha": "b" * 40,
+            "repo_owner": "owner",
+            "repo_name": "repo",
+            "timestamp": "2026-12-25T16:00:00Z",
+            "issues": [
+                {
+                    "id": f"i-{i}",
+                    "description": f"Round-3 medium {i}",
+                    "reason": "logic",
+                    "file": "src/a.py",
+                    "lines": f"{i}-{i+1}",
+                    "status": "open",
+                    "first_round": 3,
+                    "severity": "medium",
+                }
+                for i in range(1, 5)
+            ],
+        }
+        out = _run_json(_script("build_review_body.py"), payload)
+        assert "<!-- cc-cr-meta" in out
+        assert "pi-cr-meta" not in out
+        meta = json.loads(out.split("<!-- cc-cr-meta\n", 1)[1].split("\n-->", 1)[0])
+        assert meta["blocking_open_count"] == 0
+        assert meta["advisory_open_count"] == 4
+        assert "1 more advisory finding(s) omitted from display" in out

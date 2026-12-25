@@ -32,8 +32,18 @@ from issue_policy import count_issues, is_active_issue, normalize_issue
 
 DEFAULT_META_PREFIX = "cc-cr-meta"
 DEFAULT_BOT_MARKER = "Generated with Claude Code"
+DEFAULT_MAX_ADVISORIES = 3
 META_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def validate_max_advisories(value: int) -> int:
+    """Validate advisory display limit (0 disables capping, negative fails closed)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"invalid max advisories {value!r}; expected non-negative integer (0 for unlimited)"
+        )
+    return value
 
 
 def validate_meta_prefix(prefix: str) -> str:
@@ -97,9 +107,14 @@ def _short_label(text: str, limit: int = 60) -> str:
     return cut + "..."
 
 
-def _normalized(items: list[dict]) -> list[dict]:
+def _normalized(
+    items: list[dict],
+    *,
+    current_round: int | None = None,
+    is_new: bool = False,
+) -> list[dict]:
     """Normalize issue copies without mutating the caller's payload."""
-    return [normalize_issue(item) for item in items]
+    return [normalize_issue(item, current_round=current_round, is_new=is_new) for item in items]
 
 
 def _active(items: list[dict]) -> list[dict]:
@@ -129,28 +144,35 @@ def _round_n_collections(d: dict) -> tuple[list[dict], list[dict], list[dict]]:
     Empty issues[] falls back to the unresolved/new buckets.
     """
     raw_issues = d.get("issues", [])
-    bucket_new = _active(_normalized(d.get("new_issues", [])))
+    current_round = d.get("round")
+    raw_new_issues = d.get("new_issues", [])
+    bucket_new = _active(_normalized(raw_new_issues, current_round=current_round, is_new=True))
     if not raw_issues:
         carried = _active(_normalized(d.get("unresolved_issues", [])))
         return carried + bucket_new, carried, bucket_new
 
-    issues = _active(_normalized(raw_issues))
-    current_round = d.get("round")
-    bucket_new_ids = {_issue_identity(issue) for issue in bucket_new}
-    new = [
-        issue
-        for issue in issues
-        if issue.get("first_round") == current_round
-        or (issue.get("first_round") is None and _issue_identity(issue) in bucket_new_ids)
-    ]
-    new_ids = {_issue_identity(issue) for issue in new}
-    carried = [issue for issue in issues if _issue_identity(issue) not in new_ids]
+    bucket_new_ids = {_issue_identity(issue) for issue in raw_new_issues}
+    issues: list[dict] = []
+    carried: list[dict] = []
+    new: list[dict] = []
+    for item in raw_issues:
+        is_new_item = item.get("first_round") == current_round or (
+            item.get("first_round") is None and _issue_identity(item) in bucket_new_ids
+        )
+        normalized = normalize_issue(item, current_round=current_round, is_new=is_new_item)
+        if not is_active_issue(normalized):
+            continue
+        issues.append(normalized)
+        if is_new_item:
+            new.append(normalized)
+        else:
+            carried.append(normalized)
     return issues, carried, new
 
 
 def _metadata_collections(d: dict) -> tuple[list[dict], list[dict]]:
-    issues = _active(_normalized(d.get("issues", [])))
     if d.get("round") == 1:
+        issues = _active(_normalized(d.get("issues", []), current_round=1, is_new=True))
         return issues, issues
     current, _, new = _round_n_collections(d)
     return current, new
@@ -215,7 +237,33 @@ def _render_issue(item: dict, d: dict, number: int) -> list[str]:
     return lines
 
 
-def _render_advisories(items: list[dict], d: dict) -> list[str]:
+def _render_advisory_items(
+    items: list[dict], d: dict, max_advisories: int = DEFAULT_MAX_ADVISORIES
+) -> list[str]:
+    """Render advisory items sorted by severity, capping Markdown display noise (#326)."""
+    sorted_items = sorted(items, key=_severity_rank)
+    display_items = (
+        sorted_items[:max_advisories]
+        if max_advisories > 0 and len(sorted_items) > max_advisories
+        else sorted_items
+    )
+    lines: list[str] = []
+    for i, item in enumerate(display_items, 1):
+        lines.extend(_render_issue(item, d, i))
+    omitted = len(sorted_items) - len(display_items)
+    if omitted > 0:
+        lines.extend(
+            [
+                f"_... and {omitted} more advisory finding(s) omitted from display (preserved in metadata)._",
+                "",
+            ]
+        )
+    return lines
+
+
+def _render_advisories(
+    items: list[dict], d: dict, max_advisories: int = DEFAULT_MAX_ADVISORIES
+) -> list[str]:
     if not items:
         return []
     lines = [
@@ -223,13 +271,17 @@ def _render_advisories(items: list[dict], d: dict) -> list[str]:
         f"<summary>Advisory / non-blocking findings ({len(items)})</summary>",
         "",
     ]
-    for i, item in enumerate(sorted(items, key=_severity_rank), 1):
-        lines.extend(_render_issue(item, d, i))
+    lines.extend(_render_advisory_items(items, d, max_advisories=max_advisories))
     lines.extend(["</details>", ""])
     return lines
 
 
-def _render_round_n_advisories(carried: list[dict], new: list[dict], d: dict) -> list[str]:
+def _render_round_n_advisories(
+    carried: list[dict],
+    new: list[dict],
+    d: dict,
+    max_advisories: int = DEFAULT_MAX_ADVISORIES,
+) -> list[str]:
     total = len(carried) + len(new)
     if total == 0:
         return []
@@ -240,18 +292,16 @@ def _render_round_n_advisories(carried: list[dict], new: list[dict], d: dict) ->
     ]
     if carried:
         lines.extend([f"#### Carried from previous rounds ({len(carried)})", ""])
-        for i, item in enumerate(sorted(carried, key=_severity_rank), 1):
-            lines.extend(_render_issue(item, d, i))
+        lines.extend(_render_advisory_items(carried, d, max_advisories=max_advisories))
     if new:
         lines.extend([f"#### New this round ({len(new)})", ""])
-        for i, item in enumerate(sorted(new, key=_severity_rank), 1):
-            lines.extend(_render_issue(item, d, i))
+        lines.extend(_render_advisory_items(new, d, max_advisories=max_advisories))
     lines.extend(["</details>", ""])
     return lines
 
 
-def render_round_1(d: dict) -> str:
-    issues = _active(_normalized(d.get("issues", [])))
+def render_round_1(d: dict, max_advisories: int = DEFAULT_MAX_ADVISORIES) -> str:
+    issues = _active(_normalized(d.get("issues", []), current_round=1, is_new=True))
     if not issues:
         return "### Code Review | Round-1\n\nNo issues found. Checked for bugs, CLAUDE.md and AGENTS.md compliance."
     blocking = sorted([i for i in issues if i["blocking"]], key=_severity_rank)
@@ -265,11 +315,11 @@ def render_round_1(d: dict) -> str:
     else:
         parts.append(f"No blocking issues found. {len(advisory)} advisory findings remain.")
         parts.append("")
-    parts.extend(_render_advisories(advisory, d))
+    parts.extend(_render_advisories(advisory, d, max_advisories=max_advisories))
     return "\n".join(parts).rstrip()
 
 
-def render_round_n(d: dict) -> str:
+def render_round_n(d: dict, max_advisories: int = DEFAULT_MAX_ADVISORIES) -> str:
     n = d["round"]
     prev_n = n - 1
     prev_count = d.get("prev_round_count", 0)
@@ -339,7 +389,9 @@ def render_round_n(d: dict) -> str:
     if not carried_blocking and not new_blocking and (carried_advisory or new_advisory):
         lines.append("No blocking issues remain. Advisory findings remain for visibility.")
         lines.append("")
-    lines.extend(_render_round_n_advisories(carried_advisory, new_advisory, d))
+    lines.extend(
+        _render_round_n_advisories(carried_advisory, new_advisory, d, max_advisories=max_advisories)
+    )
     return "\n".join(lines).rstrip()
 
 
@@ -347,11 +399,17 @@ def render_body(
     d: dict,
     meta_prefix: str = DEFAULT_META_PREFIX,
     bot_marker: str = DEFAULT_BOT_MARKER,
+    max_advisories: int = DEFAULT_MAX_ADVISORIES,
 ) -> str:
     validate_meta_prefix(meta_prefix)
     validate_bot_marker(bot_marker)
+    validate_max_advisories(max_advisories)
     metadata = build_metadata(d, meta_prefix=meta_prefix)
-    body = render_round_1(d) if d["round"] == 1 else render_round_n(d)
+    body = (
+        render_round_1(d, max_advisories=max_advisories)
+        if d["round"] == 1
+        else render_round_n(d, max_advisories=max_advisories)
+    )
     return f"{metadata}\n\n{body}\n\n🤖 {bot_marker}\n"
 
 
@@ -367,10 +425,20 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_BOT_MARKER,
         help=f"Bot signature marker appended to review body (default: {DEFAULT_BOT_MARKER})",
     )
+    parser.add_argument(
+        "--max-advisories",
+        type=int,
+        default=DEFAULT_MAX_ADVISORIES,
+        help=(
+            "Maximum advisory items rendered per Markdown subsection; "
+            f"0 disables capping (default: {DEFAULT_MAX_ADVISORIES})"
+        ),
+    )
     args = parser.parse_args(argv)
     try:
         meta_prefix = validate_meta_prefix(args.meta_prefix)
         bot_marker = validate_bot_marker(args.bot_marker)
+        max_advisories = validate_max_advisories(args.max_advisories)
     except ValueError as exc:
         print(f"build_review_body: {exc}", file=sys.stderr)
         return 2
@@ -381,7 +449,14 @@ def main(argv: list[str] | None = None) -> int:
     except json.JSONDecodeError as exc:
         print(f"build_review_body: invalid JSON on stdin: {exc}", file=sys.stderr)
         return 2
-    sys.stdout.write(render_body(d, meta_prefix=meta_prefix, bot_marker=bot_marker))
+    sys.stdout.write(
+        render_body(
+            d,
+            meta_prefix=meta_prefix,
+            bot_marker=bot_marker,
+            max_advisories=max_advisories,
+        )
+    )
     return 0
 
 

@@ -110,3 +110,137 @@ def test_count_issues_separates_blocking_advisory_and_critical():
         "advisory": 1,
         "critical": 0,
     }
+
+
+def test_file_category_classification_and_normalization():
+    # Non-runtime: docs, Markdown, tests (POSIX, Windows, ./ prefix, root test_*)
+    for path in (
+        "README.md",
+        "./skills-recommend/pi/jfox-split/SKILL.md",
+        "docs/design/spec.rst",
+        "doc\\guide.txt",
+        "tests/unit/test_split_skill_docs.py",
+        "src/__tests__/app.test.ts",
+        "pkg/foo_test.go",
+        "pkg/foo.spec.js",
+        "test_root_helper.py",
+    ):
+        assert issue_policy.is_non_runtime_file(path) is True, f"expected non-runtime: {path}"
+
+    # Runtime code and empty/unknown paths (fail-safe -> runtime)
+    for path in (
+        "zima/core/daemon_scheduler.py",
+        "src/remote/executor-adapter.mjs",
+        "pi/github-code-review-batch/scripts/issue_policy.py",
+        "",
+        None,
+    ):
+        assert issue_policy.is_non_runtime_file(path) is False, f"expected runtime: {path}"
+
+
+def test_effective_first_round_rejects_booleans_and_invalid_values():
+    assert issue_policy.effective_first_round({"first_round": 2}) == 2
+    assert issue_policy.effective_first_round({"first_round": True}) is None
+    assert issue_policy.effective_first_round({"first_round": 0}) is None
+    assert issue_policy.effective_first_round({"first_round": -1}) is None
+    assert issue_policy.effective_first_round({"first_round": "3"}) is None
+    assert issue_policy.effective_first_round({}, current_round=3, is_new=True) == 3
+    assert issue_policy.effective_first_round({}, current_round=3, is_new=False) is None
+    assert issue_policy.effective_first_round({}, current_round=True, is_new=True) is None
+
+
+def test_round_decay_and_non_runtime_stratification_matrix():
+    runtime = "zima/webhook/server.py"
+    non_runtime_doc = "skills-recommend/pi/jfox-split/SKILL.md"
+    non_runtime_test = "tests/unit/test_split_skill_docs.py"
+
+    # Round 1: both runtime and non-runtime block on medium/high/critical, not low
+    for path in (runtime, non_runtime_doc, non_runtime_test):
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "medium", "first_round": 1}) is True
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "high", "first_round": 1}) is True
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "low", "first_round": 1}) is False
+        )
+
+    # Round 2: runtime still blocks on medium; non-runtime new medium decays to advisory
+    assert (
+        issue_policy.is_blocking({"file": runtime, "severity": "medium", "first_round": 2}) is True
+    )
+    for path in (non_runtime_doc, non_runtime_test):
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "medium", "first_round": 2})
+            is False
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "high", "first_round": 2}) is True
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "critical", "first_round": 2})
+            is True
+        )
+
+    # Round 3+: ALL files decay new medium to advisory; high/critical still block
+    for path in (runtime, non_runtime_doc, non_runtime_test):
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "medium", "first_round": 3})
+            is False
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "medium", "first_round": 4})
+            is False
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "high", "first_round": 3}) is True
+        )
+        assert (
+            issue_policy.is_blocking({"file": path, "severity": "critical", "first_round": 3})
+            is True
+        )
+
+
+def test_carried_round1_blocking_survives_in_round3():
+    # Unresolved Round-1 medium finding cannot age out just because PR is at Round 3
+    carried_doc = {"file": "README.md", "severity": "medium", "first_round": 1}
+    carried_runtime = {"file": "zima/cli.py", "severity": "medium", "first_round": 2}
+    assert issue_policy.is_blocking(carried_doc, current_round=3, is_new=False) is True
+    assert issue_policy.is_blocking(carried_runtime, current_round=3, is_new=False) is True
+
+
+def test_explicit_boolean_override_wins_over_round_and_file_decay():
+    decayed_candidate = {
+        "file": "skills-recommend/pi/jfox-split/SKILL.md",
+        "severity": "medium",
+        "first_round": 3,
+        "blocking": True,
+    }
+    assert issue_policy.is_blocking(decayed_candidate) is True
+
+    high_override_false = {
+        "file": "zima/cli.py",
+        "severity": "high",
+        "first_round": 1,
+        "blocking": False,
+    }
+    assert issue_policy.is_blocking(high_override_false) is False
+
+
+def test_normalize_and_count_forward_round_context_without_mutation():
+    raw_new = {"file": "zima/cli.py", "severity": "medium"}
+    normalized = issue_policy.normalize_issue(raw_new, current_round=3, is_new=True)
+    assert normalized["blocking"] is False
+    assert "blocking" not in raw_new
+
+    counts = issue_policy.count_issues(
+        [
+            {"file": "zima/cli.py", "severity": "medium", "first_round": 3, "status": "open"},
+            {"file": "zima/cli.py", "severity": "high", "first_round": 3, "status": "open"},
+            {"file": "README.md", "severity": "medium", "first_round": 2, "status": "open"},
+        ],
+        active_only=True,
+        current_round=3,
+    )
+    assert counts == {"total": 3, "blocking": 1, "advisory": 2, "critical": 0}

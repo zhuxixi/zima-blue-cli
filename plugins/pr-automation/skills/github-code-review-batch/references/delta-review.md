@@ -40,19 +40,25 @@
 - `current_head_sha`
 - 相关规范文件内容
 
-### Step Δ2a: 并行扫描新增 hunk（#123，防回归）
+### Step Δ2a: 条件门控扫描新增 hunk（#123 / #326，防回归且控成本）
 
-delta-reviewer 专注旧 issues 的 resolved / acknowledged / unresolved 对比（需连贯上下文）；但**修复 commit 是回归高发区**，单 agent 易因"确认偏误"漏报新引入的问题。因此对本次新增/修改的 hunk 额外**并行**启动 bug-scanner + logic-analyzer 各 1 个（复用 [subagent-prompts.md](subagent-prompts.md) 的现成 prompt）：
+delta-reviewer 专注旧 issues 的 resolved / acknowledged / unresolved 对比（需连贯上下文）；但**修复 commit 的运行时代码变更仍是回归高发区**。为避免纯文档或小修复也拉起重度扫描，本步先用 [Step 3.5](flow.md#step-3-5) 的 `compress_diff.py --filter-tests --meta-file /tmp/cc-cr-delta-meta.json` 预处理增量 diff（`previous_head_sha..current_head_sha`），并依据 `delta-meta.json` 里的 `runtime_files` 与 `runtime_added_lines` 确定性分流（#326）：
 
-使用 `Bash` 取增量 diff（`previous_head_sha..current_head_sha`）：
 ```bash
-git -C <repo> diff <previous_head_sha> <current_head_sha> -- . ':(exclude)tests' ':(exclude)test'
-# 或 gh api repos/{owner}/{repo}/compare/{previous}...{current}
+git -C <repo> diff <previous_head_sha> <current_head_sha> \
+    | python scripts/compress_diff.py --filter-tests --max-len 12000 \
+        --meta-file /tmp/cc-cr-delta-meta.json > /tmp/cc-cr-delta-diff.txt
+# 若本地缺 commit，改用 gh api repos/{owner}/{repo}/compare/{previous}...{current} -H "Accept: application/vnd.github.v3.diff"
 ```
 
-把该 delta-diff（经 [Step 3.5](flow.md#step-3-5) 的 `compress_diff.py --filter-tests` 预处理）分别喂给 bug-scanner 与 logic-analyzer。它们产出的 issue 与 delta-reviewer 自身的 `new_issues` 合并（见 [Step Δ4](#step-Δ4)）。新增 hunk 为空（纯删除/revert）时返回空列表，优雅降级。
+确定性门控规则：
+- **`runtime_files` 为空**（纯文档/Markdown/测试变更或无新增文件）：**跳过 Step Δ2a**，仅由 delta-reviewer 完成核对与明显回归检查；
+- **`runtime_files` 非空且 `runtime_added_lines < 20`**（小型运行时修复或纯删除）：仅启动 **bug-scanner**，跳过重型 logic-analyzer；
+- **`runtime_files` 非空且 `runtime_added_lines >= 20`**（实质运行时改动）：并行启动 **bug-scanner** 与 **logic-analyzer**；在 **Round 3+** 时，两者聚焦 `critical` / `high` 级真实回归，不对细枝末节新开阻塞项。
 
-> delta-reviewer 仍保留"扫新问题"职责：它对比旧 issue 修复状态时本就读新代码，顺手报告明显新问题仍有价值；Δ2a 的并行 scanner 是**补充**（多视角防回归），不是替代。
+它们产出的 issue 与 delta-reviewer 自身的 `new_issues` 合并（见 [Step Δ4](#step-Δ4)）。
+
+> delta-reviewer 仍保留"扫新问题"职责：它对比旧 issue 修复状态时本就读新代码，顺手报告明显新问题仍有价值；Δ2a 的门控扫描只在实质运行时改动上提供多视角防回归补充。
 
 ### Step Δ3: 收集 delta-reviewer 结果
 
@@ -116,7 +122,7 @@ delta-reviewer 输出 JSON：
 - `resolved_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="resolved"`，`resolution="resolved"`
 - `acknowledged_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="open"`，`resolution="acknowledged"`，保留 `committer_note`
 - `unresolved_issues` → 保留原 `id` / `severity` / effective `blocking`，标记 `status="open"`，`resolution=null`
-- `new_issues` → 合并 [Step Δ2a](#step-Δ2a) 的 bug-scanner / logic-analyzer 结果（沿用 [Step 6](flow.md#step-6) 去重：相同 file+lines+reason 合并），统一生成新 `id`（如 `"issue-{max_id+1}"`），标记 `status="open"`，`first_round = current_round`，再按 severity/override 规范化 `blocking`
+- `new_issues` → 合并 [Step Δ2a](#step-Δ2a) 的扫描结果（沿用 [Step 6](flow.md#step-6) 去重：相同 file+lines+reason 合并），统一生成新 `id`（如 `"issue-{max_id+1}"`），标记 `status="open"`，`first_round = current_round`，再交由 `issue_policy.py` 按 severity、轮次阻尼（Round 3+ 新 `medium` 降 advisory）、非运行时文件分层（Round 2+ 新 `medium` 降 advisory）与显式 override 规范化 `blocking`；本轮新增 advisory 优先保留 ≤ 3 条最高价值建议
 
 全量 `new_count` 仍包含 advisory；`blocking_new_count` 只统计 effective `blocking=true` 的 new findings。`blocking_open_count` 只统计未 acknowledged/wontfix、`status="open"` 且 effective `blocking=true` 的 carried/new findings。
 

@@ -280,8 +280,8 @@ gh api repos/<owner>/<repo>/pulls/<PR>/commits --jq '.[].commit.message | split(
 | ---------- | ------ |
 | `critical` | 数据损坏、安全漏洞、崩溃/不可恢复错误、阻塞主流程 |
 | `high` | 资源泄漏、错误处理缺失、很可能触发的边界 bug |
-| `medium` | 偶发边界、逻辑健壮性、规范硬性违规 |
-| `low` | 命名/风格类规范、轻微不一致、元数据类 finding |
+| `medium` | 偶发边界、逻辑健壮性、规范硬性违规（非运行时文件仅限静默损毁数据、凭据泄露或主路径必然报错，常规防御性边角归 `low`） |
+| `low` | 命名/风格类规范、轻微不一致、元数据类 finding、非运行时文件的罕见前提防御性边角 |
 
 ---
 
@@ -310,7 +310,13 @@ gh api repos/<owner>/<repo>/pulls/<PR>/commits --jq '.[].commit.message | split(
 2. **去重**：同一文件、同一行范围、相同 reason，或描述相似度 >80% 的合并为一条，保留描述更具体的一条
 3. **排序优先级**：`build_review_body.py` 渲染时按 `severity` 降序（critical → high → medium → low），再按 reason 类别（CLAUDE.md → AGENTS.md → bug → logic / security）
 
-**确定性 blocking 策略**：每个通过验证、去重后的 finding 均由共享脚本 `issue_policy.py` 规范化 `blocking`：显式 JSON boolean 优先；否则 `severity=low`（以及锚定到 `CLAUDE.md`/`AGENTS.md` 的元数据 finding）→ `blocking=false`，其余 → `blocking=true`；缺失/非法 severity 按 `medium` 回退（blocking）。
+**确定性 blocking 与收敛阻尼策略（#183 / #326）**：每个通过验证、去重后的 finding 均由共享脚本 `issue_policy.py` 规范化 `blocking`：
+1. 显式 JSON boolean 优先（非 boolean override 被忽略）；
+2. `severity=low` 或锚定到 `CLAUDE.md`/`AGENTS.md` 的元数据 finding → `blocking=false`；
+3. **轮次阻尼与非运行时分层（#326）**：运行时代码在 **Round 3+** 新发现（`first_round >= 3`）的 `medium` 自动降为 `blocking=false`（仅 `critical`/`high` 阻塞）；非运行时文件（`*.md`/`docs/`/`tests/`/`*_test.*`/`test_*.*`/`*.spec.*`）在 **Round 2+** 新发现（`first_round >= 2`）的 `medium` 自动降为 `blocking=false`；早期未修复的 carried 阻塞项保活不变；
+4. 缺失/非法 severity 按 `medium` 回退。
+
+**advisory 降噪预算（#326）**：本轮新增 advisory 优先保留 **≤ 3 条最高价值建议**；`build_review_body.py` 也会在 Markdown 折叠区每组默认最多渲染前 **3 条**（`--max-advisories`，`0` 禁用截断），同时保持 `metadata issues[]` 与全量事实计数不变。
 
 `status` 仅表示生命周期（`open` / `resolved`）。`metadata issues[]` 保留所有 findings；`total_issues` / `new_count` 保留全量事实计数，`blocking_open_count` / `blocking_new_count` 驱动 Status、fix 与收敛，`advisory_open_count` / `advisory_new_count` 只作披露。
 

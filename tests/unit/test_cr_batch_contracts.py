@@ -1261,6 +1261,7 @@ class TestPortability:
     SCRIPT_NAMES = [
         "build_review_body.py",
         "compress_diff.py",
+        "issue_policy.py",
         "merge_strategy.py",
         "parse_metadata.py",
         "render_status_report.py",
@@ -1858,3 +1859,319 @@ class TestMergeStrategyDisambiguation:
     def test_pi_skill_constraint_pins_parent_injected_variable(self, texts):
         constraint = self._section(texts["skill"], "## 关键约束", "## 输出契约")
         assert "合并形态是父流程注入的变量" in constraint
+
+
+# ---------------------------------------------------------------------------
+# #326: CR convergence policy, runtime diff stats, advisory cap, fix discipline
+# ---------------------------------------------------------------------------
+
+
+class TestRuntimeDiffStats:
+    """Issue #326: compress_diff --meta-file reports runtime_files & runtime_added_lines."""
+
+    def test_pure_docs_and_tests_report_zero_runtime_changes(self, tmp_path):
+        diff = (
+            "diff --git a/skills/jfox-split/SKILL.md b/skills/jfox-split/SKILL.md\n"
+            "--- a/skills/jfox-split/SKILL.md\n"
+            "+++ b/skills/jfox-split/SKILL.md\n"
+            "@@ -1,2 +1,4 @@\n"
+            "+new doc line 1\n"
+            "+new doc line 2\n"
+            "diff --git a/tests/unit/test_split_skill_docs.py b/tests/unit/test_split_skill_docs.py\n"
+            "--- a/tests/unit/test_split_skill_docs.py\n"
+            "+++ b/tests/unit/test_split_skill_docs.py\n"
+            "@@ -1,1 +1,3 @@\n"
+            "+assert True\n"
+            "+assert 1 == 1\n"
+        )
+        meta_path = tmp_path / "delta-meta.json"
+        proc = _run(
+            _script("compress_diff.py"), diff, "--filter-tests", "--meta-file", str(meta_path)
+        )
+        assert proc.returncode == 0
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["runtime_files"] == []
+        assert meta["runtime_added_lines"] == 0
+
+    def test_runtime_added_lines_excludes_headers_and_survives_truncation(self, tmp_path):
+        added = "\n".join(f"+line_{i} = {i}" for i in range(25))
+        diff = (
+            "diff --git a/zima/core/scheduler.py b/zima/core/scheduler.py\n"
+            "--- a/zima/core/scheduler.py\n"
+            "+++ b/zima/core/scheduler.py\n"
+            "@@ -1,2 +1,27 @@\n"
+            f"{added}\n"
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -1,1 +1,3 @@\n"
+            "+doc line\n"
+            "+doc line 2\n"
+        )
+        meta_path = tmp_path / "delta-meta.json"
+        proc = _run(
+            _script("compress_diff.py"),
+            diff,
+            "--filter-tests",
+            "--max-len",
+            "80",
+            "--meta-file",
+            str(meta_path),
+        )
+        assert proc.returncode == 0
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["diff_truncated"] is True
+        assert meta["runtime_files"] == ["zima/core/scheduler.py"]
+        assert meta["runtime_added_lines"] == 25
+
+    def test_deletion_only_runtime_and_rename_from_doc_to_runtime(self, tmp_path):
+        diff = (
+            "diff --git a/zima/old.py b/zima/old.py\n"
+            "--- a/zima/old.py\n"
+            "+++ b/zima/old.py\n"
+            "@@ -1,3 +1,1 @@\n"
+            "-removed_1()\n"
+            "-removed_2()\n"
+            "diff --git a/docs/draft.md b/zima/promoted.py\n"
+            "--- a/docs/draft.md\n"
+            "+++ b/zima/promoted.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            "+def run(): pass\n"
+        )
+        meta_path = tmp_path / "delta-meta.json"
+        proc = _run(_script("compress_diff.py"), diff, "--meta-file", str(meta_path))
+        assert proc.returncode == 0
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["runtime_files"] == ["zima/old.py", "zima/promoted.py"]
+        assert meta["runtime_added_lines"] == 1
+
+
+class TestConvergencePolicyAndAdvisoryCap:
+    """Issue #326: Round decay, non-runtime stratification, advisory display cap, and doc gates."""
+
+    def _meta(self, out: str) -> dict:
+        start = out.index("<!-- pi-cr-meta")
+        end = out.index("-->", start)
+        return json.loads(out[start + len("<!-- pi-cr-meta") : end].strip())
+
+    def test_round2_non_runtime_new_medium_auto_demotes_to_advisory(self):
+        payload = {
+            **ROUND2_INPUT,
+            "round": 2,
+            "issues": [],
+            "unresolved_issues": [],
+            "new_issues": [
+                {
+                    "id": "issue-10",
+                    "description": "Edge case in markdown bash snippet",
+                    "reason": "logic",
+                    "file": "skills-recommend/pi/jfox-split/SKILL.md",
+                    "lines": "256-260",
+                    "severity": "medium",
+                },
+                {
+                    "id": "issue-11",
+                    "description": "Assertion token overlap in doc test",
+                    "reason": "logic",
+                    "file": "tests/unit/test_split_skill_docs.py",
+                    "lines": "254-257",
+                    "severity": "medium",
+                },
+            ],
+        }
+        out = _run_json(_script("build_review_body.py"), payload)
+        meta = self._meta(out)
+        part_b = out.split("-->", 1)[1]
+
+        assert meta["blocking_open_count"] == 0
+        assert meta["blocking_new_count"] == 0
+        assert meta["advisory_open_count"] == 2
+        assert meta["advisory_new_count"] == 2
+        assert all(item["blocking"] is False for item in meta["issues"])
+        assert "No blocking issues remain" in part_b
+
+    def test_round2_non_runtime_new_high_remains_blocking(self):
+        payload = {
+            **ROUND2_INPUT,
+            "round": 2,
+            "issues": [],
+            "unresolved_issues": [],
+            "new_issues": [
+                {
+                    "id": "issue-15",
+                    "description": "Secret gate reads working tree instead of staged blob",
+                    "reason": "security",
+                    "file": "skills-recommend/pi/jfox-split/SKILL.md",
+                    "lines": "272-278",
+                    "severity": "high",
+                }
+            ],
+        }
+        out = _run_json(_script("build_review_body.py"), payload)
+        meta = self._meta(out)
+        assert meta["blocking_open_count"] == 1
+        assert meta["blocking_new_count"] == 1
+        assert meta["issues"][0]["blocking"] is True
+
+    def test_round3_runtime_new_medium_demotes_while_carried_and_high_block(self):
+        payload = {
+            **ROUND2_INPUT,
+            "round": 3,
+            "issues": [
+                {
+                    "id": "issue-1",
+                    "description": "Unfixed round-1 medium bug",
+                    "reason": "bug",
+                    "file": "zima/cli.py",
+                    "lines": "10-12",
+                    "status": "open",
+                    "first_round": 1,
+                    "severity": "medium",
+                },
+                {
+                    "id": "issue-2",
+                    "description": "Round-3 runtime medium edge case",
+                    "reason": "logic",
+                    "file": "zima/cli.py",
+                    "lines": "20-25",
+                    "status": "open",
+                    "first_round": 3,
+                    "severity": "medium",
+                },
+                {
+                    "id": "issue-3",
+                    "description": "Round-3 runtime high regression",
+                    "reason": "bug",
+                    "file": "zima/cli.py",
+                    "lines": "30-35",
+                    "status": "open",
+                    "first_round": 3,
+                    "severity": "high",
+                },
+            ],
+        }
+        out = _run_json(_script("build_review_body.py"), payload)
+        meta = self._meta(out)
+        by_id = {it["id"]: it for it in meta["issues"]}
+
+        assert by_id["issue-1"]["blocking"] is True
+        assert by_id["issue-2"]["blocking"] is False
+        assert by_id["issue-3"]["blocking"] is True
+        assert meta["blocking_open_count"] == 2
+        assert meta["blocking_new_count"] == 1
+        assert meta["advisory_open_count"] == 1
+        assert meta["advisory_new_count"] == 1
+
+    def test_advisory_display_cap_defaults_to_3_and_preserves_full_metadata(self):
+        advisories = [
+            {
+                "id": f"adv-{i}",
+                "description": f"Low advisory finding {i}",
+                "reason": "logic",
+                "file": f"src/f{i}.py",
+                "lines": "1-2",
+                "status": "open",
+                "first_round": 1,
+                "severity": "low",
+            }
+            for i in range(1, 6)
+        ]
+        payload = {**ROUND1_INPUT, "issues": advisories}
+        out = _run_json(_script("build_review_body.py"), payload)
+        meta = self._meta(out)
+        part_b = out.split("-->", 1)[1]
+
+        assert meta["total_issues"] == 5
+        assert meta["advisory_open_count"] == 5
+        assert len(meta["issues"]) == 5
+        assert "<summary>Advisory / non-blocking findings (5)</summary>" in part_b
+        assert "Low advisory finding 3" in part_b
+        assert "Low advisory finding 4" not in part_b
+        assert "2 more advisory finding(s) omitted from display (preserved in metadata)" in part_b
+
+        # --max-advisories 0 disables capping
+        unlimited = _run_json(_script("build_review_body.py"), payload, "--max-advisories", "0")
+        assert "Low advisory finding 5" in unlimited.split("-->", 1)[1]
+        assert "omitted from display" not in unlimited
+
+        # negative --max-advisories fails closed with exit 2
+        bad = _run(_script("build_review_body.py"), json.dumps(payload), "--max-advisories", "-1")
+        assert bad.returncode == 2
+        assert "invalid max advisories" in bad.stderr
+
+    def test_roundn_advisory_cap_applies_per_subsection_and_prioritizes_higher_severity(self):
+        carried = [
+            {
+                "id": f"c-{i}",
+                "description": f"Carried low {i}",
+                "reason": "logic",
+                "file": "src/a.py",
+                "lines": f"{i}-{i+1}",
+                "status": "open",
+                "first_round": 1,
+                "severity": "low",
+            }
+            for i in range(1, 5)
+        ]
+        new_items = [
+            {
+                "id": f"n-{i}",
+                "description": f"New low {i}",
+                "reason": "logic",
+                "file": "src/b.py",
+                "lines": f"{i}-{i+1}",
+                "status": "open",
+                "first_round": 3,
+                "severity": "low",
+            }
+            for i in range(1, 5)
+        ] + [
+            {
+                "id": "n-med",
+                "description": "Demoted round-3 medium",
+                "reason": "logic",
+                "file": "src/b.py",
+                "lines": "50-55",
+                "status": "open",
+                "first_round": 3,
+                "severity": "medium",
+            }
+        ]
+        payload = {
+            **ROUND2_INPUT,
+            "round": 3,
+            "issues": carried + new_items,
+        }
+        out = _run_json(_script("build_review_body.py"), payload)
+        meta = self._meta(out)
+        part_b = out.split("-->", 1)[1]
+
+        assert meta["advisory_open_count"] == 9
+        assert meta["advisory_new_count"] == 5
+        assert "<summary>Advisory / non-blocking findings (9)</summary>" in part_b
+        assert "#### Carried from previous rounds (4)" in part_b
+        assert "#### New this round (5)" in part_b
+        assert "Demoted round-3 medium" in part_b
+        assert "1 more advisory finding(s) omitted from display" in part_b
+        assert "2 more advisory finding(s) omitted from display" in part_b
+
+    def test_convergence_and_fix_discipline_documented_across_skills(self):
+        flow = (SKILL_DIR / "references" / "flow.md").read_text(encoding="utf-8")
+        delta = (SKILL_DIR / "references" / "delta-review.md").read_text(encoding="utf-8")
+        monitor = (_REPO_ROOT / "pi" / "zima-pr-monitor" / "SKILL.md").read_text(encoding="utf-8")
+        pi_driven = (_REPO_ROOT / "pi" / "github-issue-driven" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        agy_driven = (
+            _REPO_ROOT / "antigravity" / "skills" / "github-issue-driven" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+        assert "Round 3+" in flow and "Round 2+" in flow and "max-advisories" in flow
+        assert "runtime_files" in delta and "runtime_added_lines" in delta and "< 20" in delta
+        assert (
+            "修复纪律" in monitor
+            and "禁止顺手批量修改 `advisory`" in monitor
+            and "wontfix" in monitor
+        )
+        assert "不顺手批量修改 `advisory`" in pi_driven
+        assert "不顺手批量修改 `advisory`" in agy_driven

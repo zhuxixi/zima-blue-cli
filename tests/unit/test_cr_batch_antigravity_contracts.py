@@ -172,6 +172,12 @@ class TestAntigravityCrSkillDocs:
         assert "pi-cr-meta" not in examples
         assert "pi-coding-agent" not in examples
 
+    def test_agy_docs_carry_convergence_policy_and_delta_gate(self):
+        flow = (SKILL_ROOT / "references" / "flow.md").read_text(encoding="utf-8")
+        delta = (SKILL_ROOT / "references" / "delta-review.md").read_text(encoding="utf-8")
+        assert "Round 3+" in flow and "Round 2+" in flow
+        assert "runtime_files" in delta and "runtime_added_lines" in delta and "< 20" in delta
+
 
 class TestRunCrScriptUnit:
     def test_resolve_scripts_dir_default_matches_shared_dir(self):
@@ -376,6 +382,45 @@ class TestRunCrScriptBlackBox:
         bad_script = _run_dispatch("../evil.py")
         assert bad_script.returncode == 2
         assert "run_cr_script:" in bad_script.stderr
+
+    def test_agy_dispatch_enforces_round_decay_and_max_advisories_passthrough(self):
+        payload = {
+            "round": 2,
+            "pr_number": 326,
+            "head_sha": HEAD_SHA_B,
+            "previous_head_sha": HEAD_SHA_A,
+            "repo_owner": "zhuxixi",
+            "repo_name": "zima-blue-cli",
+            "timestamp": "2026-12-25T16:00:00Z",
+            "issues": [
+                {
+                    "id": f"doc-{i}",
+                    "description": f"Doc medium {i}",
+                    "reason": "logic",
+                    "file": "docs/guide.md",
+                    "lines": f"{i}-{i+1}",
+                    "status": "open",
+                    "first_round": 2,
+                    "severity": "medium",
+                }
+                for i in range(1, 5)
+            ],
+        }
+        proc = _run_dispatch("build_review_body.py", stdin=json.dumps(payload))
+        assert proc.returncode == 0, proc.stderr
+        assert "<!-- agy-cr-meta\n" in proc.stdout
+        assert "Generated with Antigravity" in proc.stdout
+        meta = json.loads(proc.stdout.split("<!-- agy-cr-meta\n", 1)[1].split("\n-->", 1)[0])
+        assert meta["blocking_open_count"] == 0
+        assert meta["advisory_open_count"] == 4
+        assert "1 more advisory finding(s) omitted from display" in proc.stdout
+
+        unlimited = _run_dispatch(
+            "build_review_body.py", "--max-advisories", "0", stdin=json.dumps(payload)
+        )
+        assert unlimited.returncode == 0, unlimited.stderr
+        assert "Doc medium 4" in unlimited.stdout
+        assert "omitted from display" not in unlimited.stdout
 
 
 class TestAgyWebhookExamples:
