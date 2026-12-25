@@ -441,6 +441,23 @@ zima events show [OPTIONS] EVENT_ID
 | `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
 | `include_raw` | `--raw` | BOOL | no | `false` | — | no | yes |
 
+## `zima events thread`
+
+Project chronological read-only context for a thread_key (Markdown or JSON)
+
+**Usage**:
+
+```text
+zima events thread [OPTIONS] THREAD_KEY
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `thread_key` | `THREAD_KEY` | TEXT | yes | — | — | no | no |
+| `output_format` | `--format, -f` | TEXT | no | `md` | — | no | no |
+| `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
+| `max_bytes` | `--max-bytes` | INTEGER | no | `32768` | — | no | no |
+
 ## `zima pjob`
 
 PJob management - execute Agent tasks

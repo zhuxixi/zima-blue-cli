@@ -15,6 +15,14 @@ from zima.events.ledger import (
     EventLedger,
     get_events_db_path,
 )
+from zima.projection.projector import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_EVENTS,
+    MAX_EVENTS_LIMIT,
+    MAX_MAX_BYTES,
+    MIN_MAX_BYTES,
+    ThreadProjector,
+)
 
 app = typer.Typer(
     name="events",
@@ -130,3 +138,58 @@ def show_cmd(
     if include_raw:
         console.print("  Raw Payload:")
         typer.echo(json.dumps(ev.raw_payload, indent=2, ensure_ascii=False))
+
+
+@app.command("thread")
+def thread_cmd(
+    thread_key: str = typer.Argument(
+        ..., help="Thread key to project chronologically (e.g. github:pr:owner/repo#42)"
+    ),
+    output_format: str = typer.Option(
+        "md",
+        "--format",
+        "-f",
+        help="Projection output format: md or json",
+    ),
+    limit: int = typer.Option(
+        DEFAULT_MAX_EVENTS,
+        "--limit",
+        "-n",
+        help=f"Maximum number of recent thread events to include (1..{MAX_EVENTS_LIMIT})",
+    ),
+    max_bytes: int = typer.Option(
+        DEFAULT_MAX_BYTES,
+        "--max-bytes",
+        help=f"Maximum UTF-8 byte budget for Markdown projection ({MIN_MAX_BYTES}..{MAX_MAX_BYTES})",
+    ),
+) -> None:
+    """Project chronological read-only context for a single thread_key."""
+    fmt = output_format.strip().lower()
+    if fmt not in {"md", "json"}:
+        console.print(f"[red]✗[/red] Invalid --format '{output_format}': expected 'md' or 'json'")
+        raise typer.Exit(1)
+    if not (1 <= limit <= MAX_EVENTS_LIMIT):
+        console.print(f"[red]✗[/red] Invalid --limit '{limit}': expected 1..{MAX_EVENTS_LIMIT}")
+        raise typer.Exit(1)
+    if not (MIN_MAX_BYTES <= max_bytes <= MAX_MAX_BYTES):
+        console.print(
+            f"[red]✗[/red] Invalid --max-bytes '{max_bytes}': "
+            f"expected {MIN_MAX_BYTES}..{MAX_MAX_BYTES}"
+        )
+        raise typer.Exit(1)
+
+    projector = ThreadProjector(db_path=get_events_db_path())
+    try:
+        projection = projector.project_thread(
+            thread_key,
+            max_events=limit,
+            max_bytes=max_bytes,
+        )
+    except ValueError as exc:
+        console.print(f"[red]✗[/red] {exc}")
+        raise typer.Exit(1)
+
+    if fmt == "json":
+        typer.echo(projection.json_text, nl=False)
+    else:
+        typer.echo(projection.markdown, nl=False)

@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,6 +23,9 @@ from zima.events.ledger import EventLedger, get_events_db_path
 from zima.execution.actions_runner import (
     ActionsRunner,
     SkipAction,
+    normalize_pr_number,
+    pr_number_ok,
+    repo_ok,
 )
 from zima.execution.failure_guard import (
     FailureGuard,
@@ -42,6 +46,7 @@ from zima.execution.target_resolver import (
 from zima.execution.usage_collector import collect_usage
 from zima.models.config_bundle import ConfigBundle
 from zima.models.pjob import Overrides, PJobConfig
+from zima.projection.projector import ThreadProjector
 from zima.review.parser import ReviewParser
 from zima.utils import generate_timestamp, get_zima_home
 
@@ -111,6 +116,8 @@ class ExecutionResult:
     target_key: Optional[str] = None
     target_revision: Optional[str] = None
     usage: Optional[dict] = None
+    thread_context_file: Optional[Path] = None
+    thread_context_json_file: Optional[Path] = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -131,6 +138,16 @@ class ExecutionResult:
             "pid": self.pid,
             "action_errors": self.action_errors,
             **({"scan_pr_result": self.scan_pr_result} if self.scan_pr_result is not None else {}),
+            **(
+                {"thread_context_file": str(self.thread_context_file)}
+                if self.thread_context_file is not None
+                else {}
+            ),
+            **(
+                {"thread_context_json_file": str(self.thread_context_json_file)}
+                if self.thread_context_json_file is not None
+                else {}
+            ),
             "usage": self.usage,
         }
 
@@ -465,6 +482,16 @@ class PJobExecutor:
                 result.finished_at = generate_timestamp()
                 return result
 
+            # 5b. Materialize read-only Thread projection context artifacts (#320)
+            # before workflow rendering (works in both live runs and dry_run=True).
+            self._inject_thread_context(
+                bundle=bundle,
+                target=target,
+                temp_dir=temp_dir,
+                env_vars=env_vars,
+                result=result,
+            )
+
             # 6. Render workflow template (after preExec so dynamic vars are available)
             prompt_file = self._render_workflow(bundle, temp_dir)
             result.prompt_file = prompt_file
@@ -620,6 +647,8 @@ class PJobExecutor:
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 result.temp_dir = None
                 result.prompt_file = None
+                result.thread_context_file = None
+                result.thread_context_json_file = None
 
             self._current_process = None
 
@@ -804,6 +833,96 @@ class PJobExecutor:
             bundle.apply_overrides(overrides)
 
         return bundle
+
+    def _resolve_thread_key(
+        self,
+        *,
+        bundle: ConfigBundle,
+        target: Optional[ExecutionTarget],
+    ) -> str:
+        """Resolve canonical thread_key for read-only context projection (#320)."""
+        variables = bundle.get_variable_values()
+        explicit_thread = str(variables.get("thread_key") or "").strip()
+        if explicit_thread:
+            return explicit_thread
+
+        if target is not None and target.kind == "pr" and target.repo and target.pr_number:
+            return f"github:pr:{target.repo.lower()}#{target.pr_number}"
+
+        repo_val = str(variables.get("repo") or "").strip()
+        pr_raw = variables.get("pr_number")
+        if pr_raw is None or not str(pr_raw).strip():
+            pr_raw = variables.get("pr")
+        pr_val = normalize_pr_number(str(pr_raw or ""))
+        if repo_val and repo_ok(repo_val) and pr_val and pr_number_ok(pr_val):
+            return f"github:pr:{repo_val.lower()}#{pr_val}"
+
+        explicit_target = str(variables.get("target_key") or "").strip()
+        if explicit_target:
+            return explicit_target
+
+        if target is not None and target.kind == "generic" and target.target_key:
+            return target.target_key
+        return ""
+
+    def _inject_thread_context(
+        self,
+        *,
+        bundle: ConfigBundle,
+        target: Optional[ExecutionTarget],
+        temp_dir: Path,
+        env_vars: dict[str, str],
+        result: ExecutionResult,
+    ) -> None:
+        """Write read-only thread-context.{md,json} and inject template variables (#320)."""
+        thread_key = self._resolve_thread_key(bundle=bundle, target=target)
+        if not thread_key:
+            return
+
+        variables = bundle.get_variable_values()
+        hint_trigger = (
+            str(variables.get("trigger_event_id") or variables.get("event_id") or "").strip()
+            or None
+        )
+        try:
+            projection = ThreadProjector(db_path=get_events_db_path()).project_thread(
+                thread_key,
+                trigger_event_id=hint_trigger,
+            )
+            md_path, json_path = projection.write_to_dir(temp_dir)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            print(f"Warning: thread context projection skipped: {exc}")
+            return
+
+        result.thread_context_file = md_path
+        result.thread_context_json_file = json_path
+
+        injected: dict[str, str] = {
+            "thread_context_file": str(md_path),
+            "thread_context_json_file": str(json_path),
+        }
+        if not str(variables.get("thread_key") or "").strip():
+            injected["thread_key"] = thread_key
+        if not str(variables.get("trigger_event_id") or "").strip():
+            injected["trigger_event_id"] = projection.latest_event_id or (hint_trigger or "")
+        bundle.inject_dynamic_vars(injected)
+
+        explicit_env_keys = set(bundle.overrides.env_vars.keys())
+        if bundle.env:
+            explicit_env_keys.update(bundle.env.variables.keys())
+        trigger_id = projection.latest_event_id or (hint_trigger or "")
+        for env_key, env_val in (
+            ("ZIMA_THREAD_KEY", thread_key),
+            ("ZIMA_THREAD_CONTEXT_FILE", str(md_path)),
+            ("ZIMA_THREAD_CONTEXT_JSON_FILE", str(json_path)),
+        ):
+            if env_key not in explicit_env_keys:
+                env_vars[env_key] = env_val
+        if "ZIMA_TRIGGER_EVENT_ID" not in explicit_env_keys:
+            if trigger_id:
+                env_vars["ZIMA_TRIGGER_EVENT_ID"] = trigger_id
+            else:
+                env_vars.pop("ZIMA_TRIGGER_EVENT_ID", None)
 
     def _create_temp_dir(self, pjob_code: str, execution_id: str) -> Path:
         """Create temporary directory for execution under ZIMA_HOME."""
