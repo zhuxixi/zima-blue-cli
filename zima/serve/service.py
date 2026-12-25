@@ -221,16 +221,23 @@ def resolve_zima_command(
     which_fn: Callable[[str], Optional[str]] = shutil.which,
     python_executable: str = sys.executable,
 ) -> list[str]:
-    """Resolve an absolute-path command prefix to invoke ``zima`` from an OS service."""
+    """Resolve an absolute-path command prefix to invoke ``zima`` from an OS service.
+
+    Preserves explicit POSIX paths verbatim (even when rendering cross-platform
+    templates on a Windows host) instead of normalizing separators through the
+    host ``pathlib.Path``.
+    """
     if zima_bin is not None:
         cleaned = zima_bin.strip()
         if not cleaned:
             raise ValueError("--zima-bin cannot be empty")
-        return [str(Path(cleaned).expanduser())]
+        if cleaned.startswith("~"):
+            return [os.path.expanduser(cleaned)]
+        return [cleaned]
     found = which_fn("zima")
     if found:
-        return [str(Path(found))]
-    return [str(Path(python_executable)), "-m", "zima"]
+        return [found]
+    return [python_executable, "-m", "zima"]
 
 
 def parse_env_file_content(text: str) -> dict[str, str]:

@@ -21,6 +21,7 @@ from zima.serve.service import (
     DEFAULT_LINUX_SERVICE_NAME,
     DEFAULT_MACOS_LABEL,
     ServiceSpec,
+    _systemd_escape_arg,
     check_env_file_permissions,
     detect_platform,
     ensure_env_file,
@@ -118,6 +119,7 @@ class TestPlatformAndNameValidation:
         assert ok is False
 
     def test_resolve_zima_command_falls_back_to_python_module(self):
+        assert resolve_zima_command("/usr/local/bin/zima") == ["/usr/local/bin/zima"]
         assert resolve_zima_command(
             None, which_fn=lambda _: "/opt/bin/zima", python_executable="/usr/bin/python3"
         ) == ["/opt/bin/zima"]
@@ -139,7 +141,7 @@ class TestRenderSnapshots:
         assert parser["Service"]["Restart"] == "on-failure"
         assert parser["Service"]["RestartSec"] == "5"
         assert parser["Service"]["TimeoutStopSec"] == "35"
-        assert parser["Service"]["EnvironmentFile"] == str(spec.env_file)
+        assert parser["Service"]["EnvironmentFile"] == _systemd_escape_arg(str(spec.env_file))
         assert parser["Install"]["WantedBy"] == "default.target"
 
         exec_start = parser["Service"]["ExecStart"]
