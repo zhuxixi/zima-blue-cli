@@ -143,6 +143,16 @@ commands:
     description: "Show gateway status via /health"
   "zima serve stop":
     description: "Stop the background gateway gracefully"
+  "zima service":
+    description: "Thin host OS autostart wrappers (Linux systemd --user and macOS launchd)"
+  "zima service install":
+    description: "Install and register the host OS autostart service"
+  "zima service render":
+    description: "Render a Linux systemd unit or macOS launchd plist to stdout"
+  "zima service status":
+    description: "Inspect host OS service status, serve.env permissions, and /health"
+  "zima service uninstall":
+    description: "Stop, unregister, and remove the managed host OS service"
   "zima variable":
     description: "Variable management commands"
   "zima variable create":

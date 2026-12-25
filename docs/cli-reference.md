@@ -1034,6 +1034,7 @@ zima serve [OPTIONS] COMMAND [ARGS]...
 | `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
 | `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
 | `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
+| `env_file` | `--env-file` | PATH | no | — | — | no | no |
 
 ## `zima serve logs`
 
@@ -1100,6 +1101,101 @@ zima serve stop [OPTIONS]
 |---|---|---|---|---|---|---|---|
 | `port` | `--port` | INTEGER | no | — | — | no | no |
 | `timeout` | `--timeout` | FLOAT | no | `10.0` | — | no | no |
+
+## `zima service`
+
+Thin host OS autostart wrappers (Linux systemd --user and macOS launchd)
+
+**Usage**:
+
+```text
+zima service COMMAND [ARGS]...
+```
+
+## `zima service install`
+
+Install and register the host OS autostart service
+
+**Usage**:
+
+```text
+zima service install [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
+| `name` | `--name` | TEXT | no | — | — | no | no |
+| `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
+| `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
+| `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
+| `port` | `--port` | INTEGER | no | `8765` | — | no | no |
+| `host` | `--host` | TEXT | no | `127.0.0.1` | — | no | no |
+| `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
+| `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
+| `env_file` | `--env-file` | PATH | no | — | — | no | no |
+| `zima_bin` | `--zima-bin` | TEXT | no | — | — | no | no |
+| `force` | `--force` | BOOL | no | `false` | — | no | yes |
+| `start` | `--start / --no-start` | BOOL | no | `true` | — | no | yes |
+
+## `zima service render`
+
+Render a Linux systemd unit or macOS launchd plist to stdout
+
+**Usage**:
+
+```text
+zima service render [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
+| `name` | `--name` | TEXT | no | — | — | no | no |
+| `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
+| `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
+| `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
+| `port` | `--port` | INTEGER | no | `8765` | — | no | no |
+| `host` | `--host` | TEXT | no | `127.0.0.1` | — | no | no |
+| `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
+| `allow_no_secret` | `--allow-no-secret` | BOOL | no | `false` | — | no | yes |
+| `env_file` | `--env-file` | PATH | no | — | — | no | no |
+| `zima_bin` | `--zima-bin` | TEXT | no | — | — | no | no |
+
+## `zima service status`
+
+Inspect host OS service status, serve.env permissions, and /health
+
+**Usage**:
+
+```text
+zima service status [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
+| `name` | `--name` | TEXT | no | — | — | no | no |
+| `port` | `--port` | INTEGER | no | — | — | no | no |
+| `env_file` | `--env-file` | PATH | no | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima service uninstall`
+
+Stop, unregister, and remove the managed host OS service
+
+**Usage**:
+
+```text
+zima service uninstall [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
+| `name` | `--name` | TEXT | no | — | — | no | no |
 
 ## `zima variable`
 
