@@ -397,6 +397,50 @@ zima env validate CODE
 |---|---|---|---|---|---|---|---|
 | `code` | `CODE` | TEXT | yes | — | — | no | no |
 
+## `zima events`
+
+Inspect normalized inbound events stored in the local event ledger
+
+**Usage**:
+
+```text
+zima events COMMAND [ARGS]...
+```
+
+## `zima events list`
+
+List recent normalized events from the local event ledger
+
+**Usage**:
+
+```text
+zima events list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `source` | `--source` | TEXT | no | — | — | no | no |
+| `thread` | `--thread` | TEXT | no | — | — | no | no |
+| `event_type` | `--type` | TEXT | no | — | — | no | no |
+| `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima events show`
+
+Show full details and payload for a single recorded event
+
+**Usage**:
+
+```text
+zima events show [OPTIONS] EVENT_ID
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `event_id` | `EVENT_ID` | TEXT | yes | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+| `include_raw` | `--raw` | BOOL | no | `false` | — | no | yes |
+
 ## `zima pjob`
 
 PJob management - execute Agent tasks

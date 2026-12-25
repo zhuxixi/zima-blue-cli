@@ -12,6 +12,7 @@ from zima import get_version
 from zima.commands import agent as agent_cmd
 from zima.commands import daemon as daemon_cmd
 from zima.commands import env as env_cmd
+from zima.commands import events as events_cmd
 from zima.commands import pjob as pjob_cmd
 from zima.commands import pmg as pmg_cmd
 from zima.commands import schedule as schedule_cmd
@@ -40,6 +41,7 @@ app.add_typer(agent_cmd.app, name="agent")
 app.add_typer(workflow_cmd.app, name="workflow")
 app.add_typer(variable_cmd.app, name="variable")
 app.add_typer(env_cmd.app, name="env")
+app.add_typer(events_cmd.app, name="events")
 app.add_typer(pmg_cmd.app, name="pmg")
 app.add_typer(pjob_cmd.app, name="pjob")
 app.add_typer(schedule_cmd.app, name="schedule")
