@@ -354,19 +354,58 @@ def compile_legacy_pjob_routes(routes: Iterable[Any]) -> list[RouteConfig]:
     return compiled
 
 
+@dataclass(frozen=True)
+class RouteLoadError:
+    """Structured load failure for a single broken Route YAML file."""
+
+    code: str
+    error: str
+
+
+def _load_single_route(manager: ConfigManager, code: str) -> RouteConfig:
+    """Load and parse one declarative ``RouteConfig`` from YAML, failing loudly on bad structure."""
+    data = manager.load_config("route", code)
+    if not isinstance(data, dict):
+        raise ValueError(f"Route YAML must be a mapping (got {type(data).__name__})")
+    if not data:
+        raise ValueError("Route YAML is empty")
+    return RouteConfig.from_dict(data)
+
+
+def load_routes_with_errors(
+    config_manager: Optional[ConfigManager] = None,
+    *,
+    codes: Optional[Sequence[str]] = None,
+) -> tuple[list[RouteConfig], list[RouteLoadError]]:
+    """Load declarative ``RouteConfig`` YAML entities, collecting per-route load errors.
+
+    Uses ``list_config_codes("route")`` rather than ``list_configs("route")`` so that
+    unparseable or structurally invalid YAML files are reported instead of silently dropped.
+    """
+    manager = config_manager if config_manager is not None else ConfigManager()
+    target_codes = list(codes) if codes is not None else manager.list_config_codes("route")
+    loaded: list[RouteConfig] = []
+    errors: list[RouteLoadError] = []
+    for code in target_codes:
+        try:
+            loaded.append(_load_single_route(manager, code))
+        except Exception as exc:  # noqa: BLE001 - report corrupt YAML / schema errors per file
+            errors.append(RouteLoadError(code=code, error=str(exc)))
+    return loaded, errors
+
+
 def load_routes_from_config(
     config_manager: Optional[ConfigManager] = None,
     *,
     codes: Optional[Sequence[str]] = None,
 ) -> list[RouteConfig]:
-    """Load declarative ``RouteConfig`` YAML entities from ``ZIMA_HOME/configs/routes``."""
-    manager = config_manager if config_manager is not None else ConfigManager()
-    if codes is not None:
-        loaded: list[RouteConfig] = []
-        for code in codes:
-            data = manager.load_config("route", code)
-            loaded.append(RouteConfig.from_dict(data))
-        return loaded
+    """Load declarative ``RouteConfig`` YAML entities from ``ZIMA_HOME/configs/routes``.
 
-    raw_configs = manager.list_configs("route")
-    return [RouteConfig.from_dict(data) for data in raw_configs]
+    Raises:
+        ValueError: if any requested (or discovered) route YAML fails to parse or deserialize.
+    """
+    loaded, errors = load_routes_with_errors(config_manager, codes=codes)
+    if errors:
+        detail = "; ".join(f"'{err.code}': {err.error}" for err in errors)
+        raise ValueError(f"Failed to load route config(s): {detail}")
+    return loaded

@@ -176,6 +176,103 @@ class TestRouteCliCommands:
             == 1
         )
 
+    def test_route_cli_handles_corrupt_and_malformed_yaml_gracefully(self, isolated_zima_home):
+        manager = ConfigManager()
+        routes_dir = manager.config_dir / "routes"
+        routes_dir.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: Only corrupt / unparseable YAML exists -> validate MUST fail (not "No routes configured")
+        bad_syntax = routes_dir / "broken-syntax.yaml"
+        bad_syntax.write_text("apiVersion: zima.io/v1\nspec: [unclosed\n", encoding="utf-8")
+
+        runner = CliRunner()
+        res_val_only_bad = runner.invoke(app, ["route", "validate"])
+        assert res_val_only_bad.exit_code == 1
+        assert "broken-syntax" in res_val_only_bad.output
+        assert "No routes configured" not in res_val_only_bad.output
+
+        res_list_only_bad = runner.invoke(app, ["route", "list"])
+        assert res_list_only_bad.exit_code == 0
+        assert "broken-syntax" in res_list_only_bad.output
+        assert "No valid routes loaded" in res_list_only_bad.output
+
+        # Case 2: Add a structurally malformed YAML (`match: github` string -> TypeError in from_dict)
+        # AND a valid route alongside both broken files.
+        bad_struct = routes_dir / "broken-struct.yaml"
+        bad_struct.write_text(
+            "apiVersion: zima.io/v1\nkind: Route\nmetadata:\n  code: broken-struct\n"
+            "  name: Broken Struct\nspec:\n  match: github\n",
+            encoding="utf-8",
+        )
+        valid_route = RouteConfig.create(
+            code="good-route",
+            name="Good Route",
+            pjob="zima-cr",
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(allowed_actors=["elling"]),
+        )
+        manager.save_config("route", "good-route", valid_route.to_dict())
+
+        # `list` warns and skips broken files while still showing the valid route (no traceback)
+        res_list = runner.invoke(app, ["route", "list"])
+        assert res_list.exit_code == 0, res_list.output
+        assert "good-route" in res_list.output
+        assert "broken-syntax" in res_list.output
+        assert "broken-struct" in res_list.output
+
+        res_list_json = runner.invoke(app, ["route", "list", "--json"])
+        assert res_list_json.exit_code == 0, res_list_json.output
+        parsed_list = json.loads(res_list_json.stdout)
+        assert [r["metadata"]["code"] for r in parsed_list] == ["good-route"]
+
+        # `show` reports friendly error with exit code 1 (no traceback)
+        for bad_code in ("broken-syntax", "broken-struct"):
+            res_show = runner.invoke(app, ["route", "show", bad_code])
+            assert res_show.exit_code == 1
+            assert res_show.exception is None or isinstance(res_show.exception, SystemExit)
+            assert f"Failed to load route '{bad_code}'" in res_show.output
+
+        # `validate` (single & all) reports friendly failure with exit code 1 (no traceback)
+        for bad_code in ("broken-syntax", "broken-struct"):
+            res_val_one = runner.invoke(app, ["route", "validate", bad_code])
+            assert res_val_one.exit_code == 1
+            assert res_val_one.exception is None or isinstance(res_val_one.exception, SystemExit)
+            assert bad_code in res_val_one.output
+
+        res_val_all = runner.invoke(app, ["route", "validate"])
+        assert res_val_all.exit_code == 1
+        assert "broken-syntax" in res_val_all.output
+        assert "broken-struct" in res_val_all.output
+        assert "good-route" in res_val_all.output
+
+        # `test` (all routes) warns/skips broken files and evaluates the valid route cleanly
+        ledger = EventLedger()
+        ledger.record(
+            EventEnvelope.create(
+                event_id="evt_mixed",
+                source="github",
+                event_type="pull_request.labeled",
+                thread_key="github:pr:zhuxixi/zima-blue-cli#22",
+                actor="elling",
+                idempotency_key=f"github:pr_labeled:zhuxixi/zima-blue-cli#22@{_SHA}",
+                occurred_at=now_utc_iso(),
+                payload={"repo": "zhuxixi/zima-blue-cli", "pr_number": 22},
+            )
+        )
+        res_test_all = runner.invoke(app, ["route", "test", "evt_mixed", "--json"])
+        assert res_test_all.exit_code == 0, res_test_all.output
+        data_mixed = json.loads(res_test_all.stdout)
+        assert data_mixed["outcome"] == "matched"
+        assert data_mixed["matched"][0]["route_code"] == "good-route"
+
+        # `test --route broken-struct` explicitly requested -> friendly error with exit code 1
+        res_test_bad = runner.invoke(
+            app, ["route", "test", "evt_mixed", "--route", "broken-struct"]
+        )
+        assert res_test_bad.exit_code == 1
+        assert res_test_bad.exception is None or isinstance(res_test_bad.exception, SystemExit)
+        assert "Failed to load route 'broken-struct'" in res_test_bad.output
+
 
 class TestWebhookWithRouteEngineAndAudit:
     def test_webhook_enforces_actor_allowlist_and_records_audit(

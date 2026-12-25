@@ -12,9 +12,11 @@ from zima.router.engine import (
     MatchedRoute,
     RouteEngine,
     RouteEvaluation,
+    RouteLoadError,
     SkippedRoute,
     compile_legacy_pjob_routes,
     load_routes_from_config,
+    load_routes_with_errors,
     render_route_variables,
 )
 
@@ -27,9 +29,11 @@ __all__ = [
     "RouteAuditStore",
     "RouteEngine",
     "RouteEvaluation",
+    "RouteLoadError",
     "SkippedRoute",
     "VALID_AUDIT_DECISIONS",
     "compile_legacy_pjob_routes",
     "load_routes_from_config",
+    "load_routes_with_errors",
     "render_route_variables",
 ]

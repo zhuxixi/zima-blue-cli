@@ -296,3 +296,34 @@ class TestRouteAuditStore:
         assert rows[0].actor == "bob"
         assert rows[0].route_code == "locked"
         assert rows[0].target_pjob == "cr"
+
+
+class TestRouteLoadingErrors:
+    def test_load_routes_with_errors_reports_unparseable_and_malformed_files(
+        self, isolated_zima_home
+    ):
+        from zima.config.manager import ConfigManager
+        from zima.router.engine import load_routes_from_config, load_routes_with_errors
+
+        manager = ConfigManager()
+        routes_dir = manager.config_dir / "routes"
+        routes_dir.mkdir(parents=True, exist_ok=True)
+        (routes_dir / "bad-yaml.yaml").write_text("spec: [broken\n", encoding="utf-8")
+        (routes_dir / "empty.yaml").write_text("", encoding="utf-8")
+        (routes_dir / "scalar.yaml").write_text("just-a-string\n", encoding="utf-8")
+        (routes_dir / "bad-struct.yaml").write_text(
+            "apiVersion: zima.io/v1\nkind: Route\nmetadata:\n  code: bad-struct\n"
+            "  name: Bad\nspec:\n  match: github\n",
+            encoding="utf-8",
+        )
+        ok_route = RouteConfig.create(
+            code="ok-route", name="OK", pjob="zima-cr", auth=RouteAuth(allowed_actors=["elling"])
+        )
+        manager.save_config("route", "ok-route", ok_route.to_dict())
+
+        loaded, errors = load_routes_with_errors(manager)
+        assert [r.metadata.code for r in loaded] == ["ok-route"]
+        assert {e.code for e in errors} == {"bad-yaml", "empty", "scalar", "bad-struct"}
+
+        with pytest.raises(ValueError, match="Failed to load route config"):
+            load_routes_from_config(manager)

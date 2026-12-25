@@ -16,7 +16,7 @@ from zima.models.route import RouteConfig
 from zima.router.engine import (
     RouteEngine,
     compile_legacy_pjob_routes,
-    load_routes_from_config,
+    load_routes_with_errors,
 )
 from zima.sources.github import is_valid_repo
 from zima.utils import validate_code_with_error
@@ -26,6 +26,15 @@ app = typer.Typer(
     help="Inspect, validate, and offline dry-run test declarative event routing rules",
 )
 console = Console(legacy_windows=False)
+err_console = Console(stderr=True, legacy_windows=False)
+
+
+def _route_sort_key(route: RouteConfig) -> tuple[int, int, str]:
+    """Total-order sort key tolerant of malformed priority/code values."""
+    valid_prio = isinstance(route.priority, int) and not isinstance(route.priority, bool)
+    prio = route.priority if valid_prio else 0
+    code = str(route.metadata.code) if route.metadata and route.metadata.code is not None else ""
+    return (0 if valid_prio else 1, prio, code)
 
 
 @app.command("list")
@@ -33,16 +42,20 @@ def list_cmd(
     as_json: bool = typer.Option(False, "--json", help="Print configured routes as JSON"),
 ) -> None:
     """List all configured declarative Route entities sorted by priority."""
-    routes = sorted(
-        load_routes_from_config(),
-        key=lambda r: (r.priority, r.metadata.code),
-    )
+    loaded, load_errors = load_routes_with_errors()
+    for err in load_errors:
+        err_console.print(f"[yellow]⚠[/yellow] Skipping invalid route '{err.code}': {err.error}")
+
+    routes = sorted(loaded, key=_route_sort_key)
     if as_json:
         typer.echo(json.dumps([r.to_dict() for r in routes], indent=2, ensure_ascii=False))
         return
 
     if not routes:
-        console.print("[yellow]No routes configured.[/yellow]")
+        if load_errors:
+            console.print("[yellow]No valid routes loaded.[/yellow]")
+        else:
+            console.print("[yellow]No routes configured.[/yellow]")
         return
 
     table = Table(title=f"Event Routes ({len(routes)})")
@@ -54,21 +67,18 @@ def list_cmd(
     table.add_column("Auth Gate")
 
     for r in routes:
-        auth_label = (
-            "allowAnyActor"
-            if r.auth.allow_any_actor
-            else (
-                f"allow({len(r.auth.allowed_actors)})"
-                if r.auth.allowed_actors
-                else "fail-closed (0 actors)"
-            )
-        )
+        if r.auth.allow_any_actor is True:
+            auth_label = "allowAnyActor"
+        elif isinstance(r.auth.allowed_actors, list) and r.auth.allowed_actors:
+            auth_label = f"allow({len(r.auth.allowed_actors)})"
+        else:
+            auth_label = "fail-closed (0 actors)"
         table.add_row(
-            r.metadata.code,
+            str(r.metadata.code or ""),
             str(r.priority),
-            "yes" if r.enabled else "no",
-            r.match.source or "*",
-            r.target.pjob,
+            "yes" if r.enabled is True else "no",
+            str(r.match.source or "*"),
+            str(r.target.pjob or ""),
             auth_label,
         )
     console.print(table)
@@ -85,7 +95,13 @@ def show_cmd(
         console.print(f"[red]✗[/red] Route '{code}' not found")
         raise typer.Exit(1)
 
-    route = RouteConfig.from_dict(manager.load_config("route", code))
+    loaded, load_errors = load_routes_with_errors(manager, codes=[code])
+    if load_errors or not loaded:
+        detail = load_errors[0].error if load_errors else "unknown load error"
+        console.print(f"[red]✗[/red] Failed to load route '{code}': {detail}")
+        raise typer.Exit(1)
+
+    route = loaded[0]
     if as_json:
         typer.echo(json.dumps(route.to_dict(), indent=2, ensure_ascii=False))
         return
@@ -108,14 +124,19 @@ def validate_cmd(
         if not manager.config_exists("route", code):
             console.print(f"[red]✗[/red] Route '{code}' not found")
             raise typer.Exit(1)
-        routes = [RouteConfig.from_dict(manager.load_config("route", code))]
+        routes, load_errors = load_routes_with_errors(manager, codes=[code])
     else:
-        routes = load_routes_from_config(manager)
-        if not routes:
+        routes, load_errors = load_routes_with_errors(manager)
+        if not routes and not load_errors:
             console.print("[yellow]No routes configured.[/yellow]")
             return
 
     failed = False
+    for err in load_errors:
+        failed = True
+        console.print(f"[red]✗[/red] Route '{err.code}' invalid:")
+        console.print(f"   - Failed to load: {err.error}")
+
     for route in routes:
         errors = route.validate(resolve_refs=resolve_refs, config_store=manager)
         if errors:
@@ -205,9 +226,17 @@ def test_cmd(
                 if not manager.config_exists("route", r_code):
                     console.print(f"[red]✗[/red] Route '{r_code}' not found")
                     raise typer.Exit(1)
-            routes_to_eval = load_routes_from_config(manager, codes=route)
+            routes_to_eval, load_errors = load_routes_with_errors(manager, codes=route)
+            if load_errors:
+                for err in load_errors:
+                    console.print(f"[red]✗[/red] Failed to load route '{err.code}': {err.error}")
+                raise typer.Exit(1)
         else:
-            routes_to_eval = load_routes_from_config(manager)
+            routes_to_eval, load_errors = load_routes_with_errors(manager)
+            for err in load_errors:
+                err_console.print(
+                    f"[yellow]⚠[/yellow] Skipping invalid route '{err.code}': {err.error}"
+                )
 
     evaluation = RouteEngine(routes_to_eval).evaluate(envelope)
 
