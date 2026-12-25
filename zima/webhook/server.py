@@ -16,11 +16,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, ClassVar, Iterator, Optional
 
 from zima import get_version
+from zima.events.ledger import EventLedger, get_events_db_path
+from zima.sources.base import EventSource
+from zima.sources.exceptions import SourceNotFoundError, SourcePayloadError
+from zima.sources.github import GitHubWebhookSource
+from zima.sources.registry import get_default_source_registry
 from zima.webhook.payload import (
     PullRequestLabeledEvent,
-    parse_pull_request_labeled,
-    should_trigger_review,
-    verify_signature,
+    envelope_to_pr_labeled_event,
 )
 
 # Maximum request body size accepted by the webhook server (1 MB).
@@ -400,6 +403,10 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     health_extra: ClassVar[Optional[Callable[[], dict]]] = None
     on_shutdown: ClassVar[Optional[Callable[[], None]]] = None
     shutdown_triggered: ClassVar[Optional[threading.Event]] = None
+    event_source: ClassVar[Optional[EventSource]] = None
+    event_ledger: ClassVar[Optional[EventLedger]] = None
+    _lazy_ledger_lock: ClassVar[threading.Lock] = threading.Lock()
+    _lazy_ledger_cache: ClassVar[Optional[tuple[str, EventLedger]]] = None
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default logging."""
@@ -510,6 +517,28 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"status": "shutting_down"})
         self._trigger_shutdown()
 
+    def _resolve_event_source(self) -> EventSource:
+        if self.event_source is not None:
+            return self.event_source
+        try:
+            return get_default_source_registry().get("github")
+        except SourceNotFoundError:
+            return GitHubWebhookSource(skip_draft=self.skip_draft)
+
+    def _resolve_event_ledger(self) -> EventLedger:
+        if self.event_ledger is not None:
+            return self.event_ledger
+        db_path = get_events_db_path()
+        key = str(db_path)
+        cls = type(self)
+        with cls._lazy_ledger_lock:
+            cached = cls._lazy_ledger_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            ledger = EventLedger(db_path=db_path)
+            cls._lazy_ledger_cache = (key, ledger)
+            return ledger
+
     def _handle_webhook_post(self) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
@@ -527,29 +556,50 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             return
 
         payload = self.rfile.read(content_length)
+        source = self._resolve_event_source()
 
-        if self.secret:
-            signature = self.headers.get("X-Hub-Signature-256", "")
-            if not verify_signature(payload, signature, self.secret):
-                self._send_json(400, {"error": "invalid signature"})
-                return
+        if not source.verify(payload, self.headers, secret=self.secret):
+            self._send_json(400, {"error": "invalid signature"})
+            return
 
         try:
-            data = json.loads(payload.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            data = source.parse(payload, self.headers)
+        except SourcePayloadError:
             self._send_json(400, {"error": "invalid json"})
             return
 
-        # Top-level guard: any failure in parsing/triggering must still return
-        # 200 to GitHub (avoid retry storms); surface the error in the body/log.
+        # Top-level guard: any failure in normalization/persistence/triggering
+        # must still return 200 to GitHub (avoid retry storms); surface errors
+        # in the body/log.
         try:
-            event = parse_pull_request_labeled(data)
+            if isinstance(source, GitHubWebhookSource):
+                envelope, ignore_reason = source.normalize_detailed(
+                    data, self.headers, skip_draft=self.skip_draft
+                )
+            else:
+                envelope = source.normalize(data, self.headers)
+                ignore_reason = None
+
+            if envelope is None:
+                ignored_body: dict = {"ignored": True}
+                if ignore_reason:
+                    ignored_body["reason"] = ignore_reason
+                self._send_json(200, ignored_body)
+                return
+
+            try:
+                self._resolve_event_ledger().record(envelope)
+            except Exception as ledger_exc:  # noqa: BLE001 - ledger failure must not block delivery
+                print(
+                    f"[webhook] failed to record event {envelope.event_id} to ledger: {ledger_exc}",
+                    file=sys.stderr,
+                )
+
+            event = envelope_to_pr_labeled_event(envelope)
             if event is None:
-                self._send_json(200, {"ignored": True})
+                self._send_json(200, {"event_id": envelope.event_id, "triggered": []})
                 return
-            if not should_trigger_review(event, skip_draft=self.skip_draft):
-                self._send_json(200, {"ignored": True, "reason": "filters not met"})
-                return
+
             if self.on_event:
                 self.on_event(event)
             routes = self.pjob_routes or []
@@ -573,6 +623,8 @@ def make_handler(
     on_shutdown: Optional[Callable[[], None]] = None,
     webhook_enabled: bool = True,
     health_extra: Optional[Callable[[], dict]] = None,
+    event_source: Optional[EventSource] = None,
+    event_ledger: Optional[EventLedger] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -589,6 +641,10 @@ def make_handler(
             "health_extra": staticmethod(health_extra) if health_extra is not None else None,
             "on_shutdown": staticmethod(on_shutdown) if on_shutdown is not None else None,
             "shutdown_triggered": threading.Event(),
+            "event_source": event_source,
+            "event_ledger": event_ledger,
+            "_lazy_ledger_lock": threading.Lock(),
+            "_lazy_ledger_cache": None,
         },
     )
 
@@ -608,6 +664,8 @@ def run_server(
     health_extra: Optional[Callable[[], dict]] = None,
     stop_event: Optional[threading.Event] = None,
     host: str = "127.0.0.1",
+    event_source: Optional[EventSource] = None,
+    event_ledger: Optional[EventLedger] = None,
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -629,6 +687,8 @@ def run_server(
         on_shutdown=stop_event.set,
         webhook_enabled=webhook_enabled,
         health_extra=health_extra,
+        event_source=event_source,
+        event_ledger=event_ledger,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single

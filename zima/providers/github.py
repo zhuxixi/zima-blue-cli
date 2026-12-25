@@ -150,7 +150,7 @@ class GitHubProvider(ActionProvider):
                 "--state",
                 "open",
                 "--json",
-                "number,title,url,headRefName",
+                "number,title,url,headRefName,headRefOid",
             ]
         )
         try:

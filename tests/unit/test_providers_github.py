@@ -149,7 +149,7 @@ class TestGitHubProvider:
                 "--state",
                 "open",
                 "--json",
-                "number,title,url,headRefName",
+                "number,title,url,headRefName,headRefOid",
             ]
 
     def test_scan_prs_empty(self):

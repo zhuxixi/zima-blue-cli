@@ -143,7 +143,7 @@ def test_subprocess_sigterm_graceful_shutdown():
         _cleanup_proc(proc)
 
 
-def test_run_server_drains_in_flight_webhook_on_shutdown(monkeypatch):
+def test_run_server_drains_in_flight_webhook_on_shutdown(isolated_zima_home, monkeypatch):
     """Graceful shutdown waits for an active POST /webhook handler to finish before returning."""
     with wh_server._state_lock:
         wh_server._recent_events.clear()

@@ -35,6 +35,7 @@ layers:
   - {name: templates,      packages: ["zima.templates"]}
   - {name: execution,      packages: ["zima.execution"]}
   - {name: review,         packages: ["zima.review"]}
+  - {name: sources,        packages: ["zima.sources"]}
   - {name: events,         packages: ["zima.events"]}
   - {name: config,         packages: ["zima.config"]}
   - {name: actions,        packages: ["zima.actions"]}
