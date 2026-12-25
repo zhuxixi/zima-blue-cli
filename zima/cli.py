@@ -15,6 +15,7 @@ from zima.commands import env as env_cmd
 from zima.commands import events as events_cmd
 from zima.commands import pjob as pjob_cmd
 from zima.commands import pmg as pmg_cmd
+from zima.commands import queue as queue_cmd
 from zima.commands import schedule as schedule_cmd
 from zima.commands import serve as serve_cmd
 from zima.commands import service as service_cmd
@@ -44,6 +45,7 @@ app.add_typer(env_cmd.app, name="env")
 app.add_typer(events_cmd.app, name="events")
 app.add_typer(pmg_cmd.app, name="pmg")
 app.add_typer(pjob_cmd.app, name="pjob")
+app.add_typer(queue_cmd.app, name="queue")
 app.add_typer(schedule_cmd.app, name="schedule")
 app.add_typer(daemon_cmd.app, name="daemon")
 app.add_typer(serve_cmd.app, name="serve")

@@ -17,6 +17,7 @@ from typing import Callable, ClassVar, Iterator, Optional
 
 from zima import get_version
 from zima.events.ledger import EventLedger, get_events_db_path
+from zima.queue.dispatcher import DispatchWorker
 from zima.sources.base import EventSource
 from zima.sources.exceptions import SourceNotFoundError, SourcePayloadError
 from zima.sources.github import GitHubWebhookSource
@@ -237,6 +238,52 @@ def trigger_pjobs(event: PullRequestLabeledEvent, routes: list[PjobRoute]) -> di
     return statuses
 
 
+def enqueue_pjobs(
+    event: PullRequestLabeledEvent,
+    routes: list[PjobRoute],
+    dispatcher: DispatchWorker,
+) -> dict[str, str]:
+    """Enqueue matching PJobs onto ``dispatcher`` with per-PR ``thread_key`` serialization."""
+    _reap_children()
+    statuses: dict[str, str] = {}
+    matched = False
+    thread_key = f"github:pr:{event.repo.lower()}#{event.pr_number}"
+    variables = {
+        "repo": event.repo,
+        "pr_number": str(event.pr_number),
+        "pr": str(event.pr_number),
+        "head_sha": event.head_sha,
+    }
+    for route in routes:
+        if not _route_matches(route, event.repo):
+            continue
+        matched = True
+        code = route.code
+        if _is_duplicate(event, code):
+            statuses[code] = "duplicate"
+            continue
+        try:
+            dispatcher.enqueue(
+                thread_key=thread_key,
+                pjob_code=code,
+                variables=variables,
+            )
+            statuses[code] = "queued"
+            _mark_seen(event, code)
+        except Exception as exc:  # noqa: BLE001 - never 500 to GitHub
+            statuses[code] = f"error: {exc}"
+            print(
+                f"[webhook] failed to enqueue pjob {code}: {exc}",
+                file=sys.stderr,
+            )
+    if routes and not matched:
+        print(
+            f"[webhook] event repo {event.repo} matched no --pjob binding; ignored",
+            file=sys.stderr,
+        )
+    return statuses
+
+
 def _is_loopback_address(host: Optional[str]) -> bool:
     """Return True iff ``host`` is a loopback IP address (fail-closed)."""
     if not host or not isinstance(host, str):
@@ -405,6 +452,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     shutdown_triggered: ClassVar[Optional[threading.Event]] = None
     event_source: ClassVar[Optional[EventSource]] = None
     event_ledger: ClassVar[Optional[EventLedger]] = None
+    dispatcher: ClassVar[Optional[DispatchWorker]] = None
     _lazy_ledger_lock: ClassVar[threading.Lock] = threading.Lock()
     _lazy_ledger_cache: ClassVar[Optional[tuple[str, EventLedger]]] = None
 
@@ -603,7 +651,10 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             if self.on_event:
                 self.on_event(event)
             routes = self.pjob_routes or []
-            statuses = trigger_pjobs(event, routes)
+            if self.dispatcher is not None:
+                statuses = enqueue_pjobs(event, routes, self.dispatcher)
+            else:
+                statuses = trigger_pjobs(event, routes)
             body: dict = {"triggered": list(statuses.keys())}
             if statuses:
                 body["statuses"] = statuses
@@ -625,6 +676,7 @@ def make_handler(
     health_extra: Optional[Callable[[], dict]] = None,
     event_source: Optional[EventSource] = None,
     event_ledger: Optional[EventLedger] = None,
+    dispatcher: Optional[DispatchWorker] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -643,6 +695,7 @@ def make_handler(
             "shutdown_triggered": threading.Event(),
             "event_source": event_source,
             "event_ledger": event_ledger,
+            "dispatcher": dispatcher,
             "_lazy_ledger_lock": threading.Lock(),
             "_lazy_ledger_cache": None,
         },
@@ -666,6 +719,7 @@ def run_server(
     host: str = "127.0.0.1",
     event_source: Optional[EventSource] = None,
     event_ledger: Optional[EventLedger] = None,
+    dispatcher: Optional[DispatchWorker] = None,
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -689,6 +743,7 @@ def run_server(
         health_extra=health_extra,
         event_source=event_source,
         event_ledger=event_ledger,
+        dispatcher=dispatcher,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single

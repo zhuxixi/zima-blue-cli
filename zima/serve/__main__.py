@@ -35,6 +35,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--schedule", default=None, help="Schedule code for 32-cycle loop")
     parser.add_argument("--pid-file", default=None, help="Path to gateway PID JSON file")
+    parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Enable persistent dispatch queue with max global concurrency",
+    )
     return parser.parse_args(argv)
 
 
@@ -57,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         smee_url=args.smee_url,
         schedule=args.schedule,
         pid_file=Path(args.pid_file) if args.pid_file else None,
+        max_concurrency=args.max_concurrency,
     )
 
     def _log_ready() -> None:
