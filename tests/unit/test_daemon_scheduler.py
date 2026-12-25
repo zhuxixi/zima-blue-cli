@@ -274,3 +274,81 @@ class TestStageTransitions:
         record = json.loads(json_files[0].read_text(encoding="utf-8"))
         assert record["pjob_code"] == "bad-pjob"
         assert record["status"] == "failed"
+
+
+class TestHeartbeatChildReaping:
+    def test_reap_finished_pjobs_removes_completed_and_closes_log(self, tmp_path):
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+
+        running_proc = MagicMock()
+        running_proc.pid = 1001
+        running_proc.poll.return_value = None
+
+        finished_proc = MagicMock()
+        finished_proc.pid = 1002
+        finished_proc.poll.return_value = 0
+
+        running_log = MagicMock()
+        finished_log = MagicMock()
+
+        sched.active_pjobs["still-running"] = running_proc
+        sched.active_pjobs["done-job"] = finished_proc
+        sched._pjob_log_handles["still-running"] = running_log
+        sched._pjob_log_handles["done-job"] = finished_log
+        sched._execution_ids["still-running"] = "exec-1"
+        sched._execution_ids["done-job"] = "exec-2"
+
+        with patch("zima.core.daemon_scheduler._group_gone", return_value=True):
+            reaped = sched._reap_finished_pjobs()
+
+        assert reaped == ["done-job"]
+        assert "done-job" not in sched.active_pjobs
+        assert "done-job" not in sched._execution_ids
+        assert "done-job" not in sched._pjob_log_handles
+        finished_log.close.assert_called_once()
+        assert "still-running" in sched.active_pjobs
+        running_log.close.assert_not_called()
+
+    def test_reap_finished_pjobs_keeps_tracking_when_posix_pgid_still_alive(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("zima.core.daemon_scheduler.sys.platform", "linux")
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+
+        exited_parent = MagicMock()
+        exited_parent.pid = 2002
+        exited_parent.poll.return_value = 0
+        log_fh = MagicMock()
+
+        sched.active_pjobs["stray-pgid"] = exited_parent
+        sched._pjob_log_handles["stray-pgid"] = log_fh
+        sched._execution_ids["stray-pgid"] = "exec-stray"
+
+        with patch("zima.core.daemon_scheduler._group_gone", return_value=False):
+            reaped = sched._reap_finished_pjobs()
+
+        # poll() ran (reaping the direct zombie), but entry stays tracked for stage-end killpg.
+        exited_parent.poll.assert_called_once()
+        assert reaped == []
+        assert "stray-pgid" in sched.active_pjobs
+        log_fh.close.assert_not_called()
+
+    def test_reap_finished_pjobs_removes_directly_on_windows(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("zima.core.daemon_scheduler.sys.platform", "win32")
+        cfg = ScheduleConfig.create(code="daily", name="Daily")
+        sched = DaemonScheduler(cfg, tmp_path)
+
+        finished_proc = MagicMock()
+        finished_proc.pid = 3003
+        finished_proc.poll.return_value = 0
+        log_fh = MagicMock()
+
+        sched.active_pjobs["win-job"] = finished_proc
+        sched._pjob_log_handles["win-job"] = log_fh
+
+        reaped = sched._reap_finished_pjobs()
+        assert reaped == ["win-job"]
+        assert "win-job" not in sched.active_pjobs
+        log_fh.close.assert_called_once()

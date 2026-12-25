@@ -30,7 +30,10 @@ _MAX_CONTENT_LENGTH = 1_048_576
 # (GitHub redelivers on non-2xx and on hook misconfiguration; collapsing those
 # avoids double-triggering PJobs for the same PR/SHA).
 _DEDUP_WINDOW = 60.0
-_REAPER_INTERVAL = 60.0
+_REAPER_ACTIVE_INTERVAL = 0.25
+_REAPER_IDLE_INTERVAL = 5.0
+# Kept as a compatibility alias for callers referencing the original constant.
+_REAPER_INTERVAL = _REAPER_IDLE_INTERVAL
 
 # Bounded wait for in-flight HTTP handlers to finish during graceful shutdown.
 SHUTDOWN_DRAIN_SECONDS = 5.0
@@ -45,6 +48,9 @@ _spawned_processes: list[subprocess.Popen] = []
 _recent_events: dict[str, float] = {}
 # Ensures the reaper daemon thread is started only once per process.
 _reaper_started = False
+# Signalled from normal request threads when new wrapper handles are queued so
+# the background reaper switches immediately to its fast non-blocking cadence.
+_reaper_wake = threading.Event()
 
 
 @dataclass
@@ -72,31 +78,42 @@ def _route_matches(route: PjobRoute, event_repo: str) -> bool:
     return route.repo.lower() == event_repo.lower()
 
 
-def _reap_children() -> None:
+def _next_reaper_wait(has_active_children: bool) -> float:
+    """Return the reaper sleep interval based on whether spawned handles remain."""
+    return _REAPER_ACTIVE_INTERVAL if has_active_children else _REAPER_IDLE_INTERVAL
+
+
+def _reap_children() -> int:
     """Poll spawned wrapper processes and drop finished ones (prevent zombies).
 
-    Also expires stale de-dup entries. Callers must NOT hold ``_state_lock``.
+    Also expires stale de-dup entries. Returns the number of handles reaped or
+    dropped. Callers must NOT hold ``_state_lock``.
     """
+    reaped = 0
     with _state_lock:
         remaining: list[subprocess.Popen] = []
         for proc in _spawned_processes:
             try:
                 if proc.poll() is None:  # still running -> keep
                     remaining.append(proc)
+                else:
+                    reaped += 1
             except Exception:
                 # Never let a bad handle break triggering; just drop it.
-                pass
+                reaped += 1
         _spawned_processes[:] = remaining
         now = time.monotonic()
         for key in [k for k, ts in _recent_events.items() if now - ts > _DEDUP_WINDOW]:
             _recent_events.pop(key, None)
+    return reaped
 
 
 def _start_reaper_thread() -> None:
-    """Start a daemon thread that periodically reaps finished wrapper processes.
+    """Start a daemon thread that non-blockingly reaps finished wrapper processes.
 
     Idempotent: only one reaper per process even if ``run_server`` is called
-    again (tests, restart).
+    again (tests, restart). Uses an adaptive cadence (fast while wrapper
+    children are in flight, idle otherwise) woken by ``_reaper_wake``.
     """
     global _reaper_started
     with _state_lock:
@@ -106,11 +123,14 @@ def _start_reaper_thread() -> None:
 
     def _loop() -> None:
         while True:
+            _reaper_wake.clear()
             try:
                 _reap_children()
             except Exception:
                 pass
-            time.sleep(_REAPER_INTERVAL)
+            with _state_lock:
+                has_active = bool(_spawned_processes)
+            _reaper_wake.wait(timeout=_next_reaper_wait(has_active))
 
     threading.Thread(target=_loop, daemon=True, name="zima-webhook-reaper").start()
 
@@ -194,6 +214,7 @@ def trigger_pjobs(event: PullRequestLabeledEvent, routes: list[PjobRoute]) -> di
             # exits (the wrapper returns immediately after spawning background_runner).
             with _state_lock:
                 _spawned_processes.append(proc)
+            _reaper_wake.set()
             statuses[code] = "ok"
             # Mark only this (event, code) as handled, after a successful spawn.
             _mark_seen(event, code)
@@ -586,6 +607,7 @@ def run_server(
     webhook_enabled: bool = True,
     health_extra: Optional[Callable[[], dict]] = None,
     stop_event: Optional[threading.Event] = None,
+    host: str = "127.0.0.1",
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -612,7 +634,7 @@ def run_server(
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single
     # worker and stall the whole pipeline; wrapper tracks accepted connections
     # across their full lifecycle for graceful drain.
-    server = _GracefulThreadingHTTPServer(("127.0.0.1", port), handler, in_flight)
+    server = _GracefulThreadingHTTPServer((host, port), handler, in_flight)
 
     def _watch_stop() -> None:
         while not stop_event.is_set() and not sigterm_received:
@@ -666,3 +688,4 @@ def run_server(
                 signal.signal(signal.SIGTERM, prev_sigterm)
             if watcher.is_alive():
                 watcher.join(timeout=1.0)
+            _reap_children()
