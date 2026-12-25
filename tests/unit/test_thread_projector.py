@@ -293,6 +293,58 @@ class TestThreadProjector:
         assert proj.truncated is True
         assert [e["event_id"] for e in proj.json_data["events"]] == ["ev-4", "ev-5"]
 
+    def test_explicit_trigger_outside_max_events_window_is_fetched_and_preserved(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "events.db"
+        ledger = EventLedger(db_path=db_path)
+        for i in range(1, 5):
+            ledger.record(
+                _make_event(
+                    event_id=f"ev-{i}",
+                    received_at=f"2026-12-25T10:0{i}:00.000000Z",
+                    payload={"idx": i},
+                )
+            )
+
+        projector = ThreadProjector(db_path=db_path)
+        proj = projector.project_thread(
+            "github:pr:owner/repo#42",
+            max_events=2,
+            trigger_event_id="ev-1",
+        )
+        assert proj.total_events == 4
+        assert proj.included_events == 2
+        assert proj.omitted_events == 2
+        assert proj.truncated is True
+        assert proj.latest_event_id == "ev-1"
+        assert proj.json_data["trigger_event_id"] == "ev-1"
+        assert proj.json_data["trigger_not_found"] is False
+        assert [e["event_id"] for e in proj.json_data["events"]] == ["ev-1", "ev-4"]
+        assert "## pr.review_requested (`ev-1`) [LATEST/TRIGGER]" in proj.markdown
+        assert "## pr.review_requested (`ev-4`) [LATEST/TRIGGER]" not in proj.markdown
+
+        # max_events=1 with out-of-window trigger keeps only the requested trigger.
+        proj_one = projector.project_thread(
+            "github:pr:owner/repo#42",
+            max_events=1,
+            trigger_event_id="ev-1",
+        )
+        assert [e["event_id"] for e in proj_one.json_data["events"]] == ["ev-1"]
+        assert proj_one.latest_event_id == "ev-1"
+
+        # Nonexistent explicit trigger keeps caller ID and flags trigger_not_found=True.
+        proj_missing = projector.project_thread(
+            "github:pr:owner/repo#42",
+            max_events=2,
+            trigger_event_id="ev-does-not-exist",
+        )
+        assert proj_missing.latest_event_id == "ev-does-not-exist"
+        assert proj_missing.json_data["trigger_event_id"] == "ev-does-not-exist"
+        assert proj_missing.json_data["trigger_not_found"] is True
+        assert "(not found in thread)" in proj_missing.markdown
+        assert "[LATEST/TRIGGER]" not in proj_missing.markdown
+
     @pytest.mark.skipif(
         os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
         reason="POSIX read-only directory permission test",

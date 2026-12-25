@@ -209,10 +209,17 @@ class ThreadProjector:
         thread_key: str,
         *,
         max_events: int,
+        trigger_event_id: Optional[str] = None,
     ) -> tuple[list[EventEnvelope], int]:
-        """Read up to ``max_events`` newest events for ``thread_key`` in chronological order."""
+        """Read up to ``max_events`` newest events for ``thread_key`` in chronological order.
+
+        When ``trigger_event_id`` falls outside the newest ``max_events`` slice, fetches it
+        explicitly and retains it in place of the oldest window entry so the requested trigger
+        is never silently dropped.
+        """
         if not self._db_path.exists():
             return [], 0
+        clean_trigger = str(trigger_event_id or "").strip() or None
         try:
             with closing(self._connect_ro()) as conn:
                 total_row = conn.execute(
@@ -222,15 +229,30 @@ class ThreadProjector:
                 total = int(total_row[0]) if total_row else 0
                 if total == 0:
                     return [], 0
-                rows = conn.execute(
-                    """
-                    SELECT * FROM events
-                    WHERE thread_key = ?
-                    ORDER BY received_at DESC, seq DESC
-                    LIMIT ?
-                    """,
-                    (thread_key, max_events),
-                ).fetchall()
+                rows = list(
+                    conn.execute(
+                        """
+                        SELECT * FROM events
+                        WHERE thread_key = ?
+                        ORDER BY received_at DESC, seq DESC
+                        LIMIT ?
+                        """,
+                        (thread_key, max_events),
+                    ).fetchall()
+                )
+                if clean_trigger and not any(row["event_id"] == clean_trigger for row in rows):
+                    trigger_row = conn.execute(
+                        """
+                        SELECT * FROM events
+                        WHERE thread_key = ? AND event_id = ?
+                        LIMIT 1
+                        """,
+                        (thread_key, clean_trigger),
+                    ).fetchone()
+                    if trigger_row is not None:
+                        if len(rows) >= max_events and rows:
+                            rows = rows[:-1]
+                        rows.append(trigger_row)
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():
                 return [], 0
@@ -280,7 +302,11 @@ class ThreadProjector:
                 f"max_bytes must be an integer between {MIN_MAX_BYTES} and {MAX_MAX_BYTES}"
             )
 
-        events, total = self._load_thread_events(clean_key, max_events=max_events)
+        events, total = self._load_thread_events(
+            clean_key,
+            max_events=max_events,
+            trigger_event_id=trigger_event_id,
+        )
         return self.project_events(
             clean_key,
             events,
@@ -319,18 +345,33 @@ class ThreadProjector:
                 f"max_bytes must be an integer between {MIN_MAX_BYTES} and {MAX_MAX_BYTES}"
             )
 
-        # Keep chronological order (oldest -> newest) and cap by max_events (retaining newest).
+        clean_trigger = str(trigger_event_id or "").strip() or None
+
+        # Keep chronological order (oldest -> newest) and cap by max_events,
+        # preserving an explicit trigger_event_id even when older than the window.
         matching = [ev for ev in events if ev.thread_key == clean_key]
         matching.sort(key=lambda ev: (ev.received_at, ev.occurred_at, ev.event_id))
         computed_total = len(matching) if total_events is None else max(total_events, len(matching))
         if len(matching) > max_events:
-            matching = matching[-max_events:]
+            window = matching[-max_events:]
+            if clean_trigger and not any(ev.event_id == clean_trigger for ev in window):
+                trigger_ev = next((ev for ev in matching if ev.event_id == clean_trigger), None)
+                if trigger_ev is not None:
+                    window = [trigger_ev] + window[1:]
+            matching = window
 
         if not matching:
+            trigger_not_found = bool(clean_trigger)
+            trigger_line = (
+                f"- **Trigger Event**: `{clean_trigger}` (not found in thread)\n"
+                if trigger_not_found
+                else ""
+            )
             header = (
                 f"# Thread Context: `{clean_key}`\n\n"
                 "- **Total Events**: 0\n"
                 "- **Included Events**: 0\n"
+                f"{trigger_line}"
                 "- **Truncated**: false\n\n"
                 "_No normalized events recorded for this thread._\n"
             )
@@ -343,7 +384,8 @@ class ThreadProjector:
                 "truncated": False,
                 "max_events": max_events,
                 "max_bytes": max_bytes,
-                "trigger_event_id": trigger_event_id or "",
+                "trigger_event_id": clean_trigger or "",
+                "trigger_not_found": trigger_not_found,
                 "events": [],
             }
             json_text = json.dumps(json_data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
@@ -353,34 +395,52 @@ class ThreadProjector:
                 included_events=0,
                 omitted_events=0,
                 truncated=False,
-                latest_event_id=trigger_event_id or "",
+                latest_event_id=clean_trigger or "",
                 markdown=markdown,
                 json_data=json_data,
                 json_text=json_text,
             )
 
-        # Identify the trigger event (explicit trigger_event_id if present, else newest event).
-        trigger_idx = len(matching) - 1
-        if trigger_event_id:
+        # Identify the trigger event. If caller requested a specific trigger_event_id
+        # that does not exist in the thread, keep the caller's ID and mark
+        # trigger_not_found=True instead of silently relabeling the newest event.
+        trigger_idx: Optional[int] = None
+        if clean_trigger:
             for idx, ev in enumerate(matching):
-                if ev.event_id == trigger_event_id:
+                if ev.event_id == clean_trigger:
                     trigger_idx = idx
                     break
-        latest_id = matching[trigger_idx].event_id
+            if trigger_idx is not None:
+                latest_id = matching[trigger_idx].event_id
+                trigger_not_found = False
+                anchor_idx = trigger_idx
+            else:
+                latest_id = clean_trigger
+                trigger_not_found = True
+                anchor_idx = len(matching) - 1
+        else:
+            trigger_idx = len(matching) - 1
+            latest_id = matching[trigger_idx].event_id
+            trigger_not_found = False
+            anchor_idx = trigger_idx
 
         sanitized_all = [_sanitize_event_dict(ev) for ev in matching]
         blocks_all = [
-            _format_event_markdown(ev_d, is_trigger=(idx == trigger_idx))
+            _format_event_markdown(
+                ev_d,
+                is_trigger=(trigger_idx is not None and idx == trigger_idx),
+            )
             for idx, ev_d in enumerate(sanitized_all)
         ]
 
         def _build_header(included_count: int, omitted_count: int, is_truncated: bool) -> str:
+            trigger_suffix = " (not found in thread)" if trigger_not_found else ""
             lines = [
                 f"# Thread Context: `{clean_key}`",
                 "",
                 f"- **Total Events**: {computed_total}",
                 f"- **Included Events**: {included_count}",
-                f"- **Trigger Event**: `{latest_id}`",
+                f"- **Trigger Event**: `{latest_id}`{trigger_suffix}",
                 f"- **Truncated**: {'true' if is_truncated else 'false'}",
                 "",
             ]
@@ -402,33 +462,35 @@ class ThreadProjector:
             markdown = full_md
         else:
             truncated = True
-            # Always keep trigger event first; pack remaining events newest-to-oldest.
-            selected_set: set[int] = {trigger_idx}
+            # Always keep anchor event (trigger event, or newest if trigger not found) first;
+            # pack remaining events newest-to-oldest.
+            selected_set: set[int] = {anchor_idx}
             reserve_header = _build_header(len(matching), computed_total, True)
-            trigger_block = blocks_all[trigger_idx]
+            anchor_block = blocks_all[anchor_idx]
             remaining_budget = max_bytes - _utf8_len(reserve_header)
 
-            if _utf8_len(trigger_block) > remaining_budget:
-                # Shrink trigger event payload safely at UTF-8 boundary so it fits.
+            if _utf8_len(anchor_block) > remaining_budget:
+                # Shrink anchor event payload safely at UTF-8 boundary so it fits.
+                is_anchor_trigger = trigger_idx is not None and anchor_idx == trigger_idx
                 shell_overhead = _utf8_len(
                     _format_event_markdown(
-                        {**sanitized_all[trigger_idx], "payload": {}},
-                        is_trigger=True,
+                        {**sanitized_all[anchor_idx], "payload": {}},
+                        is_trigger=is_anchor_trigger,
                     )
                 )
                 payload_budget = max(0, remaining_budget - shell_overhead - 32)
-                trigger_block = _format_event_markdown(
-                    sanitized_all[trigger_idx],
-                    is_trigger=True,
+                anchor_block = _format_event_markdown(
+                    sanitized_all[anchor_idx],
+                    is_trigger=is_anchor_trigger,
                     payload_byte_cap=payload_budget,
                 )
-                blocks_all[trigger_idx] = trigger_block
-                used_bytes = _utf8_len(trigger_block)
+                blocks_all[anchor_idx] = anchor_block
+                used_bytes = _utf8_len(anchor_block)
             else:
-                used_bytes = _utf8_len(trigger_block)
+                used_bytes = _utf8_len(anchor_block)
                 # Pack older/other events from newest to oldest within remaining budget.
                 for idx in range(len(matching) - 1, -1, -1):
-                    if idx == trigger_idx:
+                    if idx == anchor_idx:
                         continue
                     candidate_bytes = _utf8_len(blocks_all[idx]) + 1
                     if used_bytes + candidate_bytes <= remaining_budget:
@@ -453,6 +515,7 @@ class ThreadProjector:
             "max_events": max_events,
             "max_bytes": max_bytes,
             "trigger_event_id": latest_id,
+            "trigger_not_found": trigger_not_found,
             "events": selected_events,
         }
         json_text = json.dumps(json_data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"

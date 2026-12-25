@@ -875,15 +875,27 @@ class PJobExecutor:
         result: ExecutionResult,
     ) -> None:
         """Write read-only thread-context.{md,json} and inject template variables (#320)."""
+        explicit_env_keys = set(bundle.overrides.env_vars.keys())
+        if bundle.env:
+            explicit_env_keys.update(bundle.env.variables.keys())
+        # Scrub inherited ZIMA_THREAD_* vars from parent processes before any early return
+        # so nested PJobs never forward a parent run's ephemeral context paths.
+        for env_key in (
+            "ZIMA_THREAD_KEY",
+            "ZIMA_THREAD_CONTEXT_FILE",
+            "ZIMA_THREAD_CONTEXT_JSON_FILE",
+            "ZIMA_TRIGGER_EVENT_ID",
+        ):
+            if env_key not in explicit_env_keys:
+                env_vars.pop(env_key, None)
+
         thread_key = self._resolve_thread_key(bundle=bundle, target=target)
         if not thread_key:
             return
 
         variables = bundle.get_variable_values()
-        hint_trigger = (
-            str(variables.get("trigger_event_id") or variables.get("event_id") or "").strip()
-            or None
-        )
+        explicit_trigger = str(variables.get("trigger_event_id") or "").strip()
+        hint_trigger = explicit_trigger or str(variables.get("event_id") or "").strip() or None
         try:
             projection = ThreadProjector(db_path=get_events_db_path()).project_thread(
                 thread_key,
@@ -897,20 +909,17 @@ class PJobExecutor:
         result.thread_context_file = md_path
         result.thread_context_json_file = json_path
 
+        trigger_id = explicit_trigger or projection.latest_event_id or (hint_trigger or "")
         injected: dict[str, str] = {
             "thread_context_file": str(md_path),
             "thread_context_json_file": str(json_path),
         }
         if not str(variables.get("thread_key") or "").strip():
             injected["thread_key"] = thread_key
-        if not str(variables.get("trigger_event_id") or "").strip():
-            injected["trigger_event_id"] = projection.latest_event_id or (hint_trigger or "")
+        if not explicit_trigger:
+            injected["trigger_event_id"] = trigger_id
         bundle.inject_dynamic_vars(injected)
 
-        explicit_env_keys = set(bundle.overrides.env_vars.keys())
-        if bundle.env:
-            explicit_env_keys.update(bundle.env.variables.keys())
-        trigger_id = projection.latest_event_id or (hint_trigger or "")
         for env_key, env_val in (
             ("ZIMA_THREAD_KEY", thread_key),
             ("ZIMA_THREAD_CONTEXT_FILE", str(md_path)),
@@ -918,11 +927,8 @@ class PJobExecutor:
         ):
             if env_key not in explicit_env_keys:
                 env_vars[env_key] = env_val
-        if "ZIMA_TRIGGER_EVENT_ID" not in explicit_env_keys:
-            if trigger_id:
-                env_vars["ZIMA_TRIGGER_EVENT_ID"] = trigger_id
-            else:
-                env_vars.pop("ZIMA_TRIGGER_EVENT_ID", None)
+        if "ZIMA_TRIGGER_EVENT_ID" not in explicit_env_keys and trigger_id:
+            env_vars["ZIMA_TRIGGER_EVENT_ID"] = trigger_id
 
     def _create_temp_dir(self, pjob_code: str, execution_id: str) -> Path:
         """Create temporary directory for execution under ZIMA_HOME."""

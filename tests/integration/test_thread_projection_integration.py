@@ -200,6 +200,48 @@ class TestExecutorThreadContextInjection:
         assert result.env["ZIMA_THREAD_CONTEXT_FILE"] == str(result.thread_context_file)
         assert "ZIMA_TRIGGER_EVENT_ID" not in result.env
 
+    def test_inherited_parent_env_is_scrubbed_when_thread_unresolved_or_projection_fails(
+        self, isolated_zima_home, monkeypatch
+    ):
+        manager = ConfigManager()
+        _seed_pjob(manager)
+        monkeypatch.setenv("ZIMA_THREAD_KEY", "stale:parent:thread")
+        monkeypatch.setenv("ZIMA_THREAD_CONTEXT_FILE", "/stale/parent/thread-context.md")
+        monkeypatch.setenv("ZIMA_THREAD_CONTEXT_JSON_FILE", "/stale/parent/thread-context.json")
+        monkeypatch.setenv("ZIMA_TRIGGER_EVENT_ID", "stale-parent-evt")
+
+        executor = PJobExecutor()
+        # Path 1: No thread_key/PR vars -> early return must still scrub inherited ZIMA_THREAD_*.
+        res_unresolved = executor.execute(
+            "proj-pjob",
+            overrides=Overrides(env_vars={"ZIMA_THREAD_KEY": "explicit-keep"}),
+            dry_run=True,
+            keep_temp=True,
+        )
+        assert res_unresolved.status == ExecutionStatus.SUCCESS
+        assert res_unresolved.thread_context_file is None
+        assert res_unresolved.env["ZIMA_THREAD_KEY"] == "explicit-keep"
+        assert "ZIMA_THREAD_CONTEXT_FILE" not in res_unresolved.env
+        assert "ZIMA_THREAD_CONTEXT_JSON_FILE" not in res_unresolved.env
+        assert "ZIMA_TRIGGER_EVENT_ID" not in res_unresolved.env
+
+        # Path 2: Corrupt events.db causes projection error -> early return must still scrub.
+        db_path = get_events_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.write_text("not a sqlite database", encoding="utf-8")
+        res_corrupt = executor.execute(
+            "proj-pjob",
+            overrides=Overrides(variable_values={"thread_key": "feishu:thread:broken"}),
+            dry_run=True,
+            keep_temp=True,
+        )
+        assert res_corrupt.status == ExecutionStatus.SUCCESS
+        assert res_corrupt.thread_context_file is None
+        assert "ZIMA_THREAD_KEY" not in res_corrupt.env
+        assert "ZIMA_THREAD_CONTEXT_FILE" not in res_corrupt.env
+        assert "ZIMA_THREAD_CONTEXT_JSON_FILE" not in res_corrupt.env
+        assert "ZIMA_TRIGGER_EVENT_ID" not in res_corrupt.env
+
 
 class TestEventsThreadCLI:
     def test_cli_events_thread_md_and_json_formats(self, isolated_zima_home):
