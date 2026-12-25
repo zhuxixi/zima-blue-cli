@@ -451,6 +451,8 @@ def _build_child_argv(cfg: GatewayConfig, *, pid_file: Path) -> list[str]:
         argv.append("--no-skip-draft")
     if cfg.schedule:
         argv.extend(["--schedule", cfg.schedule])
+    if cfg.max_concurrency is not None:
+        argv.extend(["--max-concurrency", str(cfg.max_concurrency)])
     return argv
 
 

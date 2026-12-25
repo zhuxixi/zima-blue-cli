@@ -56,6 +56,7 @@ def _build_validated_config(
     allow_no_secret: bool,
     skip_draft: bool,
     schedule: Optional[str],
+    max_concurrency: Optional[int] = None,
 ) -> GatewayConfig:
     routes, route_errors = build_routes(pjob, repo)
     if route_errors:
@@ -72,6 +73,7 @@ def _build_validated_config(
         skip_draft=skip_draft,
         smee_url=smee_url,
         schedule=schedule,
+        max_concurrency=max_concurrency,
     )
     errors = validate_gateway_config(cfg)
     if errors:
@@ -140,6 +142,12 @@ def serve_callback(
         envvar="ZIMA_SERVE_ENV_FILE",
         help="Optional 0600 KEY=VALUE env file loaded before starting (used by macOS launchd)",
     ),
+    max_concurrency: Optional[int] = typer.Option(
+        None,
+        "--max-concurrency",
+        envvar="ZIMA_MAX_CONCURRENCY",
+        help="Enable persistent dispatch queue with max concurrent PJob executions (1..64)",
+    ),
 ) -> None:
     """Run unified gateway in foreground (`--foreground`) or manage background instance."""
     if ctx.invoked_subcommand is not None:
@@ -175,6 +183,18 @@ def serve_callback(
                 )
                 raise typer.Exit(1)
             port = int(raw_port)
+        if (
+            ctx.get_parameter_source("max_concurrency") != cmd_source
+            and "ZIMA_MAX_CONCURRENCY" in loaded_env
+        ):
+            raw_conc = loaded_env["ZIMA_MAX_CONCURRENCY"].strip()
+            if not raw_conc.isascii() or not raw_conc.isdigit() or len(raw_conc) > 4:
+                console.print(
+                    f"[red]✗[/red] Invalid ZIMA_MAX_CONCURRENCY '{raw_conc}' in {env_file}: "
+                    "expected a positive integer"
+                )
+                raise typer.Exit(1)
+            max_concurrency = int(raw_conc)
 
     _enable_line_buffered_stdout()
     cfg = _build_validated_config(
@@ -187,6 +207,7 @@ def serve_callback(
         allow_no_secret=allow_no_secret,
         skip_draft=skip_draft,
         schedule=schedule,
+        max_concurrency=max_concurrency,
     )
 
     display_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
@@ -255,6 +276,12 @@ def start_cmd(
         "--timeout",
         help="Seconds to wait for /health readiness",
     ),
+    max_concurrency: Optional[int] = typer.Option(
+        None,
+        "--max-concurrency",
+        envvar="ZIMA_MAX_CONCURRENCY",
+        help="Enable persistent dispatch queue with max concurrent PJob executions (1..64)",
+    ),
 ) -> None:
     """Start the unified gateway as a detached background process (no systemd required)."""
     cfg = _build_validated_config(
@@ -266,6 +293,7 @@ def start_cmd(
         allow_no_secret=allow_no_secret,
         skip_draft=skip_draft,
         schedule=schedule,
+        max_concurrency=max_concurrency,
     )
     result = start_gateway(cfg, startup_timeout=timeout)
     if not result.ok:

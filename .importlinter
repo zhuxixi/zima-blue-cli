@@ -11,6 +11,7 @@ layers =
     zima.commands
     zima.serve
     zima.daemon_runner | zima.webhook
+    zima.queue
     zima.core
     zima.providers
     zima.scenes

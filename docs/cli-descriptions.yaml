@@ -121,6 +121,12 @@ commands:
     description: "Validate PMG configuration"
   "zima quickstart":
     description: "Interactive wizard to create a complete PJob from scratch"
+  "zima queue":
+    description: "Inspect persistent dispatch queue status, running tasks, and dead letters"
+  "zima queue list":
+    description: "List tasks stored in the persistent dispatch queue"
+  "zima queue status":
+    description: "Show aggregate counts and active thread locks in the dispatch queue"
   "zima schedule":
     description: "Schedule management - daemon cycle configuration"
   "zima schedule create":

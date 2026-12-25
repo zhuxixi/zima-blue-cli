@@ -910,6 +910,47 @@ zima pmg validate CODE
 |---|---|---|---|---|---|---|---|
 | `code` | `CODE` | TEXT | yes | — | — | no | no |
 
+## `zima queue`
+
+Inspect persistent dispatch queue status, running tasks, and dead letters
+
+**Usage**:
+
+```text
+zima queue COMMAND [ARGS]...
+```
+
+## `zima queue list`
+
+List tasks stored in the persistent dispatch queue
+
+**Usage**:
+
+```text
+zima queue list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `status` | `--status` | TEXT | no | — | — | no | no |
+| `thread` | `--thread` | TEXT | no | — | — | no | no |
+| `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima queue status`
+
+Show aggregate counts and active thread locks in the dispatch queue
+
+**Usage**:
+
+```text
+zima queue status [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `zima quickstart`
 
 Interactive wizard to create a complete PJob from scratch
@@ -1079,6 +1120,7 @@ zima serve [OPTIONS] COMMAND [ARGS]...
 | `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
 | `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
 | `env_file` | `--env-file` | PATH | no | — | — | no | no |
+| `max_concurrency` | `--max-concurrency` | INTEGER | no | — | — | no | no |
 
 ## `zima serve logs`
 
@@ -1115,6 +1157,7 @@ zima serve start [OPTIONS]
 | `skip_draft` | `--skip-draft / --no-skip-draft` | BOOL | no | `true` | — | no | yes |
 | `schedule` | `--schedule, -s` | TEXT | no | — | — | no | no |
 | `timeout` | `--timeout` | FLOAT | no | `15.0` | — | no | no |
+| `max_concurrency` | `--max-concurrency` | INTEGER | no | — | — | no | no |
 
 ## `zima serve status`
 

@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 from zima.config.manager import ConfigManager
 from zima.core.daemon_scheduler import DaemonScheduler
 from zima.models.schedule import ScheduleConfig
+from zima.queue.dispatcher import DispatchWorker
+from zima.queue.store import MAX_CONCURRENCY_LIMIT, DispatchQueueStore
 from zima.utils import get_zima_home, validate_code_with_error
 from zima.webhook.payload import is_valid_repo
 from zima.webhook.server import PjobRoute, _is_loopback_address, run_server
@@ -37,6 +39,7 @@ class GatewayConfig:
     smee_url: Optional[str] = None
     schedule: Optional[str] = None
     pid_file: Optional[Path] = None
+    max_concurrency: Optional[int] = None
 
     @property
     def webhook_enabled(self) -> bool:
@@ -131,6 +134,17 @@ def validate_gateway_config(
             "--allow-no-secret is only permitted on loopback hosts (e.g. 127.0.0.1); "
             "set ZIMA_WEBHOOK_SECRET when binding to a non-loopback address."
         )
+
+    if cfg.max_concurrency is not None:
+        if (
+            isinstance(cfg.max_concurrency, bool)
+            or not isinstance(cfg.max_concurrency, int)
+            or not (1 <= cfg.max_concurrency <= MAX_CONCURRENCY_LIMIT)
+        ):
+            errors.append(
+                f"Invalid --max-concurrency '{cfg.max_concurrency}': "
+                f"expected an integer between 1 and {MAX_CONCURRENCY_LIMIT}"
+            )
 
     if not cfg.routes and not cfg.schedule:
         errors.append("At least one of --pjob or --schedule is required")
@@ -328,21 +342,33 @@ def run_gateway(
         scheduler_dir = get_zima_home() / "serve" / "scheduler"
         scheduler = DaemonScheduler(schedule_cfg, scheduler_dir)
 
+    dispatcher: Optional[DispatchWorker] = None
+    if cfg.webhook_enabled and cfg.max_concurrency is not None:
+        dispatcher = DispatchWorker(
+            DispatchQueueStore(),
+            max_concurrency=cfg.max_concurrency,
+        )
+
     stop_event = threading.Event()
     smee_state = reset_smee_state(enabled=bool(cfg.smee_url))
 
     def _health_extra() -> dict[str, Any]:
-        return {
+        extra: dict[str, Any] = {
             "service": "zima-serve",
             "webhook_enabled": cfg.webhook_enabled,
             "schedule": _schedule_snapshot(scheduler, cfg.schedule),
         }
+        if dispatcher is not None:
+            extra["queue"] = dispatcher.snapshot()
+        return extra
 
     bind_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
     loopback_target = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
 
     def _on_listening() -> None:
         nonlocal scheduler_thread
+        if dispatcher is not None:
+            dispatcher.start()
         if cfg.smee_url:
             target_url = f"http://{loopback_target}:{cfg.port}/webhook"
             threading.Thread(
@@ -386,9 +412,15 @@ def run_gateway(
             webhook_enabled=cfg.webhook_enabled,
             health_extra=_health_extra,
             stop_event=stop_event,
+            dispatcher=dispatcher,
         )
     finally:
         stop_event.set()
+        if dispatcher is not None:
+            try:
+                dispatcher.stop()
+            except Exception as exc:  # noqa: BLE001 - ensure cleanup finishes
+                print(f"[serve] error stopping dispatch worker: {exc}", file=sys.stderr)
         if scheduler is not None:
             scheduler.running = False
             try:
