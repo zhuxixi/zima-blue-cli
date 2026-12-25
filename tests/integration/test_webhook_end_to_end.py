@@ -10,6 +10,12 @@ import pytest
 from zima.webhook.server import PjobRoute, make_handler
 
 
+@pytest.fixture(autouse=True)
+def _isolate_home(isolated_zima_home):
+    """Keep webhook event ledger writes isolated from host ZIMA_HOME."""
+    yield
+
+
 @pytest.fixture
 def webhook_server(tmp_path):
     """Start a local webhook server for end-to-end test (legacy broadcast)."""

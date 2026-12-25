@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional, Tuple
 
 from zima.config.manager import ConfigManager
+from zima.events.ledger import EventLedger, get_events_db_path
 from zima.execution.actions_runner import (
     ActionsRunner,
     SkipAction,
@@ -341,6 +342,7 @@ class PJobExecutor:
         self._actions_runner = ActionsRunner(
             history=self._history,
             pjob_code=None,
+            event_ledger_factory=lambda: EventLedger(db_path=get_events_db_path()),
         )
 
     def execute(

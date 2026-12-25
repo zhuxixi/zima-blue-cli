@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 import subprocess
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from zima.actions.base import ActionProvider
 from zima.actions.exceptions import ProviderNotFoundError
 from zima.actions.registry import ProviderRegistry, get_default_registry
+from zima.events.ledger import EventLedger
 from zima.models.actions import ActionsConfig, PostExecAction
+from zima.sources.github import is_valid_sha, normalize_scan_pr_event
 
 
 class SkipAction(Exception):
@@ -90,10 +92,14 @@ class ActionsRunner:
         registry: Optional[ProviderRegistry] = None,
         history=None,
         pjob_code: Optional[str] = None,
+        event_ledger: Optional[EventLedger] = None,
+        event_ledger_factory: Optional[Callable[[], EventLedger]] = None,
     ):
         self._registry = registry or get_default_registry()
         self._history = history
         self._pjob_code = pjob_code
+        self._event_ledger = event_ledger
+        self._event_ledger_factory = event_ledger_factory
 
     def run(
         self,
@@ -232,6 +238,7 @@ class ActionsRunner:
         env: dict[str, str],
         workdir: Optional[str] = None,
         pin_env: Optional[dict[str, str]] = None,
+        event_ledger: Optional[EventLedger] = None,
     ) -> dict[str, str]:
         """Execute all preExec actions, return discovered variables.
 
@@ -420,10 +427,30 @@ class ActionsRunner:
                 if not prs:
                     raise SkipAction(f"No PRs found with label '{label}' in {repo}")
                 pr = self._select_pr(prs, repo)
+                active_ledger = event_ledger if event_ledger is not None else self._event_ledger
+                if active_ledger is None and self._event_ledger_factory is not None:
+                    try:
+                        active_ledger = self._event_ledger_factory()
+                    except Exception as exc:  # noqa: BLE001 - ledger recording is best-effort
+                        print(f"Warning: failed to open event ledger for scan_pr: {exc}")
+                if active_ledger is not None:
+                    try:
+                        envelope = normalize_scan_pr_event(repo, pr, label=label)
+                        if envelope is not None:
+                            active_ledger.record(envelope)
+                    except Exception as exc:  # noqa: BLE001 - ledger recording is best-effort
+                        print(f"Warning: failed to record scan_pr event to ledger: {exc}")
                 discovered["repo"] = repo
                 discovered["pr_number"] = str(pr.get("number") or "")
                 discovered["pr_title"] = pr.get("title") or ""
                 discovered["pr_url"] = pr.get("url") or ""
+                raw_sha = pr.get("headRefOid") or pr.get("head_sha") or ""
+                if (
+                    pr_number_ok(discovered["pr_number"])
+                    and isinstance(raw_sha, str)
+                    and is_valid_sha(raw_sha.strip())
+                ):
+                    discovered["head_sha"] = raw_sha.strip()
                 discovered["pr_diff"] = provider.fetch_diff(repo, discovered["pr_number"])
             elif action.type == "git_pull":
                 if not workdir:

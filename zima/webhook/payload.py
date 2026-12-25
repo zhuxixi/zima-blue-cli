@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import hmac
-import re
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import Optional
 
-# Untrusted webhook fields (repo, head_sha) flow into PJob template variables
-# via ``--set-var``. Reject anything outside these strict allow-lists so a
-# malformed/forgeable payload cannot inject template or shell metacharacters.
-# ``\Z`` (not ``$``) so a trailing newline can't sneak through the allow-list.
-# SHA-1 (40 hex) today; allow up to 64 hex for GitHub's SHA-256 object IDs.
-_VALID_REPO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
-_VALID_SHA = re.compile(r"^[0-9a-f]{7,64}\Z", re.IGNORECASE)
+from zima.events.envelope import EventEnvelope
+from zima.sources.github import (
+    _VALID_REPO,
+    _VALID_SHA,
+    is_valid_repo,
+    is_valid_sha,
+    verify_github_signature,
+)
 
 
 @dataclass
@@ -38,12 +36,7 @@ def verify_signature(payload: bytes, signature: str, secret: str) -> bool:
     secret) lives at the server/command layer, not here, so this function is
     only reached when a secret is configured. See ``zima.commands.webhook``.
     """
-    if not secret:
-        return True
-    if not signature:
-        return False
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), payload, sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return verify_github_signature(payload, signature, secret)
 
 
 def parse_pull_request_labeled(payload: dict) -> Optional[PullRequestLabeledEvent]:
@@ -74,11 +67,14 @@ def parse_pull_request_labeled(payload: dict) -> Optional[PullRequestLabeledEven
     if not isinstance(repo_obj, dict):
         return None
     repo = repo_obj.get("full_name")
-    if not isinstance(repo, str) or not _VALID_REPO.match(repo):
+    if not is_valid_repo(repo):
         return None
 
+    raw_num = pr.get("number", 0)
+    if isinstance(raw_num, bool):
+        return None
     try:
-        pr_number = int(pr.get("number", 0))
+        pr_number = int(raw_num)
     except (ValueError, TypeError):
         return None
     if pr_number <= 0:
@@ -88,7 +84,7 @@ def parse_pull_request_labeled(payload: dict) -> Optional[PullRequestLabeledEven
     if not isinstance(head, dict):
         return None
     head_sha = head.get("sha")
-    if not isinstance(head_sha, str) or not _VALID_SHA.match(head_sha):
+    if not is_valid_sha(head_sha):
         return None
 
     return PullRequestLabeledEvent(
@@ -102,15 +98,27 @@ def parse_pull_request_labeled(payload: dict) -> Optional[PullRequestLabeledEven
     )
 
 
-def is_valid_repo(value: str) -> bool:
-    """Return True if ``value`` is a well-formed ``owner/name`` repo identifier.
-
-    Centralizes the repo allow-list so payload parsing and CLI ``--repo``
-    validation share one rule (and one injection guard): only ``[A-Za-z0-9._-]``
-    around a single ``/``, anchored with ``\\Z`` so a trailing newline can't
-    sneak through.
-    """
-    return isinstance(value, str) and _VALID_REPO.match(value) is not None
+def envelope_to_pr_labeled_event(envelope: EventEnvelope) -> Optional[PullRequestLabeledEvent]:
+    """Project a GitHub ``pull_request.labeled`` :class:`EventEnvelope` into a legacy event."""
+    if envelope.source != "github" or envelope.event_type != "pull_request.labeled":
+        return None
+    data = envelope.payload
+    repo = data.get("repo")
+    head_sha = data.get("head_sha")
+    raw_num = data.get("pr_number")
+    if not is_valid_repo(repo) or not is_valid_sha(head_sha):
+        return None
+    if isinstance(raw_num, bool) or not isinstance(raw_num, int) or raw_num <= 0:
+        return None
+    return PullRequestLabeledEvent(
+        action=str(data.get("action") or "labeled"),
+        label_name=str(data.get("label") or "zima:needs-review"),
+        repo=repo,
+        pr_number=raw_num,
+        head_sha=head_sha,
+        draft=bool(data.get("draft", False)),
+        state=str(data.get("state") or "open"),
+    )
 
 
 def should_trigger_review(event: PullRequestLabeledEvent, skip_draft: bool = True) -> bool:
@@ -120,3 +128,15 @@ def should_trigger_review(event: PullRequestLabeledEvent, skip_draft: bool = Tru
     if skip_draft and event.draft:
         return False
     return True
+
+
+__all__ = [
+    "_VALID_REPO",
+    "_VALID_SHA",
+    "PullRequestLabeledEvent",
+    "envelope_to_pr_labeled_event",
+    "is_valid_repo",
+    "parse_pull_request_labeled",
+    "should_trigger_review",
+    "verify_signature",
+]

@@ -81,6 +81,8 @@ The core design is composability through seven YAML-based configuration types:
 - **`zima/providers/github.py`** — `GitHubProvider`: wraps `gh` CLI for label/comment/diff/scan_prs operations.
 - **`zima/models/actions.py`** — `PreExecAction` / `PostExecAction` / `ActionsConfig`: dataclasses for PJob pre-execution and post-execution automation.
 - **`zima/review/parser.py`** — `ReviewParser`: parses `<zima-review>` XML blocks from agent stdout into structured review results.
+- **`zima/sources/`** — `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), and built-in GitHub Webhook / `scan_pr` adapters (`github.py`) normalizing inbound events into `EventEnvelope` (#316).
+- **`zima/events/`** — `EventEnvelope` (`envelope.py`) and SQLite WAL `EventLedger` (`ledger.py`, `ZIMA_HOME/events.db`), inspected via `zima events` (#315).
 - **`zima/scenes.py`** — `Scene` dataclass, `load_scenes()` merges built-in scenes with user-defined `~/.zima/scenes.yaml`.
 - **`zima/daemon_runner.py`** — Entry point for detached daemon process (`python -m zima.daemon_runner`).
 - **`zima/core/daemon_scheduler.py`** — `DaemonScheduler`: 32-cycle PJob scheduling with stage timers, PJob spawn/kill, JSONL history.
@@ -136,6 +138,7 @@ zima pjob run <code>
 │   └── pjobs/                # PJob execution working directories (auto-cleaned)
 ├── history/
 │   └── pjobs.json           # Execution history (per-PJob records, max 100 each)
+├── events.db                 # SQLite WAL normalized event ledger (#315, #316)
 └── scenes.yaml                # User-defined quickstart scene overrides
 ```
 

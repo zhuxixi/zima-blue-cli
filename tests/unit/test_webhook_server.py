@@ -219,6 +219,11 @@ class TestTriggerRouting:
 class TestWebhookRequestHandler:
     """Tests for HTTP handler."""
 
+    @pytest.fixture(autouse=True)
+    def _isolate_home(self, isolated_zima_home):
+        """Keep webhook event ledger writes isolated from host ZIMA_HOME."""
+        yield
+
     def test_webhook_request_handler_is_base_handler(self):
         """WebhookRequestHandler is a BaseHTTPRequestHandler subclass."""
         assert issubclass(WebhookRequestHandler, BaseHTTPRequestHandler)

@@ -17,6 +17,7 @@ layers =
     zima.templates
     zima.execution
     zima.review
+    zima.sources
     zima.events
     zima.config
     zima.actions

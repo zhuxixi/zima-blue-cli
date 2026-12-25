@@ -97,7 +97,7 @@ def _reset_webhook_globals():
 
 
 @pytest.fixture
-def routed_webhook_server():
+def routed_webhook_server(isolated_zima_home):
     """Run a live ThreadingHTTPServer with HMAC verification and multi-repo routing."""
     handler = make_handler(
         routes=[
