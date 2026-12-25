@@ -76,7 +76,7 @@ The core design is composability through seven YAML-based configuration types:
 ### Key Layers
 
 - **`zima/cli.py`** — Typer CLI entry point. Registers subcommand groups. Has Windows UTF-8 fix.
-- **`zima/commands/`** — CLI subcommand implementations (agent, workflow, variable, env, pmg, pjob, schedule, daemon, webhook-server).
+- **`zima/commands/`** — CLI subcommand implementations (agent, workflow, variable, env, pmg, pjob, schedule, daemon, webhook-server, serve, service, events, queue).
 - **`zima/config/manager.py`** — `ConfigManager`: unified CRUD for all config types. Single class handles create/read/update/delete/list for every entity kind via `KINDS` set.
 - **`zima/models/`** — Dataclasses for each entity. `BaseConfig` provides common YAML load/save. `Metadata` has code/name/description.
 - **`zima/execution/executor.py`** — `PJobExecutor`: resolves ConfigBundle (agent+workflow+variable+env+pmg), renders template, builds command, executes subprocess, runs postExec actions.
@@ -95,6 +95,11 @@ The core design is composability through seven YAML-based configuration types:
 - **`zima/review/parser.py`** — `ReviewParser`: parses `<zima-review>` XML blocks from agent stdout into structured review results.
 - **`zima/sources/`** — `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), and built-in GitHub Webhook / `scan_pr` adapters (`github.py`) normalizing inbound events into `EventEnvelope` (#316).
 - **`zima/events/`** — `EventEnvelope` (`envelope.py`) and SQLite WAL `EventLedger` (`ledger.py`, `ZIMA_HOME/events.db`), inspected via `zima events` (#315).
+- **`zima/queue/`** — Persistent SQLite WAL dispatch queue (#317): `dispatch_queue` table lives in the same `ZIMA_HOME/events.db`; `DispatchWorker` (`dispatcher.py`) enforces a global concurrency cap (default 2) + per-task max attempts (default 3; statuses pending/running/done/failed/dead_letter), launching `python -m zima.execution.background_runner` per task; `zima queue status|list`.
+- **`zima/serve/`** — Unified cross-platform gateway (#312/#328): `zima serve` runs webhook routing + optional schedule + `DispatchWorker` in one process (foreground container mode, or detached `zima serve start|stop|status|logs` with PID/log under `~/.zima/serve/`); HTTP control plane `/health` + `/shutdown`, default port 8765 (`ZIMA_SERVE_PORT`).
+- **`zima/serve/healthcheck.py`** — Docker HEALTHCHECK entry (`python -m zima.serve.healthcheck`): loopback probe bypassing `HTTP_PROXY`/`ALL_PROXY`, validates the `zima-serve` control-plane JSON contract — images need no curl/wget (#313).
+- **`zima/serve/service.py` + `zima/commands/service.py`** — Host OS autostart wrappers (#314): `zima service render|install|uninstall|status` emits systemd `--user` units (Linux) / launchd LaunchAgents (macOS), both invoking `zima serve --foreground` with a shared 0600 env file `<ZIMA_HOME>/serve.env`; never touches legacy hand-maintained `zima-webhook`/`io.zima.webhook` services (`PROTECTED_SERVICE_STEMS`).
+- **`zima/execution/target_resolver.py`** — `ExecutionTarget` + PR dynamic-variable sanitization (#318): PR validation / alias reconciliation / #201 100k-byte cap and dedup+failure-guard target identity decoupled out of `PJobExecutor.execute()`; also supports generic non-PR `target_key`/`thread_key` executions.
 - **`zima/providers/github.py`** — `GitHubProvider`: wraps `gh` CLI for label add/remove, comment post, PR diff fetch.
 - **`zima/models/actions.py`** — `PostExecAction` / `ActionsConfig`: dataclasses for PJob post-execution automation.
 - **`zima/scenes.py`** — `Scene` dataclass + `load_scenes()`: merges built-in scenes with user-defined `~/.zima/scenes.yaml` for quickstart wizard.
@@ -141,7 +146,9 @@ zima pjob run <code>
 │   └── pjobs/                # PJob execution working directories (auto-cleaned)
 ├── state/
 │   └── failure-guard/       # Failure-guard streak/cooldown state per (pjob, repo, pr, head) target (#202)
-├── events.db                 # SQLite WAL normalized event ledger (#315, #316)
+├── serve/                    # zima serve runtime (serve.pid, serve.log), isolated from legacy daemon/ (#312)
+├── serve.env                 # 0600 env file shared by zima service host wrappers (#314)
+├── events.db                 # SQLite WAL event ledger + dispatch_queue store (#315–#317)
 └── history/
     ├── pjobs.json           # Execution history (per-PJob records, max 100 each)
     └── pjobs/<code>/<execution_id>.json   # Runtime state files (per-execution, written at start + updated on completion)
@@ -175,6 +182,10 @@ Customizable via `ZIMA_HOME` env var.
 - **pi skill scripts** have contract tests under `tests/unit/` (`test_wait_cr.py`, `test_cr_batch_*.py`) run by the main pytest suite/CI — run them when editing `pi/*/scripts/*.py`; the cr-batch skill's `*.md` docs are contract-locked too (`TestModelDispatchDocs` reads every `*.md` under `pi/github-code-review-batch/` and fails on hardcoded model names — dispatch is env-driven via `PI_CR_FAST_MODEL` (fast tier) / `PI_CR_STRONG_MODEL` (strong tier), `flow.md` Step 4 preflight is the single source of truth; `TestModelTieringDocs` (#224) slices the tiering sections of `flow.md`/`delta-review.md`/`edge-cases.md` on literal markers, so rewording those section titles breaks tests)
 - **cr-batch skill docs ship in two synced copies** — `pi/github-code-review-batch/` and `plugins/pr-automation/skills/github-code-review-batch/` (cc plugin): edit both together; the #225 single two-phase checker shape is contract-locked in both (`TestCheckerMergeDocs` / `TestCcCheckerMergeDocs`, which also enforces byte-identical checker prompt sections — legacy dual-checker tokens like `claude-checker-1/2` fail)
 - **cc plugin cr-batch copy** has its own contract gate `tests/unit/test_cr_batch_plugin_contracts.py` (subprocess black-box: trigger phrases / `Status:` 3-state enum / `<zima-review>` trailer / `cc-cr-meta` round-trip + `run_tool_layer.py --files` smoke) — run it when editing `plugins/pr-automation/skills/github-code-review-batch/scripts/*.py`; it locks cc contracts only, no byte parity with the pi version
+- **antigravity cr-batch 是薄封装、不是第三份同步副本**（#301/#327）：`antigravity/skills/github-code-review-batch/scripts/run_cr_script.py` 只做 SSOT 分发到 `pi/github-code-review-batch/scripts/` 并自动注入 `agy-cr-meta` / `Generated with Antigravity`——改 pi scripts 即自动生效，无需三处同步；契约门 `tests/unit/test_cr_batch_antigravity_contracts.py`
+- **cr-batch round 策略**（#326/#327）：`issue_policy.py` 实现 review-round 衰减 / 非 runtime 评论分层 / delta 门 / advisory cap；单测门 `tests/unit/test_cr_batch_issue_policy.py` + `test_cr_batch_contracts.py`（pi 与 cc 两副本各自跑）
+- **serve/queue/sources/events/target_resolver 子系统**各有专属单测+集成门（`test_service.py`、`test_serve_*.py`、`test_queue_*.py`、`test_events_*.py`、`test_sources_*.py`、`test_webhook_control_plane.py`、`test_webhook_event_ledger.py`、`test_target_resolver.py`、`test_queue_dispatcher.py`）——改这些子系统先跑同名测试文件
+- **Docker 工件**（`Dockerfile` / `.dockerignore` / `examples/docker/`）由 `tests/unit/test_docker_artifacts.py` 把关（#313）——改镜像或 compose 同步更新该测试
 - **`examples/auto-merge/auto-merge-guarded.py`** (standalone example, see Project Overview) has tests under `tests/unit/` (`test_auto_merge_guarded.py`, loads the hyphen-named script via importlib) run by the main pytest suite/CI — run them when editing the script
 - **`tests/integration/test_examples_validate.py`** (#235) validates the `examples/webhook` and `examples/sdd` packs in CI: every YAML installed into an isolated ZIMA_HOME and parsed through the domain models, plus strict render (StrictUndefined + sentinel values) of every example PJob template; per-pack entity counts are pinned in the test's `SCENES` dict — changing a pack's composition means updating it
 - **`scripts/generate_cli_docs.py`** (#234) has tests under `tests/unit/test_generate_cli_docs.py` + `tests/integration/test_generate_cli_docs_smoke.py` (real-app smoke) — run them when editing the generator
@@ -216,7 +227,7 @@ To add a new **Configuration Entity**:
 ### Architecture Governance (dependency direction)
 
 - `.arch-governance.yml` 是依赖方向的单一事实源；改它而非 `.importlinter`（后者由前者生成，CI 的 `uv run lint-imports` 读它），详见 ADR-005
-- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`serve`→`daemon_runner|webhook`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
+- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`serve`→`daemon_runner|webhook`→`queue`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`sources`→`events`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
 - `zima.models` 是框架无关的领域核（最内层）：禁止 import `subprocess`/`jinja2`/`requests`/`typer`/`rich`（`yaml`/`platform` 刻意不禁）
 - 框架 IO 走 `zima/execution` 适配层（`secret_resolver.py` 解密钥、`template_renderer.py` 渲染 jinja2）；`models` 经 `models/ports.py` 的 `ConfigStore` Protocol 依赖抽象，不直接依赖具体 `ConfigManager`
 - 内置 github provider 走 entry-point（`pyproject.toml` 的 `zima.action_providers`）注册，`actions` 层不 import `providers`
@@ -236,6 +247,7 @@ PR 评论有三个独立 API，不同 CR 工具用不同 API 提交，获取完�
 - Windows taskkill: 加 `/T` 杀整个进程树（PJob 子进程不会随 daemon 一起死）
 - 新增运行时路径必须用 `get_zima_home()` 而非 `Path.home() / ".zima"`（ZIMA_HOME env var）
 - Agent subprocesses are started with `start_new_session=True` (own process group). Terminate them only through `zima.execution.process_control.terminate_process` (POSIX `killpg` / Windows `taskkill /T`); never hand-write terminate→wait→kill. Check liveness only via `history._is_pid_alive` (never `os.kill(pid, 0)` — on Windows it kills the target).
+- 长驻进程 reap 已退出的直接子进程必须保 pgid 语义（#329）：daemon 在 `_sleep` 间隙跑 `_reap_finished_pjobs`，POSIX 上先 `process_control._group_gone(pid)` 确认进程组已空才从 `active_pjobs` 摘除（否则 killpg 目标丢失、同 pgid 孙进程逃逸）；webhook 侧用 reaper 守护线程（见 Webhook Server 节）
 
 ### Execution Dedup（同 PR 重复审查防护）
 
@@ -261,11 +273,15 @@ Polling-path executions (daemon, no `head_sha` pin) collapse into a `--nohead` b
 - `webhook-server` 默认 fail-closed：必须设 `--secret` 或 `ZIMA_WEBHOOK_SECRET`；`--allow-no-secret` 仅限本地 loopback 调试
 - `--secret` 是 hidden option（避免出现在 `ps` / `/proc/<pid>/cmdline`），优先用 `ZIMA_WEBHOOK_SECRET` env var；`--smee-url` 做 SSRF 防护（仅允许 https smee.io），且**强制**要求 secret（smee channel 公开可读、可伪造）
 - smee 事件无 rawBody 时转发器会用 secret 对 `json.dumps(body)` 重签再转发（#150）：此时 HMAC 只认证「经本地转发器」而非「GitHub 来源」；smee channel 公开可读，任何知道 channel URL 的人都能注入伪造事件触发 CR PJob（护栏：仅 zima:needs-review 标签事件、repo 白名单、60s 去重、触发自己的 PJob）。要端到端认证 GitHub 来源需用公网直投（GitHub → server，不经 smee）
-- 触发的 PJob 经 `zima pjob run`（background_runner）后台执行，fire-and-forget，用 `zima pjob ps` 查看；agent 并发由 daemon 管，webhook 不做并发上限
+- 触发的 PJob 经 `zima pjob run`（background_runner）后台执行，fire-and-forget，用 `zima pjob ps` 查看；agent 并发由 daemon 管，standalone webhook-server 不做并发上限
 - repo / head_sha 经严格 allow-list 校验后才传入 PJob `--set-var`（防模板注入）；同一 (event, pjob_code) 在 60s 窗口内去重，部分失败时仅该 code 不标记、可被 GitHub 重投重跑
 - 触发时额外注入 `pr_number`（兼容别名 `pr`）pin 具体 PR：preExec `scan_pr` 命中 pin 走快路径，跳过 `gh pr list` 重扫/新鲜度过滤（GitHub 搜索索引滞后数秒，会漏掉刚触发本 run 的标签 → 误 SkipAction），但信任 pin 前必须经 `verify_pr_label`（`gh pr view --json labels` 直查 API）复验标签，伪造 pin → SkipAction；无 pin 的 daemon 轮询路径不变
 - smee SSE 僵尸连接看门狗：smee.io keep-alive ping 帧（空 `data: {}`）直接跳过不转发；每 300s 向 channel 自 POST `_zima_probe` 探针事件，120s 内无回声（EventBus 脱落）则关闭重连，探针回声由读循环消费、绝不转发进 webhook
 - 多仓库路由：`--repo`（repeatable）与 `--pjob` 按序 1:1 配对（`--pjob A --repo X --pjob B --repo Y`），事件只触发 `repo` 匹配的 PJob（大小写不敏感），未匹配 repo 的事件忽略且记日志、不广播 → 单实例可服务多仓库（共用一个 smee channel）。完全不传 `--repo` 保留广播模式（向后兼容）；一旦传任何 `--repo`，计数必须等于 `--pjob` 否则报错。路由逻辑在 `server.py::trigger_pjobs` 经 `PjobRoute(code, repo|None)` 实现，`payload.py` 的 `should_trigger_review` 只管事件合法性（不感知 repo 绑定）
+- `/health`（GET）+ `/shutdown`（POST）控制平面与 SIGTERM 优雅关停（#324）：有界等待 in-flight handler 排空后才退出；handler 永不向 GitHub 返回 500（内部错误一律 200 + stderr 日志）
+- 入站事件先经 EventSource 归一为 `EventEnvelope` 写入 SQLite ledger 再触发（#315/#316）；ledger 写失败只记日志、绝不阻塞触发
+- `zima serve` 网关下触发的 PJobs 进持久 dispatch queue（`DispatchWorker`，全局并发上限默认 2、可 `--max-concurrency`），不再 fire-and-forget；standalone `webhook-server` 保持上条直接 spawn 路径
+- 非阻塞 child reaper 守护线程（`zima-webhook-reaper`，#313）：spawn 出的 background_runner wrapper 退出后立即被 reap，不会滞留 zombie；有活跃子进程时切快轮询节奏（`_reaper_wake` event 唤醒）
 
 ## Documentation
 
