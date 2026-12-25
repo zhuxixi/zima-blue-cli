@@ -345,6 +345,38 @@ spec:
       description: PR diff content
 """
 
+ROUTE_EXAMPLE = """\
+apiVersion: zima.io/v1
+kind: Route
+metadata:
+  code: github-cr-route
+  name: "GitHub PR Review Route"
+  description: "Route zima:needs-review PR events from allowed actors"
+spec:
+  enabled: true
+  priority: 100
+  stopOnMatch: false
+  match:
+    source: github
+    eventTypes:
+      - pull_request.labeled
+    repos:
+      - owner/repo
+    payload:
+      label: zima:needs-review
+  auth:
+    allowedActors:
+      - owner
+    allowAnyActor: false
+  target:
+    pjob: reviewer
+    variables:
+      repo: "{{ payload.repo }}"
+      pr_number: "{{ payload.pr_number }}"
+      pr: "{{ payload.pr_number }}"
+      head_sha: "{{ payload.head_sha }}"
+"""
+
 EXAMPLES = {
     "agent": {
         "my-agent": AGENT_EXAMPLE,
@@ -357,6 +389,7 @@ EXAMPLES = {
     "pmg": {"my-pmg": PMG_EXAMPLE},
     "pjob": {"my-job": PJOB_EXAMPLE, "reviewer": REVIEWER_PJOB},
     "schedule": {"daily-32": SCHEDULE_EXAMPLE},
+    "route": {"github-cr-route": ROUTE_EXAMPLE},
 }
 
-VALID_KINDS = {"Agent", "Workflow", "Variable", "Env", "PMG", "PJob", "Schedule"}
+VALID_KINDS = {"Agent", "Workflow", "Variable", "Env", "PMG", "PJob", "Schedule", "Route"}

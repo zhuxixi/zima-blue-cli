@@ -57,6 +57,7 @@ def _build_validated_config(
     skip_draft: bool,
     schedule: Optional[str],
     max_concurrency: Optional[int] = None,
+    route_codes: Optional[List[str]] = None,
 ) -> GatewayConfig:
     routes, route_errors = build_routes(pjob, repo)
     if route_errors:
@@ -68,6 +69,7 @@ def _build_validated_config(
         port=port,
         host=host,
         routes=routes,
+        route_codes=list(route_codes or []),
         secret=secret,
         allow_no_secret=allow_no_secret,
         skip_draft=skip_draft,
@@ -103,6 +105,11 @@ def serve_callback(
         [],
         "--repo",
         help="Repo (owner/name) paired 1:1 with --pjob; omit for broadcast mode",
+    ),
+    route: List[str] = typer.Option(
+        [],
+        "--route",
+        help="Declarative Route config code to evaluate for inbound events (repeatable)",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
     port: int = typer.Option(
@@ -208,6 +215,7 @@ def serve_callback(
         skip_draft=skip_draft,
         schedule=schedule,
         max_concurrency=max_concurrency,
+        route_codes=route,
     )
 
     display_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
@@ -244,6 +252,11 @@ def start_cmd(
         [],
         "--repo",
         help="Repo (owner/name) paired 1:1 with --pjob; omit for broadcast mode",
+    ),
+    route: List[str] = typer.Option(
+        [],
+        "--route",
+        help="Declarative Route config code to evaluate for inbound events (repeatable)",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
     port: int = typer.Option(
@@ -294,6 +307,7 @@ def start_cmd(
         skip_draft=skip_draft,
         schedule=schedule,
         max_concurrency=max_concurrency,
+        route_codes=route,
     )
     result = start_gateway(cfg, startup_timeout=timeout)
     if not result.ok:

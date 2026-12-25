@@ -127,6 +127,16 @@ commands:
     description: "List tasks stored in the persistent dispatch queue"
   "zima queue status":
     description: "Show aggregate counts and active thread locks in the dispatch queue"
+  "zima route":
+    description: "Inspect, validate, and dry-run test declarative event routing rules"
+  "zima route list":
+    description: "List configured declarative event routes sorted by priority"
+  "zima route show":
+    description: "Show details of a declarative event route configuration"
+  "zima route test":
+    description: "Offline dry-run explaining which route matches or rejects a ledger event"
+  "zima route validate":
+    description: "Validate one or all declarative event route configurations"
   "zima schedule":
     description: "Schedule management - daemon cycle configuration"
   "zima schedule create":

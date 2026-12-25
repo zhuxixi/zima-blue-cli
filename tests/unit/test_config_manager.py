@@ -30,6 +30,7 @@ class TestConfigManagerBasics(TestIsolator):
             "pmg",
             "pjob",
             "schedule",
+            "route",
         }
 
 

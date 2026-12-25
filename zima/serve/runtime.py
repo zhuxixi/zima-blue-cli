@@ -15,9 +15,15 @@ from urllib.parse import urlparse
 
 from zima.config.manager import ConfigManager
 from zima.core.daemon_scheduler import DaemonScheduler
+from zima.models.route import RouteConfig
 from zima.models.schedule import ScheduleConfig
 from zima.queue.dispatcher import DispatchWorker
 from zima.queue.store import MAX_CONCURRENCY_LIMIT, DispatchQueueStore
+from zima.router.engine import (
+    RouteEngine,
+    compile_legacy_pjob_routes,
+    load_routes_from_config,
+)
 from zima.utils import get_zima_home, validate_code_with_error
 from zima.webhook.payload import is_valid_repo
 from zima.webhook.server import PjobRoute, _is_loopback_address, run_server
@@ -33,6 +39,7 @@ class GatewayConfig:
     port: int = 8765
     host: str = "127.0.0.1"
     routes: list[PjobRoute] = field(default_factory=list)
+    route_codes: list[str] = field(default_factory=list)
     secret: Optional[str] = None
     allow_no_secret: bool = False
     skip_draft: bool = True
@@ -43,8 +50,8 @@ class GatewayConfig:
 
     @property
     def webhook_enabled(self) -> bool:
-        """Return True when at least one webhook PJob route is configured."""
-        return bool(self.routes)
+        """Return True when at least one legacy --pjob or declarative --route is configured."""
+        return bool(self.routes or self.route_codes)
 
 
 def validate_bind_host(host: str) -> tuple[bool, bool, str]:
@@ -146,8 +153,8 @@ def validate_gateway_config(
                 f"expected an integer between 1 and {MAX_CONCURRENCY_LIMIT}"
             )
 
-    if not cfg.routes and not cfg.schedule:
-        errors.append("At least one of --pjob or --schedule is required")
+    if not cfg.webhook_enabled and not cfg.schedule:
+        errors.append("At least one of --pjob, --route, or --schedule is required")
 
     for route in cfg.routes:
         is_valid, err = validate_code_with_error(route.code)
@@ -159,9 +166,25 @@ def validate_gateway_config(
                 "(letters, digits, '.', '_', '-' only)."
             )
 
+    if cfg.route_codes:
+        store = config_store if config_store is not None else ConfigManager()
+        for r_code in cfg.route_codes:
+            is_valid, err = validate_code_with_error(r_code)
+            if not is_valid:
+                errors.append(f"Invalid --route code '{r_code}': {err}")
+            elif not store.config_exists("route", r_code):
+                errors.append(f"Route '{r_code}' not found")
+            else:
+                try:
+                    route_cfg = RouteConfig.from_dict(store.load_config("route", r_code))
+                    for r_err in route_cfg.validate():
+                        errors.append(f"Route '{r_code}': {r_err}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"Failed to load route '{r_code}': {exc}")
+
     if cfg.smee_url:
-        if not cfg.routes:
-            errors.append("--smee-url requires at least one --pjob")
+        if not cfg.webhook_enabled:
+            errors.append("--smee-url requires at least one --pjob or --route")
         ok, serr = validate_smee_url(cfg.smee_url)
         if not ok:
             errors.append(f"Invalid --smee-url: {serr}")
@@ -172,9 +195,9 @@ def validate_gateway_config(
                 "who discovers the channel URL can forge events."
             )
 
-    if cfg.routes and not cfg.secret and not cfg.allow_no_secret:
+    if cfg.webhook_enabled and not cfg.secret and not cfg.allow_no_secret:
         errors.append(
-            "A webhook secret is required when --pjob is enabled (set --secret or the "
+            "A webhook secret is required when --pjob or --route is enabled (set --secret or the "
             "ZIMA_WEBHOOK_SECRET env var). Pass --allow-no-secret only for local loopback testing."
         )
 
@@ -349,6 +372,12 @@ def run_gateway(
             max_concurrency=cfg.max_concurrency,
         )
 
+    route_engine: Optional[RouteEngine] = None
+    if cfg.route_codes:
+        declarative = load_routes_from_config(store, codes=cfg.route_codes)
+        legacy_compiled = compile_legacy_pjob_routes(cfg.routes)
+        route_engine = RouteEngine(declarative + legacy_compiled)
+
     stop_event = threading.Event()
     smee_state = reset_smee_state(enabled=bool(cfg.smee_url))
 
@@ -413,6 +442,7 @@ def run_gateway(
             health_extra=_health_extra,
             stop_event=stop_event,
             dispatcher=dispatcher,
+            route_engine=route_engine,
         )
     finally:
         stop_event.set()

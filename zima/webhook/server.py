@@ -16,8 +16,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, ClassVar, Iterator, Optional
 
 from zima import get_version
+from zima.events.envelope import EventEnvelope
 from zima.events.ledger import EventLedger, get_events_db_path
 from zima.queue.dispatcher import DispatchWorker
+from zima.router.audit import RouteAuditStore
+from zima.router.engine import MatchedRoute, RouteEngine
 from zima.sources.base import EventSource
 from zima.sources.exceptions import SourceNotFoundError, SourcePayloadError
 from zima.sources.github import GitHubWebhookSource
@@ -284,6 +287,75 @@ def enqueue_pjobs(
     return statuses
 
 
+def dispatch_matched_routes(
+    envelope: EventEnvelope,
+    matched_routes: list[MatchedRoute],
+    *,
+    dispatcher: Optional[DispatchWorker] = None,
+    event_id_override: Optional[str] = None,
+) -> dict[str, str]:
+    """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess."""
+    _reap_children()
+    statuses: dict[str, str] = {}
+    dispatch_event_id = event_id_override or envelope.event_id
+    for matched in matched_routes:
+        code = matched.pjob_code
+        dedup_key = f"route:{envelope.idempotency_key}#{code}"
+        with _state_lock:
+            last = _recent_events.get(dedup_key)
+            is_dup = last is not None and time.monotonic() - last < _DEDUP_WINDOW
+        if is_dup:
+            statuses[code] = "duplicate"
+            continue
+
+        safe_vars = {
+            k: str(v).replace("\x00", "")
+            for k, v in matched.variables.items()
+            if isinstance(k, str) and k and "=" not in k and "\x00" not in k
+        }
+        if dispatcher is not None:
+            try:
+                dispatcher.enqueue(
+                    thread_key=envelope.thread_key,
+                    pjob_code=code,
+                    variables=safe_vars,
+                    event_id=dispatch_event_id,
+                )
+                statuses[code] = "queued"
+                with _state_lock:
+                    _recent_events[dedup_key] = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                statuses[code] = f"error: {exc}"
+                print(f"[webhook] failed to enqueue pjob {code}: {exc}", file=sys.stderr)
+            continue
+
+        args = [sys.executable, "-m", "zima", "pjob", "run", code]
+        for k, v in safe_vars.items():
+            args.append(f"--set-var={k}={v}")
+        try:
+            popen_kwargs: dict = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = (
+                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(args, **popen_kwargs)
+            with _state_lock:
+                _spawned_processes.append(proc)
+                _recent_events[dedup_key] = time.monotonic()
+            _reaper_wake.set()
+            statuses[code] = "ok"
+        except (FileNotFoundError, OSError) as exc:
+            statuses[code] = f"error: {exc}"
+            print(f"[webhook] failed to spawn zima for pjob {code}: {exc}", file=sys.stderr)
+    return statuses
+
+
 def _is_loopback_address(host: Optional[str]) -> bool:
     """Return True iff ``host`` is a loopback IP address (fail-closed)."""
     if not host or not isinstance(host, str):
@@ -453,8 +525,11 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     event_source: ClassVar[Optional[EventSource]] = None
     event_ledger: ClassVar[Optional[EventLedger]] = None
     dispatcher: ClassVar[Optional[DispatchWorker]] = None
+    route_engine: ClassVar[Optional[RouteEngine]] = None
+    route_audit_store: ClassVar[Optional[RouteAuditStore]] = None
     _lazy_ledger_lock: ClassVar[threading.Lock] = threading.Lock()
     _lazy_ledger_cache: ClassVar[Optional[tuple[str, EventLedger]]] = None
+    _lazy_audit_cache: ClassVar[Optional[tuple[str, RouteAuditStore]]] = None
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default logging."""
@@ -587,6 +662,20 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             cls._lazy_ledger_cache = (key, ledger)
             return ledger
 
+    def _resolve_route_audit_store(self) -> RouteAuditStore:
+        if self.route_audit_store is not None:
+            return self.route_audit_store
+        db_path = get_events_db_path()
+        key = str(db_path)
+        cls = type(self)
+        with cls._lazy_ledger_lock:
+            cached = cls._lazy_audit_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            store = RouteAuditStore(db_path=db_path)
+            cls._lazy_audit_cache = (key, store)
+            return store
+
     def _handle_webhook_post(self) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
@@ -635,13 +724,45 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, ignored_body)
                 return
 
+            persisted_event_id = envelope.event_id
             try:
-                self._resolve_event_ledger().record(envelope)
+                record_res = self._resolve_event_ledger().record(envelope)
+                if record_res.is_duplicate and record_res.existing_event_id:
+                    persisted_event_id = record_res.existing_event_id
             except Exception as ledger_exc:  # noqa: BLE001 - ledger failure must not block delivery
                 print(
                     f"[webhook] failed to record event {envelope.event_id} to ledger: {ledger_exc}",
                     file=sys.stderr,
                 )
+
+            if self.route_engine is not None:
+                evaluation = self.route_engine.evaluate(envelope)
+                try:
+                    self._resolve_route_audit_store().record_evaluation(
+                        evaluation, event_id_override=persisted_event_id
+                    )
+                except Exception as audit_exc:  # noqa: BLE001
+                    print(
+                        f"[webhook] failed to record route audit for {persisted_event_id}: "
+                        f"{audit_exc}",
+                        file=sys.stderr,
+                    )
+                event = envelope_to_pr_labeled_event(envelope)
+                if event is not None and self.on_event and evaluation.matched:
+                    self.on_event(event)
+                statuses = dispatch_matched_routes(
+                    envelope,
+                    list(evaluation.matched),
+                    dispatcher=self.dispatcher,
+                    event_id_override=persisted_event_id,
+                )
+                body: dict = {"triggered": list(statuses.keys())}
+                if statuses:
+                    body["statuses"] = statuses
+                if evaluation.denied:
+                    body["denied"] = [d.route_code for d in evaluation.denied]
+                self._send_json(200, body)
+                return
 
             event = envelope_to_pr_labeled_event(envelope)
             if event is None:
@@ -677,6 +798,8 @@ def make_handler(
     event_source: Optional[EventSource] = None,
     event_ledger: Optional[EventLedger] = None,
     dispatcher: Optional[DispatchWorker] = None,
+    route_engine: Optional[RouteEngine] = None,
+    route_audit_store: Optional[RouteAuditStore] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -696,8 +819,11 @@ def make_handler(
             "event_source": event_source,
             "event_ledger": event_ledger,
             "dispatcher": dispatcher,
+            "route_engine": route_engine,
+            "route_audit_store": route_audit_store,
             "_lazy_ledger_lock": threading.Lock(),
             "_lazy_ledger_cache": None,
+            "_lazy_audit_cache": None,
         },
     )
 
@@ -720,6 +846,8 @@ def run_server(
     event_source: Optional[EventSource] = None,
     event_ledger: Optional[EventLedger] = None,
     dispatcher: Optional[DispatchWorker] = None,
+    route_engine: Optional[RouteEngine] = None,
+    route_audit_store: Optional[RouteAuditStore] = None,
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -744,6 +872,8 @@ def run_server(
         event_source=event_source,
         event_ledger=event_ledger,
         dispatcher=dispatcher,
+        route_engine=route_engine,
+        route_audit_store=route_audit_store,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single

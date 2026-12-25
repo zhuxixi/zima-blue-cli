@@ -29,7 +29,7 @@ class ConfigManager:
     """
 
     # Supported configuration kinds
-    KINDS = {"agent", "workflow", "variable", "env", "pmg", "pjob", "schedule"}
+    KINDS = {"agent", "workflow", "variable", "env", "pmg", "pjob", "schedule", "route"}
 
     def __init__(self, config_dir: Optional[Path] = None):
         """
