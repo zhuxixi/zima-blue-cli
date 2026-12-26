@@ -127,6 +127,7 @@
 
 ### Fixes
 
+- **skill (session-finalize / github-issue-driven)**: 补齐 #343 三项边界文案并消除成熟库 200 条上限假阳性弹窗——同步 `antigravity/skills/github-issue-driven/SKILL.md` 步 6 为默认置信度驱动口径，明确 `session-finalize` 第 2 段「非用户主动触发（上游技能自动调用）」走 fail-closed 暂停确认、第 3.1 段无 `session_file` 仅凭标题唯一命中老笔记（及多条命中）仍弹窗三选一绝不静默覆写，并将第 3.1 段 200 条上限升级为「统一本地时区比较第 200 条 `created` 与本会话起始时间（`first_ts_display`）」的窗口覆盖判定（#346）
 - **skill (session-finalize)**: `session_journey.py` now reports `duration_*` / `active_*` (idle gaps
   removed via `--idle-threshold`, default 600s) / `first_user_ts` / `last_user_ts` / `max_gap_*` and
   renders timestamps in local time by default (`--tz local|utc`); the SKILL.md journey template reads
