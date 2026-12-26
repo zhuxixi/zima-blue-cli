@@ -1,0 +1,29 @@
+apiVersion: zima.io/v1
+kind: Workflow
+metadata:
+  code: ops-triage-workflow
+  name: Ops Triage Workflow
+  description: Read projected thread-context.md and summarize incident actions
+spec:
+  variables:
+    - name: channel
+      type: string
+      required: true
+    - name: thread_id
+      type: string
+      required: true
+    - name: message_text
+      type: string
+      required: false
+  template: |
+    # Incident Triage Request
+
+    - Channel: {{ channel }}
+    - Thread ID: {{ thread_id }}
+    - Thread Key: {{ thread_key }}
+    - Trigger Event: {{ trigger_event_id }}
+    - Latest Message: {{ message_text }}
+
+    Read the full chronological thread history from `{{ thread_context_file }}`
+    (structured JSON also available at `{{ thread_context_json_file }}`) and propose
+    the next concrete diagnostic step without repeating prior messages.

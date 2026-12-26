@@ -1,0 +1,12 @@
+apiVersion: zima.io/v1
+kind: Agent
+metadata:
+  code: ops-triage-agent
+  name: Ops Triage Agent
+  description: Generic agent for handling non-GitHub webhook thread alerts
+spec:
+  type: pi
+  parameters:
+    workDir: "."
+    mode: text
+    thinking: medium

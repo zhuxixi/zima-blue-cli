@@ -6,17 +6,19 @@ import ipaddress
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Callable, ClassVar, Iterator, Optional
 
 from zima import get_version
-from zima.events.envelope import EventEnvelope
+from zima.events.envelope import EventEnvelope, now_utc_iso
 from zima.events.ledger import EventLedger, get_events_db_path
 from zima.queue.dispatcher import DispatchWorker
 from zima.router.audit import RouteAuditStore
@@ -303,6 +305,56 @@ def _build_mandate_scope(matched: MatchedRoute, envelope: EventEnvelope) -> dict
     return scope
 
 
+_DISPATCH_DEDUP_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS webhook_dispatches (
+    event_id TEXT NOT NULL,
+    pjob_code TEXT NOT NULL,
+    dispatched_at TEXT NOT NULL,
+    PRIMARY KEY (event_id, pjob_code)
+);
+"""
+
+
+def _has_persisted_dispatch(db_path: Path, event_id: str, pjob_code: str) -> bool:
+    """Return True iff ``(event_id, pjob_code)`` was previously dispatched successfully."""
+    if not db_path.exists():
+        return False
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=15.0)) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM webhook_dispatches WHERE event_id = ? AND pjob_code = ? LIMIT 1",
+                (event_id, pjob_code),
+            ).fetchone()
+            return row is not None
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return False
+        raise
+
+
+def _record_persisted_dispatch(db_path: Path, event_id: str, pjob_code: str) -> None:
+    """Persist successful ``(event_id, pjob_code)`` dispatch for cross-restart deduplication."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)) as conn:
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(_DISPATCH_DEDUP_SCHEMA_SQL)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO webhook_dispatches (event_id, pjob_code, dispatched_at)
+                VALUES (?, ?, ?)
+                """,
+                (event_id, pjob_code, now_utc_iso()),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
 def dispatch_matched_routes(
     envelope: EventEnvelope,
     matched_routes: list[MatchedRoute],
@@ -310,18 +362,40 @@ def dispatch_matched_routes(
     dispatcher: Optional[DispatchWorker] = None,
     event_id_override: Optional[str] = None,
     extra_vars_by_route: Optional[dict[str, dict[str, str]]] = None,
+    ledger_duplicate: bool = False,
+    dispatch_db_path: Optional[Path] = None,
 ) -> dict[str, str]:
-    """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess."""
+    """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess.
+
+    Cross-restart deduplication (via ``webhook_dispatches`` in SQLite) is applied per
+    ``(event_id, pjob_code)`` only for non-GitHub delivery-ID sources and only after a
+    prior dispatch succeeded, so failed enqueues/spawns remain retryable on redelivery
+    and GitHub's 60s in-memory re-label semantics stay unchanged.
+    """
     _reap_children()
     statuses: dict[str, str] = {}
     dispatch_event_id = event_id_override or envelope.event_id
     extra_map = extra_vars_by_route or {}
+    use_persistent_dedup = envelope.source != "github" and dispatch_db_path is not None
     for matched in matched_routes:
         code = matched.pjob_code
         dedup_key = f"route:{envelope.idempotency_key}#{code}"
         with _state_lock:
             last = _recent_events.get(dedup_key)
             is_dup = last is not None and time.monotonic() - last < _DEDUP_WINDOW
+        if (
+            not is_dup
+            and use_persistent_dedup
+            and ledger_duplicate
+            and dispatch_db_path is not None
+        ):
+            try:
+                is_dup = _has_persisted_dispatch(dispatch_db_path, dispatch_event_id, code)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[webhook] failed to check persisted dispatch for {dispatch_event_id}/{code}: {exc}",
+                    file=sys.stderr,
+                )
         if is_dup:
             statuses[code] = "duplicate"
             continue
@@ -346,6 +420,15 @@ def dispatch_matched_routes(
                 statuses[code] = "queued"
                 with _state_lock:
                     _recent_events[dedup_key] = time.monotonic()
+                if use_persistent_dedup and dispatch_db_path is not None:
+                    try:
+                        _record_persisted_dispatch(dispatch_db_path, dispatch_event_id, code)
+                    except Exception as rec_exc:  # noqa: BLE001
+                        print(
+                            f"[webhook] failed to record persisted dispatch for "
+                            f"{dispatch_event_id}/{code}: {rec_exc}",
+                            file=sys.stderr,
+                        )
             except Exception as exc:  # noqa: BLE001
                 statuses[code] = f"error: {exc}"
                 print(f"[webhook] failed to enqueue pjob {code}: {exc}", file=sys.stderr)
@@ -370,6 +453,15 @@ def dispatch_matched_routes(
             with _state_lock:
                 _spawned_processes.append(proc)
                 _recent_events[dedup_key] = time.monotonic()
+            if use_persistent_dedup and dispatch_db_path is not None:
+                try:
+                    _record_persisted_dispatch(dispatch_db_path, dispatch_event_id, code)
+                except Exception as rec_exc:  # noqa: BLE001
+                    print(
+                        f"[webhook] failed to record persisted dispatch for "
+                        f"{dispatch_event_id}/{code}: {rec_exc}",
+                        file=sys.stderr,
+                    )
             _reaper_wake.set()
             statuses[code] = "ok"
         except (FileNotFoundError, OSError) as exc:
@@ -633,7 +725,16 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._handle_shutdown_post()
             return
 
-        if self.path != "/webhook":
+        source_name: Optional[str] = None
+        if self.path == "/webhook":
+            source_name = None
+        elif self.path.startswith("/webhook/"):
+            candidate = self.path[len("/webhook/") :].strip("/")
+            if not candidate or "/" in candidate or "?" in candidate:
+                self._send_json(404, {"error": "not found"})
+                return
+            source_name = candidate
+        else:
             self._send_json(404, {"error": "not found"})
             return
 
@@ -641,7 +742,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "webhook disabled"})
             return
 
-        self._handle_webhook_post()
+        self._handle_webhook_post(source_name=source_name)
 
     def _handle_shutdown_post(self) -> None:
         client_ip = self.client_address[0] if self.client_address else None
@@ -664,7 +765,11 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"status": "shutting_down"})
         self._trigger_shutdown()
 
-    def _resolve_event_source(self) -> EventSource:
+    def _resolve_event_source(self, source_name: Optional[str] = None) -> EventSource:
+        if source_name is not None:
+            if self.event_source is not None and self.event_source.name == source_name:
+                return self.event_source
+            return get_default_source_registry().get(source_name)
         if self.event_source is not None:
             return self.event_source
         try:
@@ -722,7 +827,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             return [], []
         return TicketStore(db_path=db_path, read_only=True).classify_thread_subscription(thread_key)
 
-    def _handle_webhook_post(self) -> None:
+    def _handle_webhook_post(self, source_name: Optional[str] = None) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except (ValueError, TypeError):
@@ -738,8 +843,13 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(413, {"error": "payload too large"})
             return
 
+        try:
+            source = self._resolve_event_source(source_name=source_name)
+        except SourceNotFoundError:
+            self._send_json(404, {"error": f"unknown event source: {source_name}"})
+            return
+
         payload = self.rfile.read(content_length)
-        source = self._resolve_event_source()
 
         if not source.verify(payload, self.headers, secret=self.secret):
             self._send_json(400, {"error": "invalid signature"})
@@ -771,10 +881,13 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 return
 
             persisted_event_id = envelope.event_id
+            is_ledger_duplicate = False
             try:
                 record_res = self._resolve_event_ledger().record(envelope)
-                if record_res.is_duplicate and record_res.existing_event_id:
-                    persisted_event_id = record_res.existing_event_id
+                if record_res.is_duplicate:
+                    is_ledger_duplicate = True
+                    if record_res.existing_event_id:
+                        persisted_event_id = record_res.existing_event_id
             except Exception as ledger_exc:  # noqa: BLE001 - ledger failure must not block delivery
                 print(
                     f"[webhook] failed to record event {envelope.event_id} to ledger: {ledger_exc}",
@@ -901,12 +1014,19 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 event = envelope_to_pr_labeled_event(envelope)
                 if event is not None and self.on_event and dispatchable_matches:
                     self.on_event(event)
+                dispatch_db = (
+                    self.event_ledger.db_path
+                    if self.event_ledger is not None
+                    else get_events_db_path()
+                )
                 statuses = dispatch_matched_routes(
                     envelope,
                     dispatchable_matches,
                     dispatcher=self.dispatcher,
                     event_id_override=persisted_event_id,
                     extra_vars_by_route=extra_vars_by_route,
+                    ledger_duplicate=is_ledger_duplicate,
+                    dispatch_db_path=dispatch_db,
                 )
                 body: dict = {"triggered": list(statuses.keys())}
                 if statuses:
@@ -925,7 +1045,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
 
             event = envelope_to_pr_labeled_event(envelope)
             if event is None:
-                self._send_json(200, {"event_id": envelope.event_id, "triggered": []})
+                self._send_json(200, {"event_id": persisted_event_id, "triggered": []})
                 return
 
             if self.on_event:
