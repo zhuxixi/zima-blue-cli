@@ -91,6 +91,19 @@ class TestGenericWebhookSource:
             is False
         )
 
+        # Non-ASCII signature header returns False (must NOT raise TypeError from compare_digest)
+        assert (
+            src.verify(
+                raw,
+                {
+                    HEADER_TIMESTAMP: str(valid_ts),
+                    HEADER_SIGNATURE: "sha256=" + "0" * 63 + "\xe9",
+                },
+                secret=_SECRET,
+            )
+            is False
+        )
+
     def test_parse_and_normalize_heterogeneous_payload(self):
         now = 1_766_700_000.0
         src = GenericWebhookSource(clock=lambda: now)

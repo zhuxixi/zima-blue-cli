@@ -107,7 +107,7 @@ class GenericWebhookSource(EventSource):
         ts_header = get_header(headers, HEADER_TIMESTAMP).strip()
         if not sig_header or not ts_header:
             return False
-        if not sig_header.startswith("sha256="):
+        if not sig_header.isascii() or not sig_header.startswith("sha256="):
             return False
         if not ts_header.isascii() or not ts_header.isdigit():
             return False
@@ -122,7 +122,7 @@ class GenericWebhookSource(EventSource):
             return False
 
         expected = sign_generic_webhook_payload(raw_body, secret, timestamp)
-        return hmac.compare_digest(expected, sig_header)
+        return hmac.compare_digest(expected.encode("ascii"), sig_header.encode("ascii"))
 
     def parse(
         self,

@@ -341,3 +341,164 @@ class TestGenericWebhookEndToEnd:
         finally:
             httpd2.shutdown()
             httpd2.server_close()
+
+    def test_partial_enqueue_failure_is_retryable_after_restart_and_non_ascii_sig_returns_400(
+        self, isolated_zima_home
+    ):
+        r_ok = RouteConfig.create(
+            code="route-a",
+            name="Route A",
+            pjob="pjob-a",
+            priority=10,
+            match=RouteMatch(source="generic-webhook", channels=["ops-alerts"]),
+            auth=RouteAuth(allowed_actors=["alice"]),
+        )
+        r_flaky = RouteConfig.create(
+            code="route-b",
+            name="Route B",
+            pjob="pjob-b",
+            priority=20,
+            match=RouteMatch(source="generic-webhook", channels=["ops-alerts"]),
+            auth=RouteAuth(allowed_actors=["alice"]),
+        )
+        engine = RouteEngine([r_ok, r_flaky])
+
+        enqueued_calls: list[str] = []
+        fail_b = True
+
+        class _FlakyDispatcher:
+            def enqueue(self, *, thread_key, pjob_code, variables=None, event_id=None):
+                if pjob_code == "pjob-b" and fail_b:
+                    raise RuntimeError("transient queue error")
+                enqueued_calls.append(pjob_code)
+
+        msg = {
+            "channel": "ops-alerts",
+            "thread_id": "inc-99",
+            "event_type": "message.created",
+            "delivery_id": "dlv-partial-1",
+            "sender": {"id": "alice"},
+            "message": {"text": "Partial failure test"},
+        }
+
+        handler = make_handler(
+            routes=[],
+            secret=_SECRET,
+            route_engine=engine,
+            dispatcher=_FlakyDispatcher(),  # type: ignore[arg-type]
+        )
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            host, port = httpd.server_address
+
+            # Non-ASCII signature returns HTTP 400 cleanly (never drops connection with TypeError)
+            st_non_ascii, body_non_ascii = _post_signed(
+                host, port, msg, sig="sha256=" + "a" * 63 + "\xe9"
+            )
+            assert st_non_ascii == 400
+            assert body_non_ascii == {"error": "invalid signature"}
+
+            # Delivery 1: pjob-a queues, pjob-b raises -> only pjob-a recorded as dispatched
+            st1, body1 = _post_signed(host, port, msg)
+            assert st1 == 200
+            assert body1["statuses"]["pjob-a"] == "queued"
+            assert body1["statuses"]["pjob-b"].startswith("error:")
+            assert enqueued_calls == ["pjob-a"]
+
+            # Simulate restart (clear in-memory dedup) and recover pjob-b
+            with wh_server._state_lock:
+                wh_server._recent_events.clear()
+            fail_b = False
+
+            # Redelivery: pjob-a is deduplicated via SQLite, while pjob-b RETRIES and succeeds!
+            st2, body2 = _post_signed(host, port, msg)
+            assert st2 == 200
+            assert body2["statuses"] == {"pjob-a": "duplicate", "pjob-b": "queued"}
+            assert enqueued_calls == ["pjob-a", "pjob-b"]
+
+            # Simulate another restart -> third delivery deduplicates BOTH pjob-a and pjob-b
+            with wh_server._state_lock:
+                wh_server._recent_events.clear()
+            st3, body3 = _post_signed(host, port, msg)
+            assert st3 == 200
+            assert body3["statuses"] == {"pjob-a": "duplicate", "pjob-b": "duplicate"}
+            assert enqueued_calls == ["pjob-a", "pjob-b"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_github_route_engine_relabel_after_dedup_window_remains_enabled(
+        self, isolated_zima_home
+    ):
+        gh_route = RouteConfig.create(
+            code="gh-cr",
+            name="GH CR",
+            pjob="zima-cr",
+            match=RouteMatch(
+                source="github",
+                event_types=["pull_request.labeled"],
+                repos=["zhuxixi/zima-blue-cli"],
+            ),
+            auth=RouteAuth(allowed_actors=["elling"]),
+        )
+        enqueued: list[str] = []
+
+        class _RecDispatcher:
+            def enqueue(self, *, thread_key, pjob_code, variables=None, event_id=None):
+                enqueued.append(pjob_code)
+
+        handler = make_handler(
+            routes=[],
+            secret=None,
+            route_engine=RouteEngine([gh_route]),
+            dispatcher=_RecDispatcher(),  # type: ignore[arg-type]
+        )
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        gh_body = json.dumps(
+            {
+                "action": "labeled",
+                "label": {"name": "zima:needs-review"},
+                "sender": {"login": "elling"},
+                "pull_request": {
+                    "number": 500,
+                    "state": "open",
+                    "draft": False,
+                    "head": {"sha": "a" * 40},
+                    "base": {"repo": {"full_name": "zhuxixi/zima-blue-cli"}},
+                },
+            }
+        ).encode("utf-8")
+        try:
+            host, port = httpd.server_address
+
+            def _send_gh():
+                conn = HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/webhook",
+                        body=gh_body,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            st1, b1 = _send_gh()
+            assert st1 == 200 and b1["statuses"] == {"zima-cr": "queued"}
+
+            # After 60s window expires (simulated by clearing _recent_events), re-labeling
+            # the same PR head SHA MUST still trigger cleanly (legacy GitHub semantics intact).
+            with wh_server._state_lock:
+                wh_server._recent_events.clear()
+            st2, b2 = _send_gh()
+            assert st2 == 200 and b2["statuses"] == {"zima-cr": "queued"}
+            assert enqueued == ["zima-cr", "zima-cr"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
