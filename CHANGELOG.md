@@ -83,6 +83,7 @@
 
 ### Features
 
+- **skill (session-relay)**: 新增独立跨宿主会话接力技能（`pi/session-relay/SKILL.md`），与 `session-finalize` 彻底解耦；默认纯只读输出含六要素（现状/锚点/已定决策/硬约束与已知坑/目标与基线核验/验收门禁）的 4 反引号一键复制接力 Prompt，支持显式要求时按需落盘 `handoff.md` 至跨宿主全局留档目录，并同步登记至 `pi/README.md` 与 `antigravity/README.md`（issue #347）
 - **skill (session-finalize)**: 默认切换为置信度驱动自动收尾——第 2 段按客观完成度高置信度直通、低置信度或脏工作区 fail-closed 暂停，第 3.1 段唯一命中活跃 session 笔记默认 `jfox edit` 原地更新（已归档/达 200 条上限仍弹窗），第 3.2 段联动下游 `jfox-session-to-permanent` 默认自动放行并保留「手动收尾 / 逐条审阅」全手动逃生口，第 4 段升级为含 `jfox archive` 可逆撤回与 MOC 摘链删除指引的事后审计面板（issue #343）
 - **skill**: 新增 Antigravity 版 `github-code-review-batch` 技能（`antigravity/skills/github-code-review-batch/`，使用 `<!-- agy-cr-meta -->` 独立前缀与单会话默认形态），通过薄分发器 `run_cr_script.py` 与参数化共享脚本零复制复用 `pi/` 全部 10 个确定性 CR 脚本，同步扩展 `zima-pr-monitor` / `wait-cr.py` 识别 `agy-cr-meta`，并补齐 `examples/webhook/` 的 `agy` CR 示例配置（issue #301）
 - **skill**: 新增 Antigravity 6 步轻量 GitHub issue-driven 闭环（`antigravity/skills/github-issue-driven/`、

@@ -12,6 +12,7 @@ zima-blue-cli 仓库的 pi 技能包：GitHub issue-driven 研发闭环（issue 
 | `spec-cross-review` | 设计文档交叉复核（派发 spec-reviewer + 全自动循环，收敛后才交用户确认） | 步 4 |
 | `github-code-review-batch` | 批量/调度式代码审查（CR 执行，多 Agent 并行 + issue 验证） | 步 8-9 |
 | `session-finalize` | 会话收尾编排（旅程回放 → 置信度驱动主线判定 → jfox 沉淀 + 总结与事后审计） | 独立入口（任意长会话末尾触发，支持显式全手动逃生口） |
+| `session-relay` | 独立会话接力（默认只读输出 4 反引号一键复制接力 Prompt，支持显式按需落盘 `handoff.md`，不耦合 `session-finalize`） | 独立入口（上下文见顶 / 切仓 / 跨宿主续做时触发） |
 
 ## 安装
 
