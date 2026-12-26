@@ -48,6 +48,7 @@ from zima.models.config_bundle import ConfigBundle
 from zima.models.pjob import Overrides, PJobConfig
 from zima.projection.projector import ThreadProjector
 from zima.review.parser import ReviewParser
+from zima.tickets.store import Mandate, TicketStore
 from zima.utils import generate_timestamp, get_zima_home
 
 __all__ = [
@@ -118,6 +119,11 @@ class ExecutionResult:
     usage: Optional[dict] = None
     thread_context_file: Optional[Path] = None
     thread_context_json_file: Optional[Path] = None
+    mandate_id: Optional[str] = None
+    ticket_id: Optional[str] = None
+    mandate_summary_file: Optional[Path] = None
+    ticket_context_file: Optional[Path] = None
+    ticket_context_json_file: Optional[Path] = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -146,6 +152,23 @@ class ExecutionResult:
             **(
                 {"thread_context_json_file": str(self.thread_context_json_file)}
                 if self.thread_context_json_file is not None
+                else {}
+            ),
+            **({"mandate_id": self.mandate_id} if self.mandate_id is not None else {}),
+            **({"ticket_id": self.ticket_id} if self.ticket_id is not None else {}),
+            **(
+                {"mandate_summary_file": str(self.mandate_summary_file)}
+                if self.mandate_summary_file is not None
+                else {}
+            ),
+            **(
+                {"ticket_context_file": str(self.ticket_context_file)}
+                if self.ticket_context_file is not None
+                else {}
+            ),
+            **(
+                {"ticket_context_json_file": str(self.ticket_context_json_file)}
+                if self.ticket_context_json_file is not None
                 else {}
             ),
             "usage": self.usage,
@@ -492,6 +515,14 @@ class PJobExecutor:
                 result=result,
             )
 
+            # 5c. Materialize immutable Mandate summary & cross-thread Ticket context (#321)
+            active_mandate = self._inject_mandate_and_ticket_context(
+                bundle=bundle,
+                temp_dir=temp_dir,
+                env_vars=env_vars,
+                result=result,
+            )
+
             # 6. Render workflow template (after preExec so dynamic vars are available)
             prompt_file = self._render_workflow(bundle, temp_dir)
             result.prompt_file = prompt_file
@@ -514,6 +545,13 @@ class PJobExecutor:
                 return result
 
             # 9. Execute pre-hooks
+            if active_mandate is not None:
+                self._record_mandate_execution(
+                    mandate=active_mandate,
+                    pjob_code=pjob_code,
+                    execution_id=execution_id,
+                    status="running",
+                )
             self._run_hooks(pjob.spec.hooks.get("preExec", []), env_vars, bundle.work_dir)
 
             # 10. Run main command
@@ -639,6 +677,19 @@ class PJobExecutor:
                 except Exception:  # noqa: BLE001 - observability must not fail the run
                     result.usage = {"collected": False, "reason": "parse_error"}
 
+            _active_mandate = locals().get("active_mandate")
+            if (
+                not dry_run
+                and _active_mandate is not None
+                and result.status != ExecutionStatus.SKIPPED
+            ):
+                self._record_mandate_execution(
+                    mandate=_active_mandate,
+                    pjob_code=pjob_code,
+                    execution_id=execution_id,
+                    status=result.status.value,
+                )
+
             # Cleanup temp directory
             _pjob_cleanup = locals().get("pjob")
             if temp_dir and not (
@@ -649,6 +700,9 @@ class PJobExecutor:
                 result.prompt_file = None
                 result.thread_context_file = None
                 result.thread_context_json_file = None
+                result.mandate_summary_file = None
+                result.ticket_context_file = None
+                result.ticket_context_json_file = None
 
             self._current_process = None
 
@@ -929,6 +983,128 @@ class PJobExecutor:
                 env_vars[env_key] = env_val
         if "ZIMA_TRIGGER_EVENT_ID" not in explicit_env_keys and trigger_id:
             env_vars["ZIMA_TRIGGER_EVENT_ID"] = trigger_id
+
+    def _inject_mandate_and_ticket_context(
+        self,
+        *,
+        bundle: ConfigBundle,
+        temp_dir: Path,
+        env_vars: dict[str, str],
+        result: ExecutionResult,
+    ) -> Optional[Mandate]:
+        """Inject immutable Mandate summary & cross-thread Ticket projection (#321)."""
+        explicit_env_keys = set(bundle.overrides.env_vars.keys())
+        if bundle.env:
+            explicit_env_keys.update(bundle.env.variables.keys())
+        for env_key in (
+            "ZIMA_MANDATE_ID",
+            "ZIMA_MANDATE_SUMMARY_FILE",
+            "ZIMA_TICKET_ID",
+            "ZIMA_TICKET_CONTEXT_FILE",
+            "ZIMA_TICKET_CONTEXT_JSON_FILE",
+        ):
+            if env_key not in explicit_env_keys:
+                env_vars.pop(env_key, None)
+
+        variables = bundle.get_variable_values()
+        mandate_id = str(variables.get("mandate_id") or "").strip()
+        ticket_id = str(variables.get("ticket_id") or "").strip()
+        if not mandate_id and not ticket_id:
+            return None
+
+        db_path = get_events_db_path()
+        mandate: Optional[Mandate] = None
+        injected: dict[str, str] = {}
+
+        if mandate_id:
+            try:
+                mandate = TicketStore(db_path=db_path, read_only=True).get_mandate(mandate_id)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                print(f"Warning: mandate lookup skipped for '{mandate_id}': {exc}")
+                mandate = None
+            if mandate is not None:
+                result.mandate_id = mandate.mandate_id
+                try:
+                    summary_path = temp_dir / "mandate-summary.md"
+                    summary_path.write_text(mandate.render_summary_markdown(), encoding="utf-8")
+                    result.mandate_summary_file = summary_path
+                    injected["mandate_summary_file"] = str(summary_path)
+                    if "ZIMA_MANDATE_SUMMARY_FILE" not in explicit_env_keys:
+                        env_vars["ZIMA_MANDATE_SUMMARY_FILE"] = str(summary_path)
+                except OSError as exc:
+                    print(f"Warning: failed to write mandate-summary.md: {exc}")
+                injected.setdefault("mandate_granted_by", mandate.granted_by)
+                injected.setdefault("mandate_trigger_event_id", mandate.trigger_event_id)
+                if not ticket_id:
+                    ticket_id = mandate.ticket_id
+                if "ZIMA_MANDATE_ID" not in explicit_env_keys:
+                    env_vars["ZIMA_MANDATE_ID"] = mandate.mandate_id
+
+        if ticket_id:
+            result.ticket_id = ticket_id
+            if not str(variables.get("ticket_id") or "").strip():
+                injected["ticket_id"] = ticket_id
+            if "ZIMA_TICKET_ID" not in explicit_env_keys:
+                env_vars["ZIMA_TICKET_ID"] = ticket_id
+            hint_trigger = (
+                (mandate.trigger_event_id if mandate is not None else None)
+                or str(variables.get("trigger_event_id") or variables.get("event_id") or "").strip()
+                or None
+            )
+            try:
+                t_proj = ThreadProjector(db_path=db_path).project_ticket(
+                    ticket_id,
+                    trigger_event_id=hint_trigger,
+                )
+                t_md, t_json = t_proj.write_to_dir(temp_dir)
+                result.ticket_context_file = t_md
+                result.ticket_context_json_file = t_json
+                injected["ticket_context_file"] = str(t_md)
+                injected["ticket_context_json_file"] = str(t_json)
+                if "ZIMA_TICKET_CONTEXT_FILE" not in explicit_env_keys:
+                    env_vars["ZIMA_TICKET_CONTEXT_FILE"] = str(t_md)
+                if "ZIMA_TICKET_CONTEXT_JSON_FILE" not in explicit_env_keys:
+                    env_vars["ZIMA_TICKET_CONTEXT_JSON_FILE"] = str(t_json)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                print(f"Warning: ticket context projection skipped for '{ticket_id}': {exc}")
+
+        if injected:
+            bundle.inject_dynamic_vars(injected)
+        return mandate
+
+    def _record_mandate_execution(
+        self,
+        *,
+        mandate: Mandate,
+        pjob_code: str,
+        execution_id: str,
+        status: str,
+    ) -> None:
+        """Persist mandate execution audit in SQLite and runtime history (fail-open)."""
+        try:
+            TicketStore(db_path=get_events_db_path()).record_execution(
+                mandate_id=mandate.mandate_id,
+                pjob_code=pjob_code,
+                execution_id=execution_id,
+                status=status,
+            )
+        except Exception as exc:  # noqa: BLE001 - audit failure must not crash execution
+            print(f"Warning: failed to record mandate execution audit: {exc}")
+        try:
+            state = self._history.get_runtime_state(pjob_code, execution_id)
+            if state is not None:
+                self._history.update_runtime_state(
+                    pjob_code,
+                    execution_id,
+                    mandate={
+                        "mandate_id": mandate.mandate_id,
+                        "ticket_id": mandate.ticket_id,
+                        "granted_by": mandate.granted_by,
+                        "trigger_event_id": mandate.trigger_event_id,
+                    },
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _create_temp_dir(self, pjob_code: str, execution_id: str) -> Path:
         """Create temporary directory for execution under ZIMA_HOME."""

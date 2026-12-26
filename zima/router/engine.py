@@ -24,13 +24,35 @@ class MatchedRoute:
     pjob_code: str
     variables: dict[str, str] = field(default_factory=dict)
     reason: str = ""
+    scope: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "route_code": self.route_code,
+            "priority": self.priority,
+            "pjob_code": self.pjob_code,
+            "variables": dict(self.variables),
+            "reason": self.reason,
+        }
+        if self.scope:
+            payload["scope"] = dict(self.scope)
+        return payload
+
+
+@dataclass(frozen=True)
+class ObservedRoute:
+    """A route configured in ``observe`` mode: records context without dispatching execution."""
+
+    route_code: str
+    priority: int
+    pjob_code: str
+    reason: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "route_code": self.route_code,
             "priority": self.priority,
             "pjob_code": self.pjob_code,
-            "variables": dict(self.variables),
             "reason": self.reason,
         }
 
@@ -83,18 +105,21 @@ class RouteEvaluation:
     matched: tuple[MatchedRoute, ...] = ()
     denied: tuple[DeniedRoute, ...] = ()
     skipped: tuple[SkippedRoute, ...] = ()
+    observed: tuple[ObservedRoute, ...] = ()
 
     @property
     def outcome(self) -> str:
-        """Overall verdict: ``'matched'``, ``'denied'``, or ``'no_match'``."""
+        """Overall verdict: ``'matched'``, ``'denied'``, ``'observed'``, or ``'no_match'``."""
         if self.matched:
             return "matched"
         if self.denied:
             return "denied"
+        if self.observed:
+            return "observed"
         return "no_match"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "event_id": self.event_id,
             "source": self.source,
             "event_type": self.event_type,
@@ -105,6 +130,9 @@ class RouteEvaluation:
             "denied": [d.to_dict() for d in self.denied],
             "skipped": [s.to_dict() for s in self.skipped],
         }
+        if self.observed:
+            payload["observed"] = [o.to_dict() for o in self.observed]
+        return payload
 
 
 def _glob_match_ci(value: str, pattern: str) -> bool:
@@ -202,7 +230,7 @@ def _check_match(route: RouteConfig, envelope: EventEnvelope) -> Optional[str]:
 
 def _check_actor_auth(route: RouteConfig, actor: str) -> tuple[bool, str]:
     """Enforce fail-closed actor allow-list semantics."""
-    if route.auth.allow_any_actor:
+    if route.auth.allow_any_actor is True:
         return True, f"matched route '{route.metadata.code}' (allowAnyActor enabled)"
 
     cleaned_actor = str(actor or "").strip().lower()
@@ -240,6 +268,7 @@ class RouteEngine:
         matched: list[MatchedRoute] = []
         denied: list[DeniedRoute] = []
         skipped: list[SkippedRoute] = []
+        observed: list[ObservedRoute] = []
         stopped_by: Optional[str] = None
 
         for route in self._routes:
@@ -275,6 +304,22 @@ class RouteEngine:
                 )
                 continue
 
+            if (
+                str(getattr(route.auth, "mode", "authorize") or "authorize").strip().lower()
+                == "observe"
+            ):
+                observed.append(
+                    ObservedRoute(
+                        route_code=code,
+                        priority=route.priority,
+                        pjob_code=route.target.pjob,
+                        reason=f"route '{code}' is observe-only (context recorded, execution suppressed)",
+                    )
+                )
+                if route.stop_on_match:
+                    stopped_by = code
+                continue
+
             allowed, auth_reason = _check_actor_auth(route, envelope.actor)
             if not allowed:
                 denied.append(
@@ -291,6 +336,7 @@ class RouteEngine:
                 continue
 
             rendered_vars = render_route_variables(route.target.variables, envelope)
+            route_scope = dict(route.auth.scope) if isinstance(route.auth.scope, dict) else {}
             matched.append(
                 MatchedRoute(
                     route_code=code,
@@ -298,6 +344,7 @@ class RouteEngine:
                     pjob_code=route.target.pjob,
                     variables=rendered_vars,
                     reason=auth_reason,
+                    scope=route_scope,
                 )
             )
             if route.stop_on_match:
@@ -312,6 +359,7 @@ class RouteEngine:
             matched=tuple(matched),
             denied=tuple(denied),
             skipped=tuple(skipped),
+            observed=tuple(observed),
         )
 
 

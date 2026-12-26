@@ -269,6 +269,14 @@ def test_cmd(
                 f"pjob=[bold]{d.pjob_code}[/bold] | {d.reason}"
             )
 
+    if evaluation.observed:
+        console.print(f"\n[yellow]Observed routes ({len(evaluation.observed)}):[/yellow]")
+        for o in evaluation.observed:
+            console.print(
+                f"  - [cyan]{o.route_code}[/cyan] (priority={o.priority}) -> "
+                f"pjob=[bold]{o.pjob_code}[/bold] | {o.reason}"
+            )
+
     if evaluation.skipped:
         console.print(f"\n[dim]Skipped routes ({len(evaluation.skipped)}):[/dim]")
         for s in evaluation.skipped:

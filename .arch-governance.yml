@@ -38,6 +38,7 @@ layers:
   - {name: execution,      packages: ["zima.execution"]}
   - {name: review,         packages: ["zima.review"]}
   - {name: projection,     packages: ["zima.projection"]}
+  - {name: tickets,        packages: ["zima.tickets"]}
   - {name: sources,        packages: ["zima.sources"]}
   - {name: events,         packages: ["zima.events"]}
   - {name: config,         packages: ["zima.config"]}

@@ -25,6 +25,7 @@ from zima.sources.base import EventSource
 from zima.sources.exceptions import SourceNotFoundError, SourcePayloadError
 from zima.sources.github import GitHubWebhookSource
 from zima.sources.registry import get_default_source_registry
+from zima.tickets.store import Mandate, TicketStore
 from zima.webhook.payload import (
     PullRequestLabeledEvent,
     envelope_to_pr_labeled_event,
@@ -287,17 +288,34 @@ def enqueue_pjobs(
     return statuses
 
 
+def _build_mandate_scope(matched: MatchedRoute, envelope: EventEnvelope) -> dict:
+    """Build deterministic authorization scope metadata for an issued Mandate."""
+    scope: dict = dict(matched.scope) if isinstance(matched.scope, dict) else {}
+    scope.setdefault("access", "write")
+    scope.setdefault("pjob", matched.pjob_code)
+    scope.setdefault("source", envelope.source)
+    repo = envelope.payload.get("repo")
+    if isinstance(repo, str) and repo.strip() and "repos" not in scope:
+        scope["repos"] = [repo.strip()]
+    channel = envelope.payload.get("channel") or envelope.payload.get("chat_id")
+    if isinstance(channel, str) and channel.strip() and "channels" not in scope:
+        scope["channels"] = [channel.strip()]
+    return scope
+
+
 def dispatch_matched_routes(
     envelope: EventEnvelope,
     matched_routes: list[MatchedRoute],
     *,
     dispatcher: Optional[DispatchWorker] = None,
     event_id_override: Optional[str] = None,
+    extra_vars_by_route: Optional[dict[str, dict[str, str]]] = None,
 ) -> dict[str, str]:
     """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess."""
     _reap_children()
     statuses: dict[str, str] = {}
     dispatch_event_id = event_id_override or envelope.event_id
+    extra_map = extra_vars_by_route or {}
     for matched in matched_routes:
         code = matched.pjob_code
         dedup_key = f"route:{envelope.idempotency_key}#{code}"
@@ -308,9 +326,13 @@ def dispatch_matched_routes(
             statuses[code] = "duplicate"
             continue
 
+        merged_vars = dict(matched.variables)
+        for ek, ev in extra_map.get(matched.route_code, {}).items():
+            if ek not in merged_vars and ev:
+                merged_vars[ek] = ev
         safe_vars = {
             k: str(v).replace("\x00", "")
-            for k, v in matched.variables.items()
+            for k, v in merged_vars.items()
             if isinstance(k, str) and k and "=" not in k and "\x00" not in k
         }
         if dispatcher is not None:
@@ -527,9 +549,11 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     dispatcher: ClassVar[Optional[DispatchWorker]] = None
     route_engine: ClassVar[Optional[RouteEngine]] = None
     route_audit_store: ClassVar[Optional[RouteAuditStore]] = None
+    ticket_store: ClassVar[Optional[TicketStore]] = None
     _lazy_ledger_lock: ClassVar[threading.Lock] = threading.Lock()
     _lazy_ledger_cache: ClassVar[Optional[tuple[str, EventLedger]]] = None
     _lazy_audit_cache: ClassVar[Optional[tuple[str, RouteAuditStore]]] = None
+    _lazy_ticket_cache: ClassVar[Optional[tuple[str, TicketStore]]] = None
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default logging."""
@@ -676,6 +700,28 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             cls._lazy_audit_cache = (key, store)
             return store
 
+    def _resolve_ticket_store(self) -> TicketStore:
+        if self.ticket_store is not None:
+            return self.ticket_store
+        db_path = get_events_db_path()
+        key = str(db_path)
+        cls = type(self)
+        with cls._lazy_ledger_lock:
+            cached = cls._lazy_ticket_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            store = TicketStore(db_path=db_path)
+            cls._lazy_ticket_cache = (key, store)
+            return store
+
+    def _classify_thread_subscription(self, thread_key: str) -> tuple[list[str], list[str]]:
+        if self.ticket_store is not None:
+            return self.ticket_store.classify_thread_subscription(thread_key)
+        db_path = get_events_db_path()
+        if not db_path.exists():
+            return [], []
+        return TicketStore(db_path=db_path, read_only=True).classify_thread_subscription(thread_key)
+
     def _handle_webhook_post(self) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
@@ -736,6 +782,52 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 )
 
             if self.route_engine is not None:
+                # Permission boundary (#321): if this thread is subscribed exclusively
+                # in observe mode across open Tickets, keep the event in the ledger for
+                # Ticket projection context and suppress write PJob execution.
+                # Fail closed if subscription classification cannot be read so an
+                # observe-only thread can never fall through to write-PJob dispatch.
+                try:
+                    auth_ticket_ids, obs_ticket_ids = self._classify_thread_subscription(
+                        envelope.thread_key
+                    )
+                except Exception as ticket_exc:  # noqa: BLE001 - permission gate must fail closed
+                    print(
+                        f"[webhook] failed to inspect ticket subscriptions for "
+                        f"{envelope.thread_key}: {ticket_exc}",
+                        file=sys.stderr,
+                    )
+                    self._send_json(
+                        200,
+                        {"triggered": [], "error": "ticket_classification_failed"},
+                    )
+                    return
+
+                if obs_ticket_ids and not auth_ticket_ids:
+                    try:
+                        self._resolve_route_audit_store().record_decision(
+                            event_id=persisted_event_id,
+                            route_code=None,
+                            decision="observed_only",
+                            reason=(
+                                f"thread '{envelope.thread_key}' is observe-only for ticket(s): "
+                                + ", ".join(obs_ticket_ids)
+                            ),
+                            actor=envelope.actor,
+                            target_pjob=None,
+                        )
+                    except Exception as audit_exc:  # noqa: BLE001
+                        print(
+                            f"[webhook] failed to record observe audit for {persisted_event_id}: "
+                            f"{audit_exc}",
+                            file=sys.stderr,
+                        )
+                    self._send_json(
+                        200,
+                        {"triggered": [], "observed_tickets": obs_ticket_ids},
+                    )
+                    return
+
                 evaluation = self.route_engine.evaluate(envelope)
                 try:
                     self._resolve_route_audit_store().record_evaluation(
@@ -747,20 +839,87 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                         f"{audit_exc}",
                         file=sys.stderr,
                     )
+
+                extra_vars_by_route: dict[str, dict[str, str]] = {}
+                issued_mandates: list[Mandate] = []
+                dispatchable_matches: list[MatchedRoute] = []
+                mandate_failed_routes: list[str] = []
+                if evaluation.matched:
+                    try:
+                        t_store = self._resolve_ticket_store()
+                        existing_for_event = t_store.list_mandates(
+                            trigger_event_id=persisted_event_id,
+                            limit=50,
+                        )
+                    except Exception as store_exc:  # noqa: BLE001 - fail closed without Mandate
+                        print(
+                            f"[webhook] failed to access ticket store for mandate issuance on "
+                            f"{persisted_event_id}: {store_exc}",
+                            file=sys.stderr,
+                        )
+                        mandate_failed_routes.extend(m.route_code for m in evaluation.matched)
+                    else:
+                        for matched in evaluation.matched:
+                            try:
+                                reuse = next(
+                                    (
+                                        m
+                                        for m in existing_for_event
+                                        if m.route_code == matched.route_code
+                                        and m.target_pjob == matched.pjob_code
+                                    ),
+                                    None,
+                                )
+                                if reuse is not None:
+                                    mandate = reuse
+                                else:
+                                    _, mandate = t_store.ensure_authorized_ticket_and_mandate(
+                                        thread_key=envelope.thread_key,
+                                        granted_by=envelope.actor,
+                                        trigger_event_id=persisted_event_id,
+                                        route_code=matched.route_code,
+                                        target_pjob=matched.pjob_code,
+                                        scope=_build_mandate_scope(matched, envelope),
+                                    )
+                            except Exception as mandate_exc:  # noqa: BLE001 - fail closed per route
+                                print(
+                                    f"[webhook] failed to issue mandate for route "
+                                    f"'{matched.route_code}' on {persisted_event_id}: "
+                                    f"{mandate_exc}",
+                                    file=sys.stderr,
+                                )
+                                mandate_failed_routes.append(matched.route_code)
+                                continue
+                            issued_mandates.append(mandate)
+                            dispatchable_matches.append(matched)
+                            extra_vars_by_route[matched.route_code] = {
+                                "mandate_id": mandate.mandate_id,
+                                "ticket_id": mandate.ticket_id,
+                                "trigger_event_id": persisted_event_id,
+                            }
+
                 event = envelope_to_pr_labeled_event(envelope)
-                if event is not None and self.on_event and evaluation.matched:
+                if event is not None and self.on_event and dispatchable_matches:
                     self.on_event(event)
                 statuses = dispatch_matched_routes(
                     envelope,
-                    list(evaluation.matched),
+                    dispatchable_matches,
                     dispatcher=self.dispatcher,
                     event_id_override=persisted_event_id,
+                    extra_vars_by_route=extra_vars_by_route,
                 )
                 body: dict = {"triggered": list(statuses.keys())}
                 if statuses:
                     body["statuses"] = statuses
                 if evaluation.denied:
                     body["denied"] = [d.route_code for d in evaluation.denied]
+                if evaluation.observed:
+                    body["observed_routes"] = [o.route_code for o in evaluation.observed]
+                if mandate_failed_routes:
+                    body["skipped"] = mandate_failed_routes
+                    body["reason"] = "mandate_issuance_failed"
+                if self.ticket_store is not None and issued_mandates:
+                    body["mandates"] = [m.mandate_id for m in issued_mandates]
                 self._send_json(200, body)
                 return
 
@@ -800,6 +959,7 @@ def make_handler(
     dispatcher: Optional[DispatchWorker] = None,
     route_engine: Optional[RouteEngine] = None,
     route_audit_store: Optional[RouteAuditStore] = None,
+    ticket_store: Optional[TicketStore] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -821,9 +981,11 @@ def make_handler(
             "dispatcher": dispatcher,
             "route_engine": route_engine,
             "route_audit_store": route_audit_store,
+            "ticket_store": ticket_store,
             "_lazy_ledger_lock": threading.Lock(),
             "_lazy_ledger_cache": None,
             "_lazy_audit_cache": None,
+            "_lazy_ticket_cache": None,
         },
     )
 
@@ -848,6 +1010,7 @@ def run_server(
     dispatcher: Optional[DispatchWorker] = None,
     route_engine: Optional[RouteEngine] = None,
     route_audit_store: Optional[RouteAuditStore] = None,
+    ticket_store: Optional[TicketStore] = None,
 ) -> None:
     """Run the webhook HTTP server with graceful SIGTERM and /shutdown handling.
 
@@ -874,6 +1037,7 @@ def run_server(
         dispatcher=dispatcher,
         route_engine=route_engine,
         route_audit_store=route_audit_store,
+        ticket_store=ticket_store,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single

@@ -12,6 +12,7 @@ from typing import Any, Optional, Sequence
 
 from zima.events.envelope import EventEnvelope
 from zima.events.ledger import get_events_db_path
+from zima.tickets.store import TicketStore
 
 DEFAULT_MAX_EVENTS: int = 50
 MAX_EVENTS_LIMIT: int = 500
@@ -119,6 +120,32 @@ class ThreadProjection:
         return md_path, json_path
 
 
+@dataclass(frozen=True)
+class TicketProjection:
+    """Deterministic read-only aggregated projection across all Threads linked to a Ticket (#321)."""
+
+    ticket_id: str
+    ticket_title: str
+    thread_keys: tuple[str, ...]
+    total_events: int
+    included_events: int
+    omitted_events: int
+    truncated: bool
+    latest_event_id: str
+    markdown: str
+    json_data: dict[str, Any]
+    json_text: str
+
+    def write_to_dir(self, target_dir: Path) -> tuple[Path, Path]:
+        """Write ``ticket-context.md`` and ``ticket-context.json`` into ``target_dir``."""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        md_path = target_dir / "ticket-context.md"
+        json_path = target_dir / "ticket-context.json"
+        md_path.write_text(self.markdown, encoding="utf-8")
+        json_path.write_text(self.json_text, encoding="utf-8")
+        return md_path, json_path
+
+
 def _sanitize_event_dict(
     envelope: EventEnvelope,
     *,
@@ -142,6 +169,8 @@ def _format_event_markdown(
     *,
     is_trigger: bool = False,
     payload_byte_cap: Optional[int] = None,
+    include_thread: bool = False,
+    subscription_mode: Optional[str] = None,
 ) -> str:
     tag = " [LATEST/TRIGGER]" if is_trigger else ""
     payload_str = json.dumps(ev_dict["payload"], indent=2, ensure_ascii=False, sort_keys=True)
@@ -152,15 +181,22 @@ def _format_event_markdown(
     lines = [
         f"## {ev_dict['event_type']} (`{ev_dict['event_id']}`){tag}",
         f"- **Source**: `{ev_dict['source']}`",
-        f"- **Actor**: `{ev_dict['actor']}`",
-        f"- **Occurred At**: `{ev_dict['occurred_at']}`",
-        f"- **Received At**: `{ev_dict['received_at']}`",
-        "- **Payload**:",
-        "```json",
-        payload_str,
-        "```",
-        "",
     ]
+    if include_thread:
+        mode_note = f" ({subscription_mode})" if subscription_mode else ""
+        lines.append(f"- **Thread**: `{ev_dict['thread_key']}`{mode_note}")
+    lines.extend(
+        [
+            f"- **Actor**: `{ev_dict['actor']}`",
+            f"- **Occurred At**: `{ev_dict['occurred_at']}`",
+            f"- **Received At**: `{ev_dict['received_at']}`",
+            "- **Payload**:",
+            "```json",
+            payload_str,
+            "```",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -522,6 +558,326 @@ class ThreadProjector:
 
         return ThreadProjection(
             thread_key=clean_key,
+            total_events=computed_total,
+            included_events=len(selected_events),
+            omitted_events=omitted_final,
+            truncated=truncated,
+            latest_event_id=latest_id,
+            markdown=markdown,
+            json_data=json_data,
+            json_text=json_text,
+        )
+
+    def _load_multi_thread_events(
+        self,
+        thread_keys: Sequence[str],
+        *,
+        max_events: int,
+        trigger_event_id: Optional[str] = None,
+    ) -> tuple[list[EventEnvelope], int]:
+        """Read up to ``max_events`` newest events across multiple ``thread_keys`` read-only."""
+        unique_keys = list(dict.fromkeys(k for k in thread_keys if k))
+        if not unique_keys or not self._db_path.exists():
+            return [], 0
+        placeholders = ", ".join("?" for _ in unique_keys)
+        clean_trigger = str(trigger_event_id or "").strip() or None
+        try:
+            with closing(self._connect_ro()) as conn:
+                total_row = conn.execute(
+                    f"SELECT COUNT(*) FROM events WHERE thread_key IN ({placeholders})",
+                    tuple(unique_keys),
+                ).fetchone()
+                total = int(total_row[0]) if total_row else 0
+                if total == 0:
+                    return [], 0
+                rows = list(
+                    conn.execute(
+                        f"""
+                        SELECT * FROM events
+                        WHERE thread_key IN ({placeholders})
+                        ORDER BY received_at DESC, seq DESC
+                        LIMIT ?
+                        """,
+                        (*unique_keys, max_events),
+                    ).fetchall()
+                )
+                if clean_trigger and not any(row["event_id"] == clean_trigger for row in rows):
+                    trigger_row = conn.execute(
+                        f"""
+                        SELECT * FROM events
+                        WHERE thread_key IN ({placeholders}) AND event_id = ?
+                        LIMIT 1
+                        """,
+                        (*unique_keys, clean_trigger),
+                    ).fetchone()
+                    if trigger_row is not None:
+                        if len(rows) >= max_events and rows:
+                            rows = rows[:-1]
+                        rows.append(trigger_row)
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return [], 0
+            raise
+
+        envelopes = [
+            EventEnvelope(
+                event_id=row["event_id"],
+                source=row["source"],
+                event_type=row["event_type"],
+                thread_key=row["thread_key"],
+                actor=row["actor"],
+                idempotency_key=row["idempotency_key"],
+                occurred_at=row["occurred_at"],
+                received_at=row["received_at"],
+                payload=json.loads(row["payload_json"]),
+                raw_payload=json.loads(row["raw_payload_json"]),
+            )
+            for row in reversed(rows)
+        ]
+        return envelopes, total
+
+    def project_ticket(
+        self,
+        ticket_id: str,
+        *,
+        max_events: int = DEFAULT_MAX_EVENTS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        trigger_event_id: Optional[str] = None,
+    ) -> TicketProjection:
+        """Read-only aggregated chronological projection across all Threads linked to ``ticket_id``."""
+        clean_ticket_id = str(ticket_id or "").strip()
+        if not clean_ticket_id:
+            raise ValueError("ticket_id cannot be empty")
+        if (
+            isinstance(max_events, bool)
+            or not isinstance(max_events, int)
+            or not (1 <= max_events <= MAX_EVENTS_LIMIT)
+        ):
+            raise ValueError(f"max_events must be an integer between 1 and {MAX_EVENTS_LIMIT}")
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not (MIN_MAX_BYTES <= max_bytes <= MAX_MAX_BYTES)
+        ):
+            raise ValueError(
+                f"max_bytes must be an integer between {MIN_MAX_BYTES} and {MAX_MAX_BYTES}"
+            )
+
+        store = TicketStore(db_path=self._db_path, read_only=True)
+        ticket = store.get_ticket(clean_ticket_id)
+        if ticket is None:
+            raise ValueError(f"Ticket '{clean_ticket_id}' not found")
+        links = store.list_ticket_threads(clean_ticket_id)
+        mode_by_thread = {link.thread_key: link.mode for link in links}
+        thread_keys = tuple(link.thread_key for link in links)
+        events, total = self._load_multi_thread_events(
+            thread_keys,
+            max_events=max_events,
+            trigger_event_id=trigger_event_id,
+        )
+
+        clean_trigger = str(trigger_event_id or "").strip() or None
+        matching = sorted(events, key=lambda ev: (ev.received_at, ev.occurred_at, ev.event_id))
+        computed_total = max(total, len(matching))
+        if len(matching) > max_events:
+            window = matching[-max_events:]
+            if clean_trigger and not any(ev.event_id == clean_trigger for ev in window):
+                trigger_ev = next((ev for ev in matching if ev.event_id == clean_trigger), None)
+                if trigger_ev is not None:
+                    window = [trigger_ev] + window[1:]
+            matching = window
+
+        threads_meta = [{"thread_key": link.thread_key, "mode": link.mode} for link in links]
+
+        if not matching:
+            trigger_not_found = bool(clean_trigger)
+            trigger_line = (
+                f"- **Trigger Event**: `{clean_trigger}` (not found in ticket threads)\n"
+                if trigger_not_found
+                else ""
+            )
+            threads_lines = (
+                "\n".join(f"  - `{link.thread_key}` (`{link.mode}`)" for link in links)
+                if links
+                else "  - _none_"
+            )
+            header = (
+                f"# Ticket Context: `{clean_ticket_id}` — {ticket.title}\n\n"
+                f"- **Status**: `{ticket.status}`\n"
+                f"- **Subscribed Threads ({len(links)})**:\n{threads_lines}\n"
+                "- **Total Events**: 0\n"
+                "- **Included Events**: 0\n"
+                f"{trigger_line}"
+                "- **Truncated**: false\n\n"
+                "_No normalized events recorded across subscribed threads._\n"
+            )
+            markdown = truncate_utf8_bytes(header, max_bytes)
+            json_data: dict[str, Any] = {
+                "ticket_id": clean_ticket_id,
+                "ticket_title": ticket.title,
+                "ticket_status": ticket.status,
+                "threads": threads_meta,
+                "total_events": 0,
+                "included_events": 0,
+                "omitted_events": 0,
+                "truncated": False,
+                "max_events": max_events,
+                "max_bytes": max_bytes,
+                "trigger_event_id": clean_trigger or "",
+                "trigger_not_found": trigger_not_found,
+                "events": [],
+            }
+            json_text = json.dumps(json_data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+            return TicketProjection(
+                ticket_id=clean_ticket_id,
+                ticket_title=ticket.title,
+                thread_keys=thread_keys,
+                total_events=0,
+                included_events=0,
+                omitted_events=0,
+                truncated=False,
+                latest_event_id=clean_trigger or "",
+                markdown=markdown,
+                json_data=json_data,
+                json_text=json_text,
+            )
+
+        trigger_idx: Optional[int] = None
+        if clean_trigger:
+            for idx, ev in enumerate(matching):
+                if ev.event_id == clean_trigger:
+                    trigger_idx = idx
+                    break
+            if trigger_idx is not None:
+                latest_id = matching[trigger_idx].event_id
+                trigger_not_found = False
+                anchor_idx = trigger_idx
+            else:
+                latest_id = clean_trigger
+                trigger_not_found = True
+                anchor_idx = len(matching) - 1
+        else:
+            trigger_idx = len(matching) - 1
+            latest_id = matching[trigger_idx].event_id
+            trigger_not_found = False
+            anchor_idx = trigger_idx
+
+        sanitized_all = [
+            {
+                **_sanitize_event_dict(ev),
+                "subscription_mode": mode_by_thread.get(ev.thread_key, "observe"),
+            }
+            for ev in matching
+        ]
+        blocks_all = [
+            _format_event_markdown(
+                ev_d,
+                is_trigger=(trigger_idx is not None and idx == trigger_idx),
+                include_thread=True,
+                subscription_mode=ev_d["subscription_mode"],
+            )
+            for idx, ev_d in enumerate(sanitized_all)
+        ]
+
+        def _build_ticket_header(
+            included_count: int, omitted_count: int, is_truncated: bool
+        ) -> str:
+            trigger_suffix = " (not found in ticket threads)" if trigger_not_found else ""
+            lines = [
+                f"# Ticket Context: `{clean_ticket_id}` — {ticket.title}",
+                "",
+                f"- **Status**: `{ticket.status}`",
+                f"- **Subscribed Threads ({len(links)})**: "
+                + ", ".join(f"`{link.thread_key}` ({link.mode})" for link in links),
+                f"- **Total Events**: {computed_total}",
+                f"- **Included Events**: {included_count}",
+                f"- **Trigger Event**: `{latest_id}`{trigger_suffix}",
+                f"- **Truncated**: {'true' if is_truncated else 'false'}",
+                "",
+            ]
+            if omitted_count > 0:
+                lines.append(
+                    f"> Note: {omitted_count} older event(s) omitted "
+                    f"(limit: {max_events} events / {max_bytes} UTF-8 bytes)."
+                )
+                lines.append("")
+            return "\n".join(lines)
+
+        omitted_by_count = computed_total - len(matching)
+        full_header = _build_ticket_header(len(matching), omitted_by_count, omitted_by_count > 0)
+        full_md = full_header + "\n".join(blocks_all)
+
+        if _utf8_len(full_md) <= max_bytes:
+            selected_indices = list(range(len(matching)))
+            truncated = omitted_by_count > 0
+            markdown = full_md
+        else:
+            truncated = True
+            selected_set: set[int] = {anchor_idx}
+            reserve_header = _build_ticket_header(len(matching), computed_total, True)
+            anchor_block = blocks_all[anchor_idx]
+            remaining_budget = max_bytes - _utf8_len(reserve_header)
+
+            if _utf8_len(anchor_block) > remaining_budget:
+                is_anchor_trigger = trigger_idx is not None and anchor_idx == trigger_idx
+                shell_overhead = _utf8_len(
+                    _format_event_markdown(
+                        {**sanitized_all[anchor_idx], "payload": {}},
+                        is_trigger=is_anchor_trigger,
+                        include_thread=True,
+                        subscription_mode=sanitized_all[anchor_idx]["subscription_mode"],
+                    )
+                )
+                payload_budget = max(0, remaining_budget - shell_overhead - 32)
+                anchor_block = _format_event_markdown(
+                    sanitized_all[anchor_idx],
+                    is_trigger=is_anchor_trigger,
+                    payload_byte_cap=payload_budget,
+                    include_thread=True,
+                    subscription_mode=sanitized_all[anchor_idx]["subscription_mode"],
+                )
+                blocks_all[anchor_idx] = anchor_block
+                used_bytes = _utf8_len(anchor_block)
+            else:
+                used_bytes = _utf8_len(anchor_block)
+                for idx in range(len(matching) - 1, -1, -1):
+                    if idx == anchor_idx:
+                        continue
+                    candidate_bytes = _utf8_len(blocks_all[idx]) + 1
+                    if used_bytes + candidate_bytes <= remaining_budget:
+                        selected_set.add(idx)
+                        used_bytes += candidate_bytes
+
+            selected_indices = sorted(selected_set)
+            omitted_total = computed_total - len(selected_indices)
+            final_header = _build_ticket_header(len(selected_indices), omitted_total, True)
+            markdown = final_header + "\n".join(blocks_all[i] for i in selected_indices)
+            if _utf8_len(markdown) > max_bytes:
+                markdown = truncate_utf8_bytes(markdown, max_bytes)
+
+        selected_events = [sanitized_all[i] for i in selected_indices]
+        omitted_final = computed_total - len(selected_events)
+        json_data = {
+            "ticket_id": clean_ticket_id,
+            "ticket_title": ticket.title,
+            "ticket_status": ticket.status,
+            "threads": threads_meta,
+            "total_events": computed_total,
+            "included_events": len(selected_events),
+            "omitted_events": omitted_final,
+            "truncated": truncated,
+            "max_events": max_events,
+            "max_bytes": max_bytes,
+            "trigger_event_id": latest_id,
+            "trigger_not_found": trigger_not_found,
+            "events": selected_events,
+        }
+        json_text = json.dumps(json_data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+
+        return TicketProjection(
+            ticket_id=clean_ticket_id,
+            ticket_title=ticket.title,
+            thread_keys=thread_keys,
             total_events=computed_total,
             included_events=len(selected_events),
             omitted_events=omitted_final,
