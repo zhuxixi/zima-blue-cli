@@ -1,0 +1,11 @@
+apiVersion: zima.io/v1
+kind: PJob
+metadata:
+  code: ops-triage-pjob
+  name: Ops Triage PJob
+  description: Triggered by generic-webhook declarative routes
+spec:
+  agent: ops-triage-agent
+  workflow: ops-triage-workflow
+  execution:
+    timeout: 600

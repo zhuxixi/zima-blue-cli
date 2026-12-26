@@ -41,6 +41,7 @@ github = "zima.providers.github:GitHubProvider"
 # Built-in inbound event sources discovered via SourceRegistry (zima/sources/registry.py).
 [project.entry-points."zima.event_sources"]
 github = "zima.sources.github:GitHubWebhookSource"
+generic-webhook = "zima.sources.generic_webhook:GenericWebhookSource"
 
 [dependency-groups]
 dev = [

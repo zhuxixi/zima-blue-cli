@@ -310,6 +310,7 @@ def dispatch_matched_routes(
     dispatcher: Optional[DispatchWorker] = None,
     event_id_override: Optional[str] = None,
     extra_vars_by_route: Optional[dict[str, dict[str, str]]] = None,
+    ledger_duplicate: bool = False,
 ) -> dict[str, str]:
     """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess."""
     _reap_children()
@@ -321,7 +322,9 @@ def dispatch_matched_routes(
         dedup_key = f"route:{envelope.idempotency_key}#{code}"
         with _state_lock:
             last = _recent_events.get(dedup_key)
-            is_dup = last is not None and time.monotonic() - last < _DEDUP_WINDOW
+            is_dup = ledger_duplicate or (
+                last is not None and time.monotonic() - last < _DEDUP_WINDOW
+            )
         if is_dup:
             statuses[code] = "duplicate"
             continue
@@ -633,7 +636,16 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._handle_shutdown_post()
             return
 
-        if self.path != "/webhook":
+        source_name: Optional[str] = None
+        if self.path == "/webhook":
+            source_name = None
+        elif self.path.startswith("/webhook/"):
+            candidate = self.path[len("/webhook/") :].strip("/")
+            if not candidate or "/" in candidate or "?" in candidate:
+                self._send_json(404, {"error": "not found"})
+                return
+            source_name = candidate
+        else:
             self._send_json(404, {"error": "not found"})
             return
 
@@ -641,7 +653,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "webhook disabled"})
             return
 
-        self._handle_webhook_post()
+        self._handle_webhook_post(source_name=source_name)
 
     def _handle_shutdown_post(self) -> None:
         client_ip = self.client_address[0] if self.client_address else None
@@ -664,7 +676,11 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"status": "shutting_down"})
         self._trigger_shutdown()
 
-    def _resolve_event_source(self) -> EventSource:
+    def _resolve_event_source(self, source_name: Optional[str] = None) -> EventSource:
+        if source_name is not None:
+            if self.event_source is not None and self.event_source.name == source_name:
+                return self.event_source
+            return get_default_source_registry().get(source_name)
         if self.event_source is not None:
             return self.event_source
         try:
@@ -722,7 +738,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             return [], []
         return TicketStore(db_path=db_path, read_only=True).classify_thread_subscription(thread_key)
 
-    def _handle_webhook_post(self) -> None:
+    def _handle_webhook_post(self, source_name: Optional[str] = None) -> None:
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except (ValueError, TypeError):
@@ -738,8 +754,13 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
             self._send_json(413, {"error": "payload too large"})
             return
 
+        try:
+            source = self._resolve_event_source(source_name=source_name)
+        except SourceNotFoundError:
+            self._send_json(404, {"error": f"unknown event source: {source_name}"})
+            return
+
         payload = self.rfile.read(content_length)
-        source = self._resolve_event_source()
 
         if not source.verify(payload, self.headers, secret=self.secret):
             self._send_json(400, {"error": "invalid signature"})
@@ -771,10 +792,13 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 return
 
             persisted_event_id = envelope.event_id
+            is_ledger_duplicate = False
             try:
                 record_res = self._resolve_event_ledger().record(envelope)
-                if record_res.is_duplicate and record_res.existing_event_id:
-                    persisted_event_id = record_res.existing_event_id
+                if record_res.is_duplicate:
+                    is_ledger_duplicate = True
+                    if record_res.existing_event_id:
+                        persisted_event_id = record_res.existing_event_id
             except Exception as ledger_exc:  # noqa: BLE001 - ledger failure must not block delivery
                 print(
                     f"[webhook] failed to record event {envelope.event_id} to ledger: {ledger_exc}",
@@ -907,6 +931,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                     dispatcher=self.dispatcher,
                     event_id_override=persisted_event_id,
                     extra_vars_by_route=extra_vars_by_route,
+                    ledger_duplicate=is_ledger_duplicate,
                 )
                 body: dict = {"triggered": list(statuses.keys())}
                 if statuses:
@@ -925,7 +950,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
 
             event = envelope_to_pr_labeled_event(envelope)
             if event is None:
-                self._send_json(200, {"event_id": envelope.event_id, "triggered": []})
+                self._send_json(200, {"event_id": persisted_event_id, "triggered": []})
                 return
 
             if self.on_event:

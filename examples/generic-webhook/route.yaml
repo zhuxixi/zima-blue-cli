@@ -1,0 +1,28 @@
+apiVersion: zima.io/v1
+kind: Route
+metadata:
+  code: ops-alerts-route
+  name: Ops Alerts Webhook Route
+  description: Route authorized ops-alerts messages from generic-webhook to ops-triage-pjob
+spec:
+  enabled: true
+  priority: 10
+  stopOnMatch: false
+  match:
+    source: generic-webhook
+    eventTypes:
+      - message.created
+    channels:
+      - ops-alerts
+  auth:
+    allowAnyActor: false
+    allowedActors:
+      - alice
+      - oncall-bot
+  target:
+    pjob: ops-triage-pjob
+    variables:
+      channel: "{{ payload.channel }}"
+      thread_id: "{{ payload.thread_id }}"
+      thread_key: "{{ thread_key }}"
+      message_text: "{{ payload.text }}"
