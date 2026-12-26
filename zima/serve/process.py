@@ -443,6 +443,8 @@ def _build_child_argv(cfg: GatewayConfig, *, pid_file: Path) -> list[str]:
         argv.extend(["--pjob", route.code])
         if route.repo is not None:
             argv.extend(["--repo", route.repo])
+    for route_code in cfg.route_codes:
+        argv.extend(["--route", route_code])
     if cfg.smee_url:
         argv.extend(["--smee-url", cfg.smee_url])
     if cfg.allow_no_secret:

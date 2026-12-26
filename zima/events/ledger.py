@@ -75,14 +75,49 @@ class EventLedger:
     cleanups never encounter lingering open file handles.
     """
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False) -> None:
         self._db_path = get_events_db_path() if db_path is None else Path(db_path)
+        self._read_only = read_only
         self._write_lock = threading.RLock()
-        self._init_db()
+        if not self._read_only:
+            self._init_db()
 
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise RuntimeError("EventLedger was opened in read-only mode")
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        uri_base = self._db_path.resolve().as_uri()
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(
+                f"{uri_base}?mode=ro",
+                uri=True,
+                timeout=_CONNECT_TIMEOUT_SECONDS,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return conn
+        except sqlite3.OperationalError:
+            if conn is not None:
+                conn.close()
+            conn = sqlite3.connect(
+                f"{uri_base}?mode=ro&immutable=1",
+                uri=True,
+                timeout=_CONNECT_TIMEOUT_SECONDS,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            return conn
+
+    def _connect_for_read(self) -> sqlite3.Connection:
+        return self._connect_ro() if self._read_only else self._connect()
 
     def _connect(self) -> sqlite3.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +181,7 @@ class EventLedger:
             ValueError: if ``envelope`` fails validation or collides on
                 ``event_id`` with a different ``idempotency_key``.
         """
+        self._require_writable()
         errors = envelope.validate()
         if errors:
             raise ValueError("; ".join(errors))
@@ -215,11 +251,18 @@ class EventLedger:
         cleaned = str(event_id or "").strip()
         if not cleaned:
             return None
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM events WHERE event_id = ?",
-                (cleaned,),
-            ).fetchone()
+        if self._read_only and not self._db_path.exists():
+            return None
+        try:
+            with closing(self._connect_for_read()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?",
+                    (cleaned,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
         return self._row_to_envelope(row) if row is not None else None
 
     def get_by_idempotency_key(self, idempotency_key: str) -> Optional[EventEnvelope]:
@@ -227,11 +270,18 @@ class EventLedger:
         cleaned = str(idempotency_key or "").strip()
         if not cleaned:
             return None
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM events WHERE idempotency_key = ?",
-                (cleaned,),
-            ).fetchone()
+        if self._read_only and not self._db_path.exists():
+            return None
+        try:
+            with closing(self._connect_for_read()) as conn:
+                row = conn.execute(
+                    "SELECT * FROM events WHERE idempotency_key = ?",
+                    (cleaned,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
         return self._row_to_envelope(row) if row is not None else None
 
     def list_events(
@@ -266,8 +316,15 @@ class EventLedger:
         sql = f"SELECT * FROM events {where_sql} ORDER BY received_at DESC, seq DESC LIMIT ?"
         params.append(limit)
 
-        with closing(self._connect()) as conn:
-            rows = conn.execute(sql, params).fetchall()
+        if self._read_only and not self._db_path.exists():
+            return []
+        try:
+            with closing(self._connect_for_read()) as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
         return [self._row_to_envelope(row) for row in rows]
 
     def count(
@@ -286,6 +343,13 @@ class EventLedger:
             clauses.append("thread_key = ?")
             params.append(thread_key.strip())
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with closing(self._connect()) as conn:
-            row = conn.execute(f"SELECT COUNT(*) FROM events {where_sql}", params).fetchone()
+        if self._read_only and not self._db_path.exists():
+            return 0
+        try:
+            with closing(self._connect_for_read()) as conn:
+                row = conn.execute(f"SELECT COUNT(*) FROM events {where_sql}", params).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return 0
+            raise
         return int(row[0]) if row else 0

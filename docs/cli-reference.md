@@ -967,6 +967,78 @@ zima quickstart [OPTIONS]
 | `name` | `--name, -n` | TEXT | no | — | — | no | no |
 | `work_dir` | `--work-dir, -w` | TEXT | no | — | — | no | no |
 
+## `zima route`
+
+Inspect, validate, and dry-run test declarative event routing rules
+
+**Usage**:
+
+```text
+zima route COMMAND [ARGS]...
+```
+
+## `zima route list`
+
+List configured declarative event routes sorted by priority
+
+**Usage**:
+
+```text
+zima route list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima route show`
+
+Show details of a declarative event route configuration
+
+**Usage**:
+
+```text
+zima route show [OPTIONS] CODE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | yes | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima route test`
+
+Offline dry-run explaining which route matches or rejects a ledger event
+
+**Usage**:
+
+```text
+zima route test [OPTIONS] EVENT_ID
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `event_id` | `EVENT_ID` | TEXT | yes | — | — | no | no |
+| `route` | `--route` | TEXT | no | `` | — | yes | no |
+| `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
+| `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima route validate`
+
+Validate one or all declarative event route configurations
+
+**Usage**:
+
+```text
+zima route validate [OPTIONS] [CODE]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | no | — | — | no | no |
+| `resolve_refs` | `--resolve-refs` | BOOL | no | `false` | — | no | yes |
+
 ## `zima schedule`
 
 Schedule management - daemon cycle configuration
@@ -1112,6 +1184,7 @@ zima serve [OPTIONS] COMMAND [ARGS]...
 | `foreground` | `--foreground` | BOOL | no | `false` | — | no | yes |
 | `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
 | `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `route` | `--route` | TEXT | no | `` | — | yes | no |
 | `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
 | `port` | `--port` | INTEGER | no | `8765` | — | no | no |
 | `host` | `--host` | TEXT | no | `127.0.0.1` | — | no | no |
@@ -1150,6 +1223,7 @@ zima serve start [OPTIONS]
 |---|---|---|---|---|---|---|---|
 | `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
 | `repo` | `--repo` | TEXT | no | `` | — | yes | no |
+| `route` | `--route` | TEXT | no | `` | — | yes | no |
 | `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
 | `port` | `--port` | INTEGER | no | `8765` | — | no | no |
 | `secret` | `--secret` | TEXT | no | — | — | no | no |

@@ -30,6 +30,7 @@ layers:
   - {name: serve,          packages: ["zima.serve"]}
   - {name: entry_adapters, packages: ["zima.daemon_runner", "zima.webhook"]}
   - {name: queue,          packages: ["zima.queue"]}
+  - {name: event_router,   packages: ["zima.router"]}
   - {name: runtime,        packages: ["zima.core"]}
   - {name: providers,      packages: ["zima.providers"]}
   - {name: scenes,         packages: ["zima.scenes"]}

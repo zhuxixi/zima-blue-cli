@@ -26,6 +26,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="Local HTTP port")
     parser.add_argument("--pjob", action="append", default=[], help="PJob code (repeatable)")
     parser.add_argument("--repo", action="append", default=[], help="Repo binding (repeatable)")
+    parser.add_argument(
+        "--route",
+        action="append",
+        default=[],
+        help="Declarative Route config code (repeatable)",
+    )
     parser.add_argument("--smee-url", default=None, help="smee.io channel URL")
     parser.add_argument("--allow-no-secret", action="store_true", help="Disable HMAC check")
     parser.add_argument(
@@ -57,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = GatewayConfig(
         port=args.port,
         routes=routes,
+        route_codes=list(args.route),
         secret=secret,
         allow_no_secret=args.allow_no_secret,
         skip_draft=not args.no_skip_draft,
