@@ -12,7 +12,9 @@ from typing import Any, Optional
 from zima.events.envelope import now_utc_iso
 from zima.events.ledger import get_events_db_path
 
-VALID_AUDIT_DECISIONS: frozenset[str] = frozenset({"matched", "denied_actor", "no_match"})
+VALID_AUDIT_DECISIONS: frozenset[str] = frozenset(
+    {"matched", "denied_actor", "no_match", "observed_only"}
+)
 DEFAULT_AUDIT_LIMIT: int = 50
 MAX_AUDIT_LIMIT: int = 1000
 
@@ -235,7 +237,22 @@ class RouteAuditStore:
                     target_pjob=denied.pjob_code,
                 )
             )
-        if not evaluation.matched and not evaluation.denied:
+        for obs in getattr(evaluation, "observed", ()):
+            written.append(
+                self.record_decision(
+                    event_id=target_event_id,
+                    route_code=obs.route_code,
+                    decision="observed_only",
+                    reason=obs.reason,
+                    actor=evaluation.actor,
+                    target_pjob=obs.pjob_code,
+                )
+            )
+        if (
+            not evaluation.matched
+            and not evaluation.denied
+            and not getattr(evaluation, "observed", ())
+        ):
             written.append(
                 self.record_decision(
                     event_id=target_event_id,

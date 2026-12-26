@@ -177,6 +177,16 @@ commands:
     description: "Inspect host OS service status, serve.env permissions, and /health"
   "zima service uninstall":
     description: "Stop, unregister, and remove the managed host OS service"
+  "zima ticket":
+    description: "Inspect and manage Tickets, cross-thread subscriptions, and immutable Mandates"
+  "zima ticket create":
+    description: "Create a new Ticket work item and optionally link an initial thread"
+  "zima ticket link-thread":
+    description: "Link a thread_key to a Ticket in observe or authorize mode"
+  "zima ticket list":
+    description: "List tracked Tickets from the local SQLite store"
+  "zima ticket show":
+    description: "Show Ticket details, subscribed threads, immutable Mandates, or aggregated context"
   "zima variable":
     description: "Variable management commands"
   "zima variable create":

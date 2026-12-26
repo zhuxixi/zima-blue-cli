@@ -45,6 +45,9 @@ class RouteMatch(YamlSerializable):
         )
 
 
+VALID_ROUTE_AUTH_MODES: frozenset[str] = frozenset({"authorize", "observe"})
+
+
 @dataclass
 class RouteAuth(YamlSerializable):
     """Fail-closed actor authorization gate for a declarative route."""
@@ -56,6 +59,8 @@ class RouteAuth(YamlSerializable):
 
     allowed_actors: list[str] = field(default_factory=list)
     allow_any_actor: bool = False
+    mode: str = "authorize"
+    scope: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Any) -> RouteAuth:
@@ -63,9 +68,13 @@ class RouteAuth(YamlSerializable):
             return cls()
         raw_actors = data.get("allowedActors", data.get("allowed_actors", []))
         raw_allow_any = data.get("allowAnyActor", data.get("allow_any_actor", False))
+        raw_mode = data.get("mode", "authorize")
+        raw_scope = data.get("scope", {})
         return cls(
             allowed_actors=list(raw_actors) if isinstance(raw_actors, list) else raw_actors,
             allow_any_actor=raw_allow_any,
+            mode=raw_mode if raw_mode is not None else "authorize",
+            scope=dict(raw_scope) if isinstance(raw_scope, dict) else raw_scope,
         )
 
 
@@ -194,6 +203,13 @@ class RouteConfig(BaseConfig):
         else:
             if not isinstance(self.auth.allow_any_actor, bool):
                 errors.append("spec.auth.allowAnyActor must be a boolean")
+            if (
+                not isinstance(self.auth.mode, str)
+                or self.auth.mode.strip().lower() not in VALID_ROUTE_AUTH_MODES
+            ):
+                errors.append(f"spec.auth.mode must be one of {sorted(VALID_ROUTE_AUTH_MODES)}")
+            if not isinstance(self.auth.scope, dict):
+                errors.append("spec.auth.scope must be a mapping")
             if not isinstance(self.auth.allowed_actors, list):
                 errors.append("spec.auth.allowedActors must be a list of strings")
             else:

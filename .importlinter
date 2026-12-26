@@ -20,6 +20,7 @@ layers =
     zima.execution
     zima.review
     zima.projection
+    zima.tickets
     zima.sources
     zima.events
     zima.config

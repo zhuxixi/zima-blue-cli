@@ -1375,6 +1375,87 @@ zima service uninstall [OPTIONS]
 | `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
 | `name` | `--name` | TEXT | no | — | — | no | no |
 
+## `zima ticket`
+
+Inspect and manage Tickets, cross-thread subscriptions, and immutable Mandates
+
+**Usage**:
+
+```text
+zima ticket COMMAND [ARGS]...
+```
+
+## `zima ticket create`
+
+Create a new Ticket work item and optionally link an initial thread
+
+**Usage**:
+
+```text
+zima ticket create [OPTIONS] TITLE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `title` | `TITLE` | TEXT | yes | — | — | no | no |
+| `ticket_id` | `--id` | TEXT | no | — | — | no | no |
+| `thread` | `--thread` | TEXT | no | — | — | no | no |
+| `mode` | `--mode` | TEXT | no | `observe` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima ticket link-thread`
+
+Link a thread_key to a Ticket in observe or authorize mode
+
+**Usage**:
+
+```text
+zima ticket link-thread [OPTIONS] TICKET_ID THREAD_KEY
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `ticket_id` | `TICKET_ID` | TEXT | yes | — | — | no | no |
+| `thread_key` | `THREAD_KEY` | TEXT | yes | — | — | no | no |
+| `mode` | `--mode` | TEXT | no | `observe` | — | no | no |
+| `linked_by` | `--by` | TEXT | no | `cli` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima ticket list`
+
+List tracked Tickets from the local SQLite store
+
+**Usage**:
+
+```text
+zima ticket list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `status` | `--status` | TEXT | no | — | — | no | no |
+| `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima ticket show`
+
+Show Ticket details, subscribed threads, immutable Mandates, or aggregated context
+
+**Usage**:
+
+```text
+zima ticket show [OPTIONS] TICKET_ID
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `ticket_id` | `TICKET_ID` | TEXT | yes | — | — | no | no |
+| `context` | `--context` | BOOL | no | `false` | — | no | yes |
+| `output_format` | `--format, -f` | TEXT | no | `md` | — | no | no |
+| `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
+| `max_bytes` | `--max-bytes` | INTEGER | no | `32768` | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `zima variable`
 
 Variable management commands

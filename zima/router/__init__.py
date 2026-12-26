@@ -10,6 +10,7 @@ from zima.router.audit import (
 from zima.router.engine import (
     DeniedRoute,
     MatchedRoute,
+    ObservedRoute,
     RouteEngine,
     RouteEvaluation,
     RouteLoadError,
@@ -25,6 +26,7 @@ __all__ = [
     "DeniedRoute",
     "MAX_AUDIT_LIMIT",
     "MatchedRoute",
+    "ObservedRoute",
     "RouteAuditRecord",
     "RouteAuditStore",
     "RouteEngine",
