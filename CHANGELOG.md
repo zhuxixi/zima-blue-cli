@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.11.0] - 2026-12-26
+
+### Features
+- **sources**: add GenericWebhookSource plugin and multi-channel E2E loop (#322) (#340)
+- **domain**: add Ticket, immutable Mandate authorization, and cross-thread projection (#321) (#339)
+- **projection**: add read-only ThreadProjector and agent context injection (#320) (#337)
+- **router**: declarative Route config, fail-closed actor allow-list engine, audit store, and zima route CLI (#319) (#336)
+- **queue**: persistent dispatch queue, concurrency cap, per-thread locks, and zima queue CLI (#317) (#334)
+- **sources**: add EventSource protocol and GitHub webhook/scan_pr adapters (#316) (#333)
+- **events**: add EventEnvelope, SQLite WAL EventLedger, and zima events CLI (#315) (#332)
+- **service**: add cross-platform host autostart wrappers (systemd & launchd) (#314) (#330)
+- **docker**: add systemd-free Docker image, healthcheck, and non-blocking child reapers (#313) (#329)
+- **serve**: add unified cross-platform gateway command (zima serve) (#328)
+- **cr**: add round decay, non-runtime stratification, delta gate, and advisory cap (#326) (#327)
+- **webhook**: add /health, /shutdown control plane and SIGTERM graceful shutdown (#311) (#324)
+
+### Fixes
+- **serve**: fix generic thread dedup revision, scrub webhook secret, and polish CLI status (#342)
+- **test**: gate test_kimi_agent_real behind opt-in flag (#335) (#341)
+
+### Changes
+- **executor**: decouple PR validation and generalize target dedup/FailureGuard (#318) (#331)
+- test(runtime): add CR pipeline regression suite and unify process helpers (#310) (#323) (#310)
+
+[0.11.0]: https://github.com/zhuxixi/zima-blue-cli/compare/v0.10.0...v0.11.0
+
 ## [0.10.0] - 2026-12-15
 
 ### Features
