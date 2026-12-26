@@ -43,9 +43,9 @@ uv run python scripts/cleanup.py --auto
 
 ## Architecture
 
-### Configuration Entity System (6 + 1 types)
+### Configuration Entity System (7 + 1 types)
 
-The core design is composability through seven YAML-based configuration types:
+The core design is composability through eight YAML-based configuration types:
 
 | Entity | Model | Purpose |
 |--------|-------|---------|
@@ -56,13 +56,14 @@ The core design is composability through seven YAML-based configuration types:
 | PMG | `PMGConfig` | Dynamic CLI parameter groups with conditions |
 | **PJob** | `PJobConfig` | **Execution layer** — composes all above into a runnable job |
 | **Schedule** | `ScheduleConfig` | **Daemon scheduling** — 32-cycle PJob scheduling with stages |
+| **Route** | `RouteConfig` | **Event routing** — declarative match rules, fail-closed actor allow-list, and PJob variable mapping (#319) |
 
 **Resolution precedence** (highest to lowest): PJob runtime overrides → PJob explicit refs → Agent defaults → System defaults.
 
 ### Key Layers
 
 - **`zima/cli.py`** — Typer CLI entry point. Registers subcommand groups. Has Windows UTF-8 fix.
-- **`zima/commands/`** — CLI subcommand implementations (agent, workflow, variable, env, pmg, pjob, schedule, daemon).
+- **`zima/commands/`** — CLI subcommand implementations (`agent`, `workflow`, `variable`, `env`, `pmg`, `pjob`, `schedule`, `daemon`, `webhook-server`, `serve`, `service`, `events`, `queue`, `route`, `ticket`).
 - **`zima/config/manager.py`** — `ConfigManager`: unified CRUD for all config types. Single class handles create/read/update/delete/list for every entity kind via `KINDS` set.
 - **`zima/models/`** — Dataclasses for each entity. `BaseConfig` provides common YAML load/save. `Metadata` has code/name/description.
 - **`zima/execution/executor.py`** — `PJobExecutor`: resolves ConfigBundle (agent+workflow+variable+env+pmg), renders template, builds command, executes subprocess.
@@ -70,6 +71,7 @@ The core design is composability through seven YAML-based configuration types:
 - **`zima/core/kimi_runner.py`** / **`zima/core/claude_runner.py`** — Agent-specific subprocess runners for Kimi and Claude. (`pi` and `agy` reuse the executor's generic subprocess + stdin-pipe path; `agy` bridges stdin to `agy -p <prompt>` via `zima/execution/agy_wrapper.py`.)
 - **`zima/execution/background_runner.py`** — Background PJob execution in detached process.
 - **`zima/execution/history.py`** — Execution history tracking with PID recording.
+- **`zima/execution/target_resolver.py`** — `ExecutionTarget` (decoupled PR + generic non-PR target resolution and dedup revision keying via `revision` / `trigger_event_id` / `event_id` / `head_sha`, #318).
 - **`zima/execution/actions_runner.py`** — `ActionsRunner`: executes preExec actions before agent starts and postExec actions after agent exit. Supports `SkipAction` to short-circuit execution when preExec finds no work.
 - **`zima/actions/base.py`** — `ActionProvider` ABC — interface all providers implement (add_label, remove_label, post_comment, fetch_diff, scan_prs, verify_pr_label — fail-closed by default).
 - **`zima/actions/registry.py`** — `ProviderRegistry`: discovers providers (built-in github + external) via the `zima.action_providers` entry-point group.
@@ -81,8 +83,13 @@ The core design is composability through seven YAML-based configuration types:
 - **`zima/providers/github.py`** — `GitHubProvider`: wraps `gh` CLI for label/comment/diff/scan_prs operations.
 - **`zima/models/actions.py`** — `PreExecAction` / `PostExecAction` / `ActionsConfig`: dataclasses for PJob pre-execution and post-execution automation.
 - **`zima/review/parser.py`** — `ReviewParser`: parses `<zima-review>` XML blocks from agent stdout into structured review results.
-- **`zima/sources/`** — `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), and built-in GitHub Webhook / `scan_pr` adapters (`github.py`) normalizing inbound events into `EventEnvelope` (#316).
+- **`zima/sources/`** — `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), built-in GitHub Webhook / `scan_pr` adapters (`github.py`, #316), and `GenericWebhookSource` (`generic_webhook.py`, HMAC-SHA256 + ±300s replay guard + `POST /webhook/<source_name>`, #322).
 - **`zima/events/`** — `EventEnvelope` (`envelope.py`) and SQLite WAL `EventLedger` (`ledger.py`, `ZIMA_HOME/events.db`), inspected via `zima events` (#315).
+- **`zima/queue/`** — `DispatchQueueStore` (`store.py`) and `DispatchWorker` (`dispatcher.py`: global concurrency cap + per-`thread_key` serialization), inspected via `zima queue` (#317).
+- **`zima/router/`** — `RouteEngine` (`engine.py`: priority matching + fail-closed actor allow-list) and `RouteAuditStore` (`audit.py`: `route_audits`), inspected via `zima route` (#319).
+- **`zima/projection/`** — Read-only `ThreadProjector` (`projector.py`: secret redaction, strict UTF-8 byte caps, `thread-context.{md,json}` & cross-thread `ticket-context.{md,json}` injection), inspected via `zima events thread` / `zima ticket show --context` (#320, #321).
+- **`zima/tickets/`** — `TicketStore` (`store.py`: `Ticket`, `ticket_threads` `observe`/`authorize`, Python frozen + SQLite trigger immutable `Mandate`, `mandate_executions` audit), managed via `zima ticket` (#321).
+- **`zima/serve/`** — Unified cross-platform gateway (`runtime.py` `GatewayConfig`/`run_gateway`, `process.py` self-hosted background start/stop/status/logs + PID identity check, `healthcheck.py` container probe, `service.py` Linux `systemd --user` & macOS `launchd` thin wrappers; #312–#314).
 - **`zima/scenes.py`** — `Scene` dataclass, `load_scenes()` merges built-in scenes with user-defined `~/.zima/scenes.yaml`.
 - **`zima/daemon_runner.py`** — Entry point for detached daemon process (`python -m zima.daemon_runner`).
 - **`zima/core/daemon_scheduler.py`** — `DaemonScheduler`: 32-cycle PJob scheduling with stage timers, PJob spawn/kill, JSONL history.
@@ -128,17 +135,19 @@ zima pjob run <code>
 
 ```
 ~/.zima/
-├── configs/{agents,workflows,variables,envs,pmgs,pjobs,schedules}/   # YAML configs
-├── daemon/                    # Daemon runtime (PID, state, logs, history)
+├── configs/{agents,workflows,variables,envs,pmgs,pjobs,schedules,routes}/   # YAML configs
+├── serve/                     # Unified gateway runtime (serve.pid, serve.log, scheduler/) (#312)
+├── daemon/                    # Legacy daemon runtime (PID, state, logs, history)
 │   ├── daemon.pid
 │   ├── daemon.log
 │   ├── state.json
 │   └── history/*.jsonl
 ├── temp/                      # Temporary execution artifacts
-│   └── pjobs/                # PJob execution working directories (auto-cleaned)
+│   └── pjobs/                # PJob working dirs (prompt.md, thread-context.{md,json}, ticket-context.{md,json}, mandate-summary.md)
 ├── history/
-│   └── pjobs.json           # Execution history (per-PJob records, max 100 each)
-├── events.db                 # SQLite WAL normalized event ledger (#315, #316)
+│   ├── pjobs.json           # Execution history (per-PJob records, max 100 each)
+│   └── pjobs/<code>/<id>.json # Per-execution runtime state files
+├── events.db                 # SQLite WAL ledger, dispatch_queue, route_audits, tickets/mandates, webhook_dispatches (#315–#322)
 └── scenes.yaml                # User-defined quickstart scene overrides
 ```
 
@@ -215,6 +224,7 @@ PR reviews use three independent APIs. Different CR tools submit via different e
 - Windows taskkill: add `/T` to kill entire process tree (PJob child processes don't die with daemon)
 - Runtime paths must use `get_zima_home()` not `Path.home() / ".zima"` (respects ZIMA_HOME env var)
 - Agent subprocesses are started with `start_new_session=True` (own process group). Terminate them only through `zima.execution.process_control.terminate_process` (POSIX `killpg` / Windows `taskkill /T`); never hand-write terminate→wait→kill. Check liveness only via `history._is_pid_alive` (never `os.kill(pid, 0)` — on Windows it kills the target).
+- Gateway-only secrets (`ZIMA_WEBHOOK_SECRET`) are scrubbed from child environments before spawning PJob / agent subprocesses; stale `ZIMA_THREAD_*` / `ZIMA_MANDATE_*` / `ZIMA_TICKET_*` vars are scrubbed at the top of executor injection helpers to prevent nested-PJob leakage.
 
 ## Documentation
 

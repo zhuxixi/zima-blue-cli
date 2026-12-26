@@ -1137,10 +1137,15 @@ class PJobExecutor:
 
         return prompt_file
 
+    # Gateway-only secrets that must never leak implicitly into agent subprocesses.
+    _STRIPPED_INHERITED_ENV_VARS: tuple[str, ...] = ("ZIMA_WEBHOOK_SECRET",)
+
     def _resolve_env(self, bundle: ConfigBundle) -> dict[str, str]:
         """Resolve environment variables including secrets."""
-        # Start with current environment
+        # Start with current environment, scrubbing gateway-only secrets
         env = dict(os.environ)
+        for key in self._STRIPPED_INHERITED_ENV_VARS:
+            env.pop(key, None)
 
         if bundle.env:
             # Add plain variables

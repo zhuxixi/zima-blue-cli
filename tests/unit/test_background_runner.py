@@ -167,3 +167,46 @@ class TestUsageForwarding:
         assert rc == 0
         state = history.get_runtime_state(pjob_code, execution_id)
         assert state["usage"] == usage
+
+
+class TestBackgroundRunnerExitCodes:
+    def _make_result(self, status_value: str, returncode: int = 0):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            stdout="",
+            stderr="skipped reason" if status_value == "skipped" else "boom",
+            status=SimpleNamespace(value=status_value),
+            returncode=returncode,
+            duration_seconds=0.0,
+            scan_pr_result=None,
+            error_detail="",
+            usage=None,
+        )
+
+    def test_skipped_exits_zero_and_persists_skipped_status(self, isolated_zima_home):
+        """A cleanly skipped PJob must exit 0 so DispatchWorker does not mark it failed."""
+        from unittest.mock import patch
+
+        from zima.execution.background_runner import run_pjob_in_background
+        from zima.execution.history import ExecutionHistory
+
+        with patch("zima.execution.executor.PJobExecutor") as MockExecutor:
+            MockExecutor.return_value.execute.return_value = self._make_result("skipped", 0)
+            rc = run_pjob_in_background("skip-pjob", "sk000001")
+
+        assert rc == 0
+        state = ExecutionHistory().get_runtime_state("skip-pjob", "sk000001")
+        assert state is not None
+        assert state["status"] == "skipped"
+
+    def test_failed_exits_one(self, isolated_zima_home):
+        from unittest.mock import patch
+
+        from zima.execution.background_runner import run_pjob_in_background
+
+        with patch("zima.execution.executor.PJobExecutor") as MockExecutor:
+            MockExecutor.return_value.execute.return_value = self._make_result("failed", 1)
+            rc = run_pjob_in_background("fail-pjob", "fl000001")
+
+        assert rc == 1

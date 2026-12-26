@@ -52,7 +52,7 @@ def run_pjob_in_background(
         dedup_off: Whether to skip the duplicate-execution dedup guard.
 
     Returns:
-        Exit code (0 for success, 1 for failure).
+        Exit code (0 for success or clean skip, 1 for failure).
     """
     from zima.execution.executor import PJobExecutor
     from zima.execution.history import ExecutionHistory
@@ -133,7 +133,7 @@ def run_pjob_in_background(
         usage=getattr(result, "usage", None),
     )
 
-    return 0 if result.status.value == "success" else 1
+    return 0 if result.status.value in ("success", "skipped") else 1
 
 
 def main() -> int:

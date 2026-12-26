@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     def _log_ready() -> None:
         parts = [f"port={cfg.port}", f"pid={os.getpid()}"]
         if cfg.webhook_enabled:
-            parts.append(f"webhook={len(cfg.routes)} route(s)")
+            parts.append(f"webhook={cfg.total_routes_count} route(s)")
         if cfg.smee_url:
             parts.append("smee=on")
         if cfg.schedule:

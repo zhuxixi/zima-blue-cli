@@ -145,6 +145,13 @@ def _start_reaper_thread() -> None:
     threading.Thread(target=_loop, daemon=True, name="zima-webhook-reaper").start()
 
 
+def _build_pjob_subprocess_env() -> dict[str, str]:
+    """Build subprocess env for spawned PJobs with gateway-only secrets scrubbed."""
+    env = os.environ.copy()
+    env.pop("ZIMA_WEBHOOK_SECRET", None)
+    return env
+
+
 def _dup_key(event: PullRequestLabeledEvent, code: str) -> str:
     return f"{event.repo}#{event.pr_number}#{event.head_sha}#{code}"
 
@@ -212,6 +219,7 @@ def trigger_pjobs(event: PullRequestLabeledEvent, routes: list[PjobRoute]) -> di
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
+                "env": _build_pjob_subprocess_env(),
             }
             if sys.platform == "win32":
                 popen_kwargs["creationflags"] = (
@@ -442,6 +450,7 @@ def dispatch_matched_routes(
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
+                "env": _build_pjob_subprocess_env(),
             }
             if sys.platform == "win32":
                 popen_kwargs["creationflags"] = (
@@ -700,12 +709,17 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         else:
             smee_info = _default_smee_status()
 
+        routes_count = (
+            len(self.route_engine.routes)
+            if self.route_engine is not None
+            else len(self.pjob_routes or [])
+        )
         payload: dict = {
             "status": "ok",
             "pid": os.getpid(),
             "version": get_version(),
             "uptime_seconds": uptime,
-            "routes_count": len(self.pjob_routes or []),
+            "routes_count": routes_count,
             "smee": smee_info,
         }
         if self.health_extra is not None:

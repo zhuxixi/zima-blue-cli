@@ -53,6 +53,11 @@ class GatewayConfig:
         """Return True when at least one legacy --pjob or declarative --route is configured."""
         return bool(self.routes or self.route_codes)
 
+    @property
+    def total_routes_count(self) -> int:
+        """Total configured webhook routes (legacy --pjob + declarative --route)."""
+        return len(self.routes) + len(self.route_codes)
+
 
 def validate_bind_host(host: str) -> tuple[bool, bool, str]:
     """Validate a gateway bind host and report ``(is_valid, is_loopback, error)``.

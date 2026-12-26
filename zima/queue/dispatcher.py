@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -104,8 +105,12 @@ def launch_pjob_background_runner(task: DispatchTask) -> LaunchedTask:
         },
     )
 
+    child_env = os.environ.copy()
+    child_env.pop("ZIMA_WEBHOOK_SECRET", None)
+
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
+        "env": child_env,
     }
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = (
@@ -288,7 +293,7 @@ class DispatchWorker:
             if task.execution_id:
                 try:
                     state = ExecutionHistory().get_runtime_state(task.pjob_code, task.execution_id)
-                    if state and state.get("status") == "success":
+                    if state and state.get("status") in ("success", "skipped"):
                         succeeded = True
                 except Exception:  # noqa: BLE001
                     succeeded = False
