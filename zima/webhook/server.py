@@ -785,18 +785,23 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 # Permission boundary (#321): if this thread is subscribed exclusively
                 # in observe mode across open Tickets, keep the event in the ledger for
                 # Ticket projection context and suppress write PJob execution.
-                auth_ticket_ids: list[str] = []
-                obs_ticket_ids: list[str] = []
+                # Fail closed if subscription classification cannot be read so an
+                # observe-only thread can never fall through to write-PJob dispatch.
                 try:
                     auth_ticket_ids, obs_ticket_ids = self._classify_thread_subscription(
                         envelope.thread_key
                     )
-                except Exception as ticket_exc:  # noqa: BLE001
+                except Exception as ticket_exc:  # noqa: BLE001 - permission gate must fail closed
                     print(
                         f"[webhook] failed to inspect ticket subscriptions for "
                         f"{envelope.thread_key}: {ticket_exc}",
                         file=sys.stderr,
                     )
+                    self._send_json(
+                        200,
+                        {"triggered": [], "error": "ticket_classification_failed"},
+                    )
+                    return
 
                 if obs_ticket_ids and not auth_ticket_ids:
                     try:
@@ -837,6 +842,8 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
 
                 extra_vars_by_route: dict[str, dict[str, str]] = {}
                 issued_mandates: list[Mandate] = []
+                dispatchable_matches: list[MatchedRoute] = []
+                mandate_failed_routes: list[str] = []
                 if evaluation.matched:
                     try:
                         t_store = self._resolve_ticket_store()
@@ -844,46 +851,59 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                             trigger_event_id=persisted_event_id,
                             limit=50,
                         )
+                    except Exception as store_exc:  # noqa: BLE001 - fail closed without Mandate
+                        print(
+                            f"[webhook] failed to access ticket store for mandate issuance on "
+                            f"{persisted_event_id}: {store_exc}",
+                            file=sys.stderr,
+                        )
+                        mandate_failed_routes.extend(m.route_code for m in evaluation.matched)
+                    else:
                         for matched in evaluation.matched:
-                            reuse = next(
-                                (
-                                    m
-                                    for m in existing_for_event
-                                    if m.route_code == matched.route_code
-                                    and m.target_pjob == matched.pjob_code
-                                ),
-                                None,
-                            )
-                            if reuse is not None:
-                                mandate = reuse
-                            else:
-                                _, mandate = t_store.ensure_authorized_ticket_and_mandate(
-                                    thread_key=envelope.thread_key,
-                                    granted_by=envelope.actor,
-                                    trigger_event_id=persisted_event_id,
-                                    route_code=matched.route_code,
-                                    target_pjob=matched.pjob_code,
-                                    scope=_build_mandate_scope(matched, envelope),
+                            try:
+                                reuse = next(
+                                    (
+                                        m
+                                        for m in existing_for_event
+                                        if m.route_code == matched.route_code
+                                        and m.target_pjob == matched.pjob_code
+                                    ),
+                                    None,
                                 )
+                                if reuse is not None:
+                                    mandate = reuse
+                                else:
+                                    _, mandate = t_store.ensure_authorized_ticket_and_mandate(
+                                        thread_key=envelope.thread_key,
+                                        granted_by=envelope.actor,
+                                        trigger_event_id=persisted_event_id,
+                                        route_code=matched.route_code,
+                                        target_pjob=matched.pjob_code,
+                                        scope=_build_mandate_scope(matched, envelope),
+                                    )
+                            except Exception as mandate_exc:  # noqa: BLE001 - fail closed per route
+                                print(
+                                    f"[webhook] failed to issue mandate for route "
+                                    f"'{matched.route_code}' on {persisted_event_id}: "
+                                    f"{mandate_exc}",
+                                    file=sys.stderr,
+                                )
+                                mandate_failed_routes.append(matched.route_code)
+                                continue
                             issued_mandates.append(mandate)
+                            dispatchable_matches.append(matched)
                             extra_vars_by_route[matched.route_code] = {
                                 "mandate_id": mandate.mandate_id,
                                 "ticket_id": mandate.ticket_id,
                                 "trigger_event_id": persisted_event_id,
                             }
-                    except Exception as mandate_exc:  # noqa: BLE001
-                        print(
-                            f"[webhook] failed to issue mandate for {persisted_event_id}: "
-                            f"{mandate_exc}",
-                            file=sys.stderr,
-                        )
 
                 event = envelope_to_pr_labeled_event(envelope)
-                if event is not None and self.on_event and evaluation.matched:
+                if event is not None and self.on_event and dispatchable_matches:
                     self.on_event(event)
                 statuses = dispatch_matched_routes(
                     envelope,
-                    list(evaluation.matched),
+                    dispatchable_matches,
                     dispatcher=self.dispatcher,
                     event_id_override=persisted_event_id,
                     extra_vars_by_route=extra_vars_by_route,
@@ -895,6 +915,9 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                     body["denied"] = [d.route_code for d in evaluation.denied]
                 if evaluation.observed:
                     body["observed_routes"] = [o.route_code for o in evaluation.observed]
+                if mandate_failed_routes:
+                    body["skipped"] = mandate_failed_routes
+                    body["reason"] = "mandate_issuance_failed"
                 if self.ticket_store is not None and issued_mandates:
                     body["mandates"] = [m.mandate_id for m in issued_mandates]
                 self._send_json(200, body)

@@ -222,6 +222,116 @@ class TestObserveVsAuthorizePermissionIsolation:
         assert len(written) == 1
         assert written[0].decision == "observed_only"
 
+    def test_ticket_classification_and_mandate_issuance_errors_fail_closed(
+        self, isolated_zima_home, monkeypatch
+    ):
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            "zima.webhook.server.subprocess.Popen",
+            lambda args, **kwargs: (calls.append(args), _FakeProc())[1],
+        )
+
+        store = TicketStore()
+        r1 = RouteConfig.create(
+            code="route-one",
+            name="Route One",
+            pjob="pjob-one",
+            priority=10,
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(allowed_actors=["elling"]),
+        )
+        r2 = RouteConfig.create(
+            code="route-two",
+            name="Route Two",
+            pjob="pjob-two",
+            priority=20,
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(allowed_actors=["elling"]),
+        )
+
+        handler = make_handler(
+            routes=[],
+            secret=None,
+            route_engine=RouteEngine([r1, r2]),
+            ticket_store=store,
+        )
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        def _send(pr_num: int):
+            body = json.dumps(
+                {
+                    "action": "labeled",
+                    "label": {"name": "zima:needs-review"},
+                    "sender": {"login": "elling"},
+                    "pull_request": {
+                        "number": pr_num,
+                        "state": "open",
+                        "draft": False,
+                        "head": {"sha": _SHA},
+                        "base": {"repo": {"full_name": "zhuxixi/zima-blue-cli"}},
+                    },
+                }
+            ).encode("utf-8")
+            host, port = httpd.server_address
+            conn = HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request(
+                    "POST", "/webhook", body=body, headers={"Content-Type": "application/json"}
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+
+        try:
+            # Case 1: classify_thread_subscription raises -> fail closed, 0 dispatches
+            with patch.object(
+                store,
+                "classify_thread_subscription",
+                side_effect=RuntimeError("db locked"),
+            ):
+                st1, body1 = _send(301)
+            assert st1 == 200
+            assert body1 == {"triggered": [], "error": "ticket_classification_failed"}
+            assert calls == []
+
+            # Case 2: ensure_authorized_ticket_and_mandate raises on second route only ->
+            # first route mandated + dispatched; second route skipped (never dispatched unmandated)
+            orig_ensure = store.ensure_authorized_ticket_and_mandate
+
+            def _fail_second(**kwargs):
+                if kwargs.get("route_code") == "route-two":
+                    raise RuntimeError("write contention")
+                return orig_ensure(**kwargs)
+
+            with patch.object(
+                store,
+                "ensure_authorized_ticket_and_mandate",
+                side_effect=_fail_second,
+            ):
+                st2, body2 = _send(302)
+            assert st2 == 200
+            assert body2["triggered"] == ["pjob-one"]
+            assert body2["skipped"] == ["route-two"]
+            assert body2["reason"] == "mandate_issuance_failed"
+            assert len(body2["mandates"]) == 1
+            assert len(calls) == 1
+            assert f"--set-var=mandate_id={body2['mandates'][0]}" in calls[0]
+
+            # Case 3: list_mandates raises (store unavailable) -> all matched routes skipped
+            with patch.object(store, "list_mandates", side_effect=RuntimeError("io error")):
+                st3, body3 = _send(303)
+            assert st3 == 200
+            assert body3["triggered"] == []
+            assert body3["skipped"] == ["route-one", "route-two"]
+            assert body3["reason"] == "mandate_issuance_failed"
+            assert len(calls) == 1
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 class TestExecutorMandateInjectionAndAudit:
     def test_executor_injects_mandate_and_cross_thread_ticket_context_and_records_audit(
