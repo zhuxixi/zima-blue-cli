@@ -11,7 +11,7 @@ zima-blue-cli 仓库的 pi 技能包：GitHub issue-driven 研发闭环（issue 
 | `zima-pr-monitor` | PR 监听（单 bot 收敛判定，按 `cc-cr-meta` / `pi-cr-meta` 前缀区分 + 合并） | 步 8-9 |
 | `spec-cross-review` | 设计文档交叉复核（派发 spec-reviewer + 全自动循环，收敛后才交用户确认） | 步 4 |
 | `github-code-review-batch` | 批量/调度式代码审查（CR 执行，多 Agent 并行 + issue 验证） | 步 8-9 |
-| `session-finalize` | 会话收尾编排（旅程回放 → 主线判定 → jfox 沉淀 + 总结） | 独立入口（任意长会话末尾手动触发） |
+| `session-finalize` | 会话收尾编排（旅程回放 → 置信度驱动主线判定 → jfox 沉淀 + 总结与事后审计） | 独立入口（任意长会话末尾触发，支持显式全手动逃生口） |
 
 ## 安装
 
