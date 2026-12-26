@@ -127,3 +127,18 @@ def test_no_banned_literals_or_machine_paths():
 def test_changelog_mentions_issue_296():
     unreleased = _read(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
     assert "#296" in unreleased
+
+
+def test_antigravity_flow_step6_matches_confidence_driven_finalize():
+    text = _read(AGY_FLOW)
+    step6 = text.split("### 步 6：", 1)[1].split("\n---", 1)[0]
+    assert "- 用 `ask_question` 确认主线是否结束；" not in step6
+    for token in (
+        "默认置信度驱动",
+        "高置信度直通不弹窗",
+        "非用户主动触发",
+        "显式全手动模式",
+        "fail-closed",
+        "`ask_question`",
+    ):
+        assert token in step6, f"missing step-6 sync token: {token}"

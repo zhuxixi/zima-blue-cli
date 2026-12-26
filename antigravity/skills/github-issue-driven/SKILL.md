@@ -84,7 +84,7 @@ description: Use in Antigravity when starting work on a GitHub issue — scannin
 
 - 任务收尾或长会话结束前，调用 `session-finalize`：
   - 通过 `session_journey.py` 解析当前 Antigravity 会话的 `transcript.jsonl` 回放旅程；
-  - 用 `ask_question` 确认主线是否结束；
+  - 默认置信度驱动判定主线：用户显式触发收尾且客观证据干净时高置信度直通不弹窗；由上游流程自动衔接（非用户主动触发）、存在未完信号或显式全手动模式时，fail-closed 用 `ask_question` 确认主线是否结束；
   - 依次执行 `jfox-session-to-permanent`（沉淀当前现状、ADR 与踩坑）和 `jfox-session-summary`（记录行为历史，带 `--agent antigravity` 与 `--session-path` 保障幂等防重）。
 
 ---

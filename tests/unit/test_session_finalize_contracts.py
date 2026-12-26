@@ -188,3 +188,54 @@ def test_changelog_registers_issue_343_feature():
     features = unreleased.split("### Features", 1)[1].split("### ", 1)[0]
     assert "#343" in features
     assert "session-finalize" in features
+
+
+def test_stage2_explicitly_handles_non_user_auto_invocation():
+    text = _text(SKILL)
+    stage2 = text.split("## 第 2 段：主线判定", 1)[1].split("## 第 3 段：执行沉淀", 1)[0]
+    low_row = next(line for line in stage2.splitlines() if "低置信度" in line and "|" in line)
+    assert "非用户主动触发" in low_row
+    assert "上游技能自动调用" in low_row
+    assert "fail-closed 暂停" in low_row
+
+
+def test_stage31_title_unique_hit_without_session_file_prompts():
+    text = _text(SKILL)
+    stage31 = text.split("### 3.1 幂等检查", 1)[1].split("### 3.2 permanent", 1)[0]
+    title_row = next(
+        line for line in stage31.splitlines() if 'jfox search "Session: <topic>"' in line
+    )
+    assert "无 `session_file`" in title_row
+    assert "仅凭标题唯一命中老笔记" in title_row
+    assert "仍属低置信度" in title_row
+    assert "绝不静默覆写" in title_row
+    assert "弹窗三选一" in title_row
+    assert "命中多条" in stage31
+
+
+def test_stage31_window_coverage_prevents_mature_kb_false_positive():
+    text = _text(SKILL)
+    stage31 = text.split("### 3.1 幂等检查", 1)[1].split("### 3.2 permanent", 1)[0]
+    for token in (
+        "窗口覆盖判定",
+        "按 `created` 降序",
+        "统一至本地时区",
+        "meta.first_ts_display",
+        "严格早于",
+        "晚于或等于",
+        "窗口完整覆盖",
+        "扫描窗口未覆盖本会话起点",
+        "fail-closed",
+    ):
+        assert token in stage31, f"missing window-coverage token in 3.1: {token}"
+
+    idempotency = text.split("## 幂等与重复触发", 1)[1].split("## 失败与降级", 1)[0]
+    assert "窗口完整覆盖本会话起点" in idempotency
+    assert "严格早于本会话本地起始时间" in idempotency
+
+
+def test_changelog_registers_issue_346_fix():
+    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
+    fixes = unreleased.split("### Fixes", 1)[1]
+    assert "#346" in fixes
+    assert "session-finalize" in fixes
