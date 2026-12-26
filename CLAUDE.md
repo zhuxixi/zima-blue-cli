@@ -6,13 +6,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Zima Blue CLI** is a Python-based AI Agent orchestration platform. It manages execution of AI agents (Kimi, Claude) through composable YAML configurations and Jinja2 prompt templates. Named after the sci-fi story about returning to simplicity.
 
-The repo also ships a pi-coding-agent skills package (GitHub issue-driven dev loop): root `package.json` is its pi package manifest (not npm), skills live under `pi/` (`github-issue-driven` / `issue-research` / `zima-pr-monitor` / `github-code-review-batch`), installed locally via `pi install <repo path>`; pi worktrees use `.pi/worktrees/` (gitignored). `pi/zima-pr-monitor/scripts/wait-cr.py` block-waits read-only in one of two modes: locally on `~/.zima/history/pjobs/<code>/<execution_id>.json` until every running execution reaches terminal state (written only after postExec), or — when the trigger host has no zima runtime — with `--pr owner/repo#N`, polling PR `reviews` via `gh` until a `pi-cr-meta` / `cc-cr-meta` review lands on the current head. Changing that history layout or the review-meta contract breaks the skill.
+The repo also ships a pi-coding-agent skills package (GitHub issue-driven dev loop): root `package.json` is its pi package manifest (not npm), skills live under `pi/` (`github-issue-driven` / `issue-research` / `spec-cross-review` / `session-finalize` / `session-relay` / `zima-pr-monitor` / `github-code-review-batch`), installed locally via `pi install <repo path>`; pi worktrees use `.pi/worktrees/` (gitignored). `pi/zima-pr-monitor/scripts/wait-cr.py` block-waits read-only in one of two modes: locally on `~/.zima/history/pjobs/<code>/<execution_id>.json` until every running execution reaches terminal state (written only after postExec), or — when the trigger host has no zima runtime — with `--pr owner/repo#N`, polling PR `reviews` via `gh` until a `pi-cr-meta` / `cc-cr-meta` review lands on the current head. Changing that history layout or the review-meta contract breaks the skill.
 
 `pi/github-code-review-batch` Step 1.0 runs a deterministic trivial precheck (`scripts/trivial_check.py`, #232): first-round-only (no prior pi-cr metadata), docs-only PRs (open, non-draft, every changed file ends `.md`, no rename/copy) short-circuit with a script-emitted `Status: PASS` report — Steps 2-9 and the PR comment are skipped, and trivial judgment belongs to the script alone (the LLM must never self-declare a PR trivial).
 
 `examples/auto-merge/auto-merge-guarded.py` is a standalone stdlib-only script (not part of the `zima` package; deployed to `~/.zima/scripts/` and cron-scheduled on the owner machine) that auto-approves + squash-merges whitelisted PRs after CI green and Zima CR convergence — it parses `pi-cr-meta` in PR review bodies and reads the same `~/.zima/history/pjobs/<code>/` runtime state files as wait-cr.py, so that history layout now has a second out-of-package consumer.
 
 The cr-batch skill ships a second copy as a Claude Code plugin: `plugins/pr-automation/skills/github-code-review-batch/` (cc side), synced from the pi version (#229) — scripts are copied verbatim except `pi-cr-meta`→`cc-cr-meta` literal swaps in `build_review_body.py`/`parse_metadata.py`, while SKILL.md/references are hand-adapted per harness (pi dispatch prose removed, metadata-detection direction flipped). Changes to either side must be ported to the other; the two copies drift on purpose in docs, never in the `Status:` 3-state / trigger-phrase / `<zima-review>` contracts.
+
+`pi/session-finalize` (#343/#346) is confidence-driven: high-confidence session endings auto-proceed into the jfox distillation skills without prompting, low-confidence/ambiguous ones fail closed and ask; it never silently overwrites an existing session note (200-note `jfox list` window-coverage check, #346) and ends with a post-hoc audit panel + reversible rollback. `pi/session-relay` (#347) is a fully decoupled cross-host handoff skill: default mode is read-only chat output of a copy-paste relay prompt (outer 4-backtick fence, six required elements), `handoff.md` is written only when explicitly asked, and it reuses session-finalize artifacts when present instead of re-scanning. Antigravity reuses both skills from the same `pi/` source (registry in `antigravity/README.md`).
 
 ## Development Commands
 
@@ -186,6 +188,9 @@ Customizable via `ZIMA_HOME` env var.
 - **`examples/auto-merge/auto-merge-guarded.py`** (standalone example, see Project Overview) has tests under `tests/unit/` (`test_auto_merge_guarded.py`, loads the hyphen-named script via importlib) run by the main pytest suite/CI — run them when editing the script
 - **`tests/integration/test_examples_validate.py`** (#235) validates the `examples/webhook` and `examples/sdd` packs in CI: every YAML installed into an isolated ZIMA_HOME and parsed through the domain models, plus strict render (StrictUndefined + sentinel values) of every example PJob template; per-pack entity counts are pinned in the test's `SCENES` dict — changing a pack's composition means updating it
 - **`scripts/generate_cli_docs.py`** (#234) has tests under `tests/unit/test_generate_cli_docs.py` + `tests/integration/test_generate_cli_docs_smoke.py` (real-app smoke) — run them when editing the generator
+- **`tests/integration/test_kimi_agent_real.py`** (#335) actually invokes the real `kimi` CLI and is opt-in only — skipped by default (marks `slow` + `real_agent`, so CI's `-m "not slow"` never runs it); enable with `--run-real-agent` or `ZIMA_RUN_REAL_KIMI=1` (env value must be literal `1`; the CLI flag overrides `0`). Gate logic itself is unit-tested in `tests/unit/test_kimi_agent_real_gate.py`
+- **`pi/session-finalize` / `pi/session-relay` SKILL.md are contract-locked** by `tests/unit/test_session_finalize_contracts.py` / `test_session_relay_contracts.py` (frontmatter, required section titles, 4-backtick outer fence, banned literals — hardcoded model names and home paths — plus pi/antigravity README + CHANGELOG registry entries) — run them when editing either skill
+- **router / projection / tickets / generic-webhook 子系统各有专属单测+集成门**（`test_router_engine.py`、`test_models_route.py`、`test_route_commands.py`、`test_thread_projector.py`、`test_thread_projection_integration.py`、`test_tickets_store.py`、`test_ticket_mandate_flow.py`、`test_generic_webhook_source.py`、`test_generic_webhook_e2e.py`）——改这些子系统先跑同名测试文件
 - **`tests/integration/`** — CLI command tests using Typer's `CliRunner`, subprocess integration tests
 - **`tests/conftest.py`** — Fixtures: `isolated_zima_home` (temp ZIMA_HOME), `config_manager`, `cli_runner`, `unique_code`
 - **`tests/base.py`** — `TestIsolator` base class with `setup_isolation` autouse fixture
@@ -217,7 +222,7 @@ To add a new **Configuration Entity**:
 2. Add kind to `ConfigManager.KINDS`
 3. Create commands in `zima/commands/<entity>.py`
 4. Register Typer subcommand in `zima/cli.py`
-5. Add example YAML to `zima/templates/examples.py` (`EXAMPLES` dict + `VALID_KINDS`). `EXAMPLES` is nested: `EXAMPLES[kind][example_name]` → YAML string.
+5. Add example YAML to `zima/templates/examples.py` (`EXAMPLES` dict + `VALID_KINDS`). `EXAMPLES` is nested: `EXAMPLES[kind][example_name]` → YAML string. `tests/unit/test_examples.py` pins the exact kind set (`VALID_KINDS`, now 8) — extend it when adding a kind.
 
 ## Gotchas
 
@@ -275,6 +280,8 @@ Polling-path executions (daemon, no `head_sha` pin) collapse into a `--nohead` b
 - 触发时额外注入 `pr_number`（兼容别名 `pr`）pin 具体 PR：preExec `scan_pr` 命中 pin 走快路径，跳过 `gh pr list` 重扫/新鲜度过滤（GitHub 搜索索引滞后数秒，会漏掉刚触发本 run 的标签 → 误 SkipAction），但信任 pin 前必须经 `verify_pr_label`（`gh pr view --json labels` 直查 API）复验标签，伪造 pin → SkipAction；无 pin 的 daemon 轮询路径不变
 - smee SSE 僵尸连接看门狗：smee.io keep-alive ping 帧（空 `data: {}`）直接跳过不转发；每 300s 向 channel 自 POST `_zima_probe` 探针事件，120s 内无回声（EventBus 脱落）则关闭重连，探针回声由读循环消费、绝不转发进 webhook
 - 多仓库路由：`--repo`（repeatable）与 `--pjob` 按序 1:1 配对（`--pjob A --repo X --pjob B --repo Y`），事件只触发 `repo` 匹配的 PJob（大小写不敏感），未匹配 repo 的事件忽略且记日志、不广播 → 单实例可服务多仓库（共用一个 smee channel）。完全不传 `--repo` 保留广播模式（向后兼容）；一旦传任何 `--repo`，计数必须等于 `--pjob` 否则报错。路由逻辑在 `server.py::trigger_pjobs` 经 `PjobRoute(code, repo|None)` 实现，`payload.py` 的 `should_trigger_review` 只管事件合法性（不感知 repo 绑定）
+- 声明式路由只在 `zima serve` 网关：`--route <code>`（repeatable，加载 `RouteConfig` 做优先级匹配 + fail-closed actor allow-list）与旧 `--pjob` 经 `compile_legacy_pjob_routes` 合流，standalone `webhook-server` 仍只有 `--pjob` 绑定；serve 要求至少配 `--pjob`/`--route`/`--schedule` 之一，启用 pjob/route 即强制 secret（#319/#342）
+- 非 GitHub 源（generic webhook）经 RouteEngine 的分发用 events.db 的 `webhook_dispatches` 表做 (event_id, pjob_code) **跨重启**持久去重——仅在 enqueue/spawn 成功后记录，失败的投递保持可被重投重试；GitHub 源仍是 60s 内存去重；observe-only 线程订阅绝不 fall through 到写 PJob 分发（mandate `authorize` 才可写）
 
 ## Documentation
 
