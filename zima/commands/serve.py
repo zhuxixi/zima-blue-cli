@@ -230,7 +230,7 @@ def serve_callback(
         if cfg.webhook_enabled:
             console.print(
                 f"[green]✓[/green] Gateway webhook listening on "
-                f"http://{display_host}:{cfg.port}/webhook ({len(cfg.routes)} route(s))"
+                f"http://{display_host}:{cfg.port}/webhook ({cfg.total_routes_count} route(s))"
             )
         if cfg.schedule:
             console.print(f"[green]✓[/green] Gateway scheduler active (schedule: {cfg.schedule})")
@@ -318,7 +318,8 @@ def start_cmd(
     console.print(f"[green]✓[/green] Gateway started (PID {result.pid}, port {result.port})")
     if cfg.webhook_enabled:
         console.print(
-            f"   Webhook: http://127.0.0.1:{result.port}/webhook ({len(cfg.routes)} route(s))"
+            f"   Webhook: http://127.0.0.1:{result.port}/webhook "
+            f"({cfg.total_routes_count} route(s))"
         )
     if cfg.schedule:
         console.print(f"   Schedule: {cfg.schedule}")

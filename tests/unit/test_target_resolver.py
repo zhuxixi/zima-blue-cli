@@ -287,3 +287,61 @@ class TestExecutorGenericNonPrTargetEndToEnd:
         )
         r4 = executor.execute("flaky-job", overrides=ov_bypass, dedup_off=True, execution_id="f4")
         assert r4.status == ExecutionStatus.FAILED
+
+    def test_generic_pjob_uses_trigger_event_id_as_dedup_revision(
+        self, isolated_zima_home, tmp_path
+    ):
+        """Distinct trigger_event_id messages on the same thread_key must not false-dedup."""
+        self._seed_generic_pjob(tmp_path, "import sys; sys.stdin.read(); print('ok')\n")
+        executor = PJobExecutor()
+
+        ov1 = Overrides(
+            variable_values={
+                "thread_key": "webhook:topic:ops-alerts:inc-42",
+                "trigger_event_id": "evt_001",
+            }
+        )
+        res1 = executor.execute("generic-job", overrides=ov1, execution_id="run-ev1")
+        assert res1.status == ExecutionStatus.SUCCESS
+        ExecutionHistory().update_runtime_state("generic-job", "run-ev1", status="success")
+
+        # Same thread_key + same trigger_event_id is deduplicated
+        res_dup = executor.execute("generic-job", overrides=ov1, execution_id="run-ev1-dup")
+        assert res_dup.status == ExecutionStatus.SKIPPED
+        assert "dedup:" in res_dup.stderr
+
+        # Same thread_key + NEW trigger_event_id must execute cleanly
+        ov2 = Overrides(
+            variable_values={
+                "thread_key": "webhook:topic:ops-alerts:inc-42",
+                "trigger_event_id": "evt_002",
+            }
+        )
+        res2 = executor.execute("generic-job", overrides=ov2, execution_id="run-ev2")
+        assert res2.status == ExecutionStatus.SUCCESS
+
+    def test_executor_scrubs_inherited_webhook_secret_from_agent_env(
+        self, isolated_zima_home, tmp_path, monkeypatch
+    ):
+        """Gateway-only ZIMA_WEBHOOK_SECRET must never leak implicitly into agent subprocesses."""
+        monkeypatch.setenv("ZIMA_WEBHOOK_SECRET", "gateway-top-secret")
+        self._seed_generic_pjob(
+            tmp_path,
+            "import os, sys; sys.stdin.read(); print('SECRET=' + os.environ.get('ZIMA_WEBHOOK_SECRET', 'ABSENT'))\n",
+            code="env-check-job",
+        )
+        executor = PJobExecutor()
+        res = executor.execute("env-check-job", execution_id="env-1")
+        assert res.status == ExecutionStatus.SUCCESS
+        assert "SECRET=ABSENT" in res.stdout
+        assert "gateway-top-secret" not in res.stdout
+
+        # Explicit operator override still takes precedence if intentionally set
+        res_override = executor.execute(
+            "env-check-job",
+            overrides=Overrides(env_vars={"ZIMA_WEBHOOK_SECRET": "explicit-override"}),
+            dedup_off=True,
+            execution_id="env-2",
+        )
+        assert res_override.status == ExecutionStatus.SUCCESS
+        assert "SECRET=explicit-override" in res_override.stdout

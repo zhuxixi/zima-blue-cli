@@ -362,7 +362,9 @@ def resolve_execution_target(
         return None
     if len(raw_target_key) > _GENERIC_TARGET_KEY_MAX_LEN:
         raw_target_key = raw_target_key[:_GENERIC_TARGET_KEY_MAX_LEN]
-    raw_revision = _first_non_empty(var_sources, ("revision", "event_id", "head_sha")).lower()
+    raw_revision = _first_non_empty(
+        var_sources, ("revision", "trigger_event_id", "event_id", "head_sha")
+    ).lower()
     if len(raw_revision) > _GENERIC_REVISION_MAX_LEN:
         raw_revision = raw_revision[:_GENERIC_REVISION_MAX_LEN]
     return ExecutionTarget(

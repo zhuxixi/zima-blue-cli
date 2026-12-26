@@ -499,6 +499,44 @@ class TestTicketCLI:
         shown = json.loads(res_show_json.output)
         assert len(shown["threads"]) == 2
 
+        # Record a Mandate + running->success lifecycle transitions for one execution_id
+        store = TicketStore()
+        mandate = store.issue_mandate(
+            ticket_id="tkt_cli_1",
+            granted_by="elling",
+            trigger_event_id="evt_cli_1",
+            thread_key="github:pr:owner/repo#302",
+            route_code="auth-route",
+            target_pjob="cli-pjob",
+        )
+        store.record_execution(
+            mandate_id=mandate.mandate_id,
+            pjob_code="cli-pjob",
+            execution_id="exec_cli_01",
+            status="running",
+        )
+        store.record_execution(
+            mandate_id=mandate.mandate_id,
+            pjob_code="cli-pjob",
+            execution_id="exec_cli_01",
+            status="success",
+        )
+
+        # Full append-only trail still available by default; latest_only collapses per execution
+        assert len(store.list_execution_audits(ticket_id="tkt_cli_1")) == 2
+        collapsed = store.list_execution_audits(ticket_id="tkt_cli_1", latest_only=True)
+        assert len(collapsed) == 1
+        assert collapsed[0].status == "success"
+
+        # Human `ticket show` renders literal [observe]/[authorize] and 1 collapsed execution
+        res_show_human = runner.invoke(app, ["ticket", "show", "tkt_cli_1"])
+        assert res_show_human.exit_code == 0, res_show_human.output
+        assert "[observe]" in res_show_human.output
+        assert "[authorize]" in res_show_human.output
+        assert "Mandate Executions (1):" in res_show_human.output
+        assert "status=success" in res_show_human.output
+        assert "status=running" not in res_show_human.output
+
         res_ctx = runner.invoke(app, ["ticket", "show", "tkt_cli_1", "--context", "--format", "md"])
         assert res_ctx.exit_code == 0, res_ctx.output
         assert "# Ticket Context: `tkt_cli_1`" in res_ctx.output

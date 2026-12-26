@@ -226,7 +226,7 @@ def show_cmd(
 
     threads = store.list_ticket_threads(ticket_id)
     mandates = store.list_mandates(ticket_id=ticket_id)
-    audits = store.list_execution_audits(ticket_id=ticket_id)
+    audits = store.list_execution_audits(ticket_id=ticket_id, latest_only=True)
 
     if as_json:
         payload = {
@@ -247,7 +247,7 @@ def show_cmd(
     if not threads:
         console.print("  [dim](none)[/dim]")
     for lk in threads:
-        console.print(f"  - {lk.thread_key}  [magenta][{lk.mode}][/magenta] (by {lk.linked_by})")
+        console.print(f"  - {lk.thread_key}  [magenta]\\[{lk.mode}][/magenta] (by {lk.linked_by})")
 
     console.print(f"\n[bold]Immutable Mandates ({len(mandates)}):[/bold]")
     if not mandates:

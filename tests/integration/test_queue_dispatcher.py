@@ -306,6 +306,7 @@ class TestDispatchWorkerConcurrencyContracts:
             captured["kwargs"] = kwargs
             return _FakePopen()
 
+        monkeypatch.setenv("ZIMA_WEBHOOK_SECRET", "queue-gw-secret")
         monkeypatch.setattr("zima.queue.dispatcher.subprocess.Popen", _fake_popen)
         store = DispatchQueueStore()
         task = store.enqueue(
@@ -325,6 +326,8 @@ class TestDispatchWorkerConcurrencyContracts:
         assert "--overrides" in captured["cmd"]
         # Parent log file handle must already be closed (critical for Windows cleanup)
         assert captured["kwargs"]["stdout"].closed is True
+        # Gateway-only webhook secret must be scrubbed from child worker env
+        assert "ZIMA_WEBHOOK_SECRET" not in captured["kwargs"]["env"]
 
         # Pre-written runtime state carries log_path, agent, workflow, command, and pid
         state = ExecutionHistory().get_runtime_state("zima-cr", launched.execution_id)

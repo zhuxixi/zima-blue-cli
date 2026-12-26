@@ -282,6 +282,47 @@ class TestControlPlaneEndpoints:
             httpd.shutdown()
             httpd.server_close()
 
+    def test_get_health_counts_declarative_route_engine_routes(self):
+        from zima.models.route import RouteAuth, RouteConfig, RouteMatch
+        from zima.router.engine import RouteEngine
+        from zima.serve.runtime import GatewayConfig
+
+        r1 = RouteConfig.create(
+            code="ops-route",
+            name="Ops Route",
+            pjob="ops-pjob",
+            match=RouteMatch(source="generic-webhook"),
+            auth=RouteAuth(allow_any_actor=False, allowed_actors=["alice"]),
+        )
+        engine = RouteEngine([r1])
+        handler = make_handler(routes=[], secret="sec", route_engine=engine)
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            assert resp.status == 200
+            assert body["routes_count"] == 1
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        cfg = GatewayConfig(routes=[PjobRoute("a")], route_codes=["ops-route", "sec-route"])
+        assert cfg.total_routes_count == 3
+
+    def test_build_pjob_subprocess_env_scrubs_webhook_secret(self, monkeypatch):
+        from zima.webhook.server import _build_pjob_subprocess_env
+
+        monkeypatch.setenv("ZIMA_WEBHOOK_SECRET", "top-secret-gw")
+        monkeypatch.setenv("ZIMA_TEST_KEEP_VAR", "keep-me")
+        child_env = _build_pjob_subprocess_env()
+        assert "ZIMA_WEBHOOK_SECRET" not in child_env
+        assert child_env.get("ZIMA_TEST_KEEP_VAR") == "keep-me"
+
     def test_get_health_survives_smee_status_exception(self):
         def broken_status():
             raise RuntimeError("boom")

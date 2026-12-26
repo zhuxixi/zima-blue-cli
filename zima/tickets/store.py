@@ -909,9 +909,15 @@ class TicketStore:
         ticket_id: Optional[str] = None,
         mandate_id: Optional[str] = None,
         execution_id: Optional[str] = None,
+        latest_only: bool = False,
         limit: int = DEFAULT_TICKET_LIMIT,
     ) -> list[MandateExecutionAudit]:
-        """Query mandate-backed execution audit rows joined with Mandate provenance."""
+        """Query mandate-backed execution audit rows joined with Mandate provenance.
+
+        When ``latest_only=True``, collapses multiple lifecycle rows for the same
+        ``(mandate_id, execution_id)`` pair (for example ``running`` followed by
+        ``success``) to the newest audit row.
+        """
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -921,32 +927,61 @@ class TicketStore:
         if self._read_only and not self._db_path.exists():
             return []
         clauses: list[str] = []
+        inner_clauses: list[str] = []
         params: list[Any] = []
         if ticket_id is not None and ticket_id.strip():
+            val = ticket_id.strip()
             clauses.append("me.ticket_id = ?")
-            params.append(ticket_id.strip())
+            inner_clauses.append("me2.ticket_id = ?")
+            params.append(val)
         if mandate_id is not None and mandate_id.strip():
+            val = mandate_id.strip()
             clauses.append("me.mandate_id = ?")
-            params.append(mandate_id.strip())
+            inner_clauses.append("me2.mandate_id = ?")
+            params.append(val)
         if execution_id is not None and execution_id.strip():
+            val = execution_id.strip()
             clauses.append("me.execution_id = ?")
-            params.append(execution_id.strip())
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-            SELECT
-                me.id, me.mandate_id, me.ticket_id, me.pjob_code,
-                me.execution_id, me.status, me.created_at,
-                m.granted_by, m.trigger_event_id, m.thread_key, m.scope_json
-            FROM mandate_executions me
-            JOIN mandates m ON m.mandate_id = me.mandate_id
-            {where_sql}
-            ORDER BY me.id DESC
-            LIMIT ?
-        """
-        params.append(limit)
+            inner_clauses.append("me2.execution_id = ?")
+            params.append(val)
+
+        if latest_only:
+            inner_where = f"WHERE {' AND '.join(inner_clauses)}" if inner_clauses else ""
+            # Match only the latest row per (mandate_id, execution_id)
+            sql = f"""
+                SELECT
+                    me.id, me.mandate_id, me.ticket_id, me.pjob_code,
+                    me.execution_id, me.status, me.created_at,
+                    m.granted_by, m.trigger_event_id, m.thread_key, m.scope_json
+                FROM mandate_executions me
+                JOIN mandates m ON m.mandate_id = me.mandate_id
+                WHERE me.id IN (
+                    SELECT MAX(me2.id)
+                    FROM mandate_executions me2
+                    {inner_where}
+                    GROUP BY me2.mandate_id, me2.execution_id
+                )
+                ORDER BY me.id DESC
+                LIMIT ?
+            """
+            query_params = [*params, limit]
+        else:
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"""
+                SELECT
+                    me.id, me.mandate_id, me.ticket_id, me.pjob_code,
+                    me.execution_id, me.status, me.created_at,
+                    m.granted_by, m.trigger_event_id, m.thread_key, m.scope_json
+                FROM mandate_executions me
+                JOIN mandates m ON m.mandate_id = me.mandate_id
+                {where_sql}
+                ORDER BY me.id DESC
+                LIMIT ?
+            """
+            query_params = [*params, limit]
         try:
             with closing(self._connect_for_read()) as conn:
-                rows = conn.execute(sql, params).fetchall()
+                rows = conn.execute(sql, query_params).fetchall()
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():
                 return []
