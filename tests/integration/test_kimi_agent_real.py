@@ -1,16 +1,22 @@
 """
 Real integration tests for Kimi Agent - actually calls Kimi Code CLI.
 
-These tests require:
+These tests are skipped by default to avoid spending real API quota or
+triggering user plugins/hooks under ``~/.kimi-code``.
+
+Requirements when enabled:
 - Kimi Code CLI (kimi) installed and authenticated
 - Network connection to Kimi API
 - Sufficient API quota
 
-Run with: pytest tests/integration/test_kimi_agent_real.py -v
-Skip with: pytest tests/integration/ --ignore=tests/integration/test_kimi_agent_real.py
+Run explicitly with either:
+- uv run pytest tests/integration/test_kimi_agent_real.py --run-real-agent -v
+- ZIMA_RUN_REAL_KIMI=1 uv run pytest tests/integration/test_kimi_agent_real.py -v
 """
 
+import os
 import subprocess
+from collections.abc import Callable, Mapping
 from datetime import datetime
 
 import pytest
@@ -25,8 +31,16 @@ from zima.models.workflow import WorkflowConfig
 
 runner = CliRunner()
 
+REAL_KIMI_ENV_VAR = "ZIMA_RUN_REAL_KIMI"
+REAL_KIMI_OPT_IN_SKIP_REASON = (
+    "Real Kimi CLI tests are opt-in; pass --run-real-agent or set ZIMA_RUN_REAL_KIMI=1"
+)
+KIMI_UNAVAILABLE_SKIP_REASON = "Kimi Code CLI not available or not authenticated"
 
-def check_kimi_available():
+pytestmark = [pytest.mark.slow, pytest.mark.real_agent]
+
+
+def check_kimi_available() -> bool:
     """Check if Kimi Code CLI is available and working."""
     try:
         result = subprocess.run(
@@ -37,10 +51,38 @@ def check_kimi_available():
         return False
 
 
-# Skip all tests in this file if kimi is not available
-pytestmark = pytest.mark.skipif(
-    not check_kimi_available(), reason="Kimi Code CLI not available or not authenticated"
-)
+def is_real_kimi_enabled(cli_flag: bool, env: Mapping[str, str] | None = None) -> bool:
+    """Return True when real Kimi CLI tests are explicitly opted in."""
+    if cli_flag:
+        return True
+    env_map = os.environ if env is None else env
+    return env_map.get(REAL_KIMI_ENV_VAR, "").strip() == "1"
+
+
+def real_kimi_skip_reason(
+    cli_flag: bool,
+    env: Mapping[str, str] | None = None,
+    check_available: Callable[[], bool] = check_kimi_available,
+) -> str | None:
+    """Return a skip reason if real Kimi tests should not run, otherwise None.
+
+    Short-circuits before invoking ``check_available`` when not opted in so no
+    ``kimi`` subprocess is spawned during default test runs.
+    """
+    if not is_real_kimi_enabled(cli_flag=cli_flag, env=env):
+        return REAL_KIMI_OPT_IN_SKIP_REASON
+    if not check_available():
+        return KIMI_UNAVAILABLE_SKIP_REASON
+    return None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def require_real_kimi_opt_in(request: pytest.FixtureRequest) -> None:
+    """Skip all real Kimi tests unless explicitly opted in and kimi CLI is available."""
+    cli_flag = bool(request.config.getoption("--run-real-agent", default=False))
+    reason = real_kimi_skip_reason(cli_flag=cli_flag)
+    if reason is not None:
+        pytest.skip(reason)
 
 
 class TestKimiAgentRealCommands:
@@ -392,14 +434,3 @@ class TestKimiAgentErrorHandling:
             )
 
         print("\n📊 Invalid directory test: subprocess correctly raised FileNotFoundError")
-
-
-def pytest_configure(config):
-    """Configure pytest to add custom markers."""
-    config.addinivalue_line(
-        "markers",
-        "real_kimi: marks tests that make real calls to Kimi Code CLI (may be slow and use API quota)",
-    )
-    config.addinivalue_line(
-        "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
-    )
