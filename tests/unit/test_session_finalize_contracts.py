@@ -132,3 +132,59 @@ def test_changelog_registers_issue_295_fix():
     fixes = unreleased.split("### Fixes", 1)[1]
     assert "#295" in fixes
     assert "session-finalize" in fixes
+
+
+def test_confidence_driven_mode_and_manual_escape_hatch():
+    text = _text(SKILL)
+    frontmatter = text.split("---\n", 2)[1]
+    assert "置信度驱动" in frontmatter
+    stage0 = text.split("## 前置检查（第 0 段）", 1)[1].split("## 第 1 段：旅程回放", 1)[0]
+    assert "默认模式（置信度驱动自动收尾）" in stage0
+    assert "显式全手动模式" in stage0
+    assert "手动收尾" in stage0 and "逐条审阅" in stage0
+
+
+def test_stage2_auto_proceeds_on_high_confidence_and_pauses_on_low():
+    text = _text(SKILL)
+    stage2 = text.split("## 第 2 段：主线判定", 1)[1].split("## 第 3 段：执行沉淀", 1)[0]
+    assert "高置信度已结束" in stage2
+    assert "不弹窗" in stage2
+    assert "git status --short" in stage2
+    assert "fail-closed" in stage2
+    assert "显式全手动模式" in stage2
+
+
+def test_stage31_auto_updates_active_session_and_prompts_on_archived():
+    text = _text(SKILL)
+    stage31 = text.split("### 3.1 幂等检查", 1)[1].split("### 3.2 permanent", 1)[0]
+    assert "高置信度自动更新" in stage31
+    assert "jfox edit <existing_id> --content-file" in stage31
+    assert "不传 `--tag`" in stage31
+    assert "已归档" in stage31 and "绝不静默覆写" in stage31
+    assert "200 条上限" in stage31
+
+
+def test_stage32_links_downstream_default_auto_gate():
+    text = _text(SKILL)
+    stage32 = text.split("### 3.2 permanent", 1)[1].split("### 3.3 summary", 1)[0]
+    assert "默认开启的高确信度自动放行" in stage32
+    assert "跨批连续推进" in stage32
+    assert "逐条审阅" in stage32
+
+
+def test_stage4_audit_panel_and_reversible_rollback_guidance():
+    text = _text(SKILL)
+    stage4 = text.split("## 第 4 段：收尾展示", 1)[1].split("## 幂等与重复触发", 1)[0]
+    assert "事后审计面板" in stage4
+    assert "| 类型 | 动作 | 标题 | ID | 目标库 | 方式 | 依据摘要 |" in stage4
+    assert "jfox archive <ID> --kb <target_kb>" in stage4
+    assert "jfox unarchive <ID> --kb <target_kb>" in stage4
+    assert "jfox moc remove-member <MOC_ID> <ID> --kb <target_kb>" in stage4
+    assert "jfox delete <ID> --kb <target_kb> --force" in stage4
+
+
+def test_changelog_registers_issue_343_feature():
+    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
+    features = unreleased.split("### Features", 1)[1].split("### ", 1)[0]
+    assert "#343" in features
+    assert "session-finalize" in features
