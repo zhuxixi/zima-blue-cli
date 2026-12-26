@@ -61,6 +61,8 @@ commands:
     description: "List recent normalized events from the local event ledger"
   "zima events show":
     description: "Show full details and payload for a single recorded event"
+  "zima events thread":
+    description: "Project chronological read-only context for a thread_key (Markdown or JSON)"
   "zima pjob":
     description: "PJob management - execute Agent tasks"
   "zima pjob actions":
