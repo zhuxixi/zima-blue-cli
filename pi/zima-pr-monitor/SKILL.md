@@ -141,7 +141,7 @@ Effective blocking fallback 必须统一：finding 的 `blocking` 是 JSON boole
 
 ## 合并
 
-CR bot 0 actionable open blocking findings + `blocking_new_count == 0` + CI 全绿 + **多流收敛确认与 in-flight 检查通过**（见上节）→ `gh pr merge <N> --squash --delete-branch`。in-flight 检查按模式分叉：本地模式看 `zima pjob ps`；`--pr` 模式只能看触发时钟（≥15min 无新 review 视为静止）。**档位限定**：授权档位为 `auto` / `design-only` 时，合并前需用户明确许可（两档授权的上限是「可合并判定」）；`stepwise` 档行为不变——收敛 + CI 全绿即合并。Advisory / non-blocking findings 可保持 `status: open`，不影响该判定。
+CR bot 0 actionable open blocking findings + `blocking_new_count == 0` + CI 全绿 + **多流收敛确认与 in-flight 检查通过**（见上节）→ 达成「可合并判定（LGTM）」，获用户明确许可后执行 `gh pr merge <N> --squash --delete-branch`。in-flight 检查按模式分叉：本地模式看 `zima pjob ps`；`--pr` 模式只能看触发时钟（≥15min 无新 review 视为静止）。**合并前永远需要用户明确许可**：无论当前授权档位为 `stepwise`、`design-only` 还是 `auto`（或无 `authorization.md`），自动闭环的上限均为「可合并判定（LGTM）」，执行 `gh pr merge` 前均必须暂停并获得用户明确许可。Advisory / non-blocking findings 可保持 `status: open`，不影响该判定。
 
 ## CR 验证纪律
 

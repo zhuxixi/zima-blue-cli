@@ -72,7 +72,7 @@ description: Use when starting work on a GitHub issue — scanning or claiming a
 
 | 档位 | 标识 | step 4 设计 gate | step 9 push/开 PR gate | 覆盖动作 | 上限 |
 |---|---|---|---|---|---|
-| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 无（设计与首次开 PR 需许可；PR 开启后的 CR 修复到 LGTM 默认自动） | 与现状一致（含合并步骤不变） |
+| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 无（设计与首次开 PR 需许可；PR 开启后的 CR 修复到 LGTM 默认自动） | 到「可合并判定」（合并前停） |
 | 设计后停一次 | `design-only` | ⏸ 停 | 自动 | 首次 push、开 PR、首轮打 `zima:needs-review` | 到「可合并判定」（合并前停） |
 | 全自动 | `auto` | 不停 | 自动 | 同上 | 到「可合并判定」（合并前停） |
 
