@@ -1,11 +1,23 @@
-"""Inbound EventSource protocol, entry-point registry, and built-in sources (#316)."""
+"""Inbound EventSource / PollingSource protocols, registries, cursor store, and built-ins (#316, #350)."""
 
 from zima.sources.base import EventSource, get_header
+from zima.sources.cursor_store import (
+    MAX_LAST_ERROR_CHARS,
+    SourceCursorRecord,
+    SourceCursorStore,
+)
 from zima.sources.exceptions import (
     SourceAuthError,
     SourceError,
     SourceNotFoundError,
     SourcePayloadError,
+    SourcePollError,
+    SourceProtocolError,
+)
+from zima.sources.file_jsonl import (
+    FileJsonlPollingSource,
+    format_offset_cursor,
+    parse_offset_cursor,
 )
 from zima.sources.generic_webhook import (
     DEFAULT_REPLAY_TOLERANCE_SECONDS,
@@ -28,39 +40,79 @@ from zima.sources.github import (
     normalize_scan_pr_event,
     verify_github_signature,
 )
+from zima.sources.polling import (
+    DEFAULT_STDERR_MAX_BYTES,
+    MAX_CURSOR_LEN,
+    POLL_PROTOCOL_VERSION,
+    PollBatch,
+    PollingSource,
+    build_cli_poll_input,
+    compute_backoff_seconds,
+    parse_cli_poll_output,
+    scrub_plugin_env,
+    validate_cursor,
+    validate_poll_batch,
+)
 from zima.sources.registry import (
     ENTRY_POINT_GROUP,
+    POLLING_ENTRY_POINT_GROUP,
+    PollingSourceRegistry,
     SourceRegistry,
+    get_default_polling_registry,
     get_default_source_registry,
+    reset_polling_registry,
     reset_source_registry,
 )
 
 __all__ = [
     "DEFAULT_REPLAY_TOLERANCE_SECONDS",
+    "DEFAULT_STDERR_MAX_BYTES",
     "DEFAULT_TRIGGER_LABEL",
     "ENTRY_POINT_GROUP",
     "EventSource",
+    "FileJsonlPollingSource",
     "GenericWebhookSource",
     "GitHubScanPRSource",
     "GitHubWebhookSource",
     "HEADER_DELIVERY",
     "HEADER_SIGNATURE",
     "HEADER_TIMESTAMP",
+    "MAX_CURSOR_LEN",
+    "MAX_LAST_ERROR_CHARS",
+    "POLLING_ENTRY_POINT_GROUP",
+    "POLL_PROTOCOL_VERSION",
+    "PollBatch",
+    "PollingSource",
+    "PollingSourceRegistry",
     "SourceAuthError",
+    "SourceCursorRecord",
+    "SourceCursorStore",
     "SourceError",
     "SourceNotFoundError",
     "SourcePayloadError",
+    "SourcePollError",
+    "SourceProtocolError",
     "SourceRegistry",
+    "build_cli_poll_input",
     "build_generic_webhook_idempotency_key",
     "build_generic_webhook_thread_key",
     "build_github_pr_labeled_idempotency_key",
     "build_github_pr_thread_key",
+    "compute_backoff_seconds",
+    "format_offset_cursor",
+    "get_default_polling_registry",
     "get_default_source_registry",
     "get_header",
     "is_valid_repo",
     "is_valid_sha",
     "normalize_scan_pr_event",
+    "parse_cli_poll_output",
+    "parse_offset_cursor",
+    "reset_polling_registry",
     "reset_source_registry",
+    "scrub_plugin_env",
     "sign_generic_webhook_payload",
+    "validate_cursor",
+    "validate_poll_batch",
     "verify_github_signature",
 ]

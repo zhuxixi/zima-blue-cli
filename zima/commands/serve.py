@@ -58,6 +58,7 @@ def _build_validated_config(
     schedule: Optional[str],
     max_concurrency: Optional[int] = None,
     route_codes: Optional[List[str]] = None,
+    poll_sources: Optional[List[str]] = None,
 ) -> GatewayConfig:
     routes, route_errors = build_routes(pjob, repo)
     if route_errors:
@@ -70,6 +71,7 @@ def _build_validated_config(
         host=host,
         routes=routes,
         route_codes=list(route_codes or []),
+        poll_sources=list(poll_sources or []),
         secret=secret,
         allow_no_secret=allow_no_secret,
         skip_draft=skip_draft,
@@ -80,7 +82,7 @@ def _build_validated_config(
     errors = validate_gateway_config(cfg)
     if errors:
         for err in errors:
-            console.print(f"[red]✗[/red] {err}")
+            console.print(f"[red]✗[/red] {err}", highlight=False, soft_wrap=True)
         raise typer.Exit(1)
 
     if cfg.webhook_enabled and not cfg.secret:
@@ -110,6 +112,11 @@ def serve_callback(
         [],
         "--route",
         help="Declarative Route config code to evaluate for inbound events (repeatable)",
+    ),
+    poll_source: List[str] = typer.Option(
+        [],
+        "--poll-source",
+        help="Declarative Pull Source config code to actively poll (repeatable)",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
     port: int = typer.Option(
@@ -216,6 +223,7 @@ def serve_callback(
         schedule=schedule,
         max_concurrency=max_concurrency,
         route_codes=route,
+        poll_sources=poll_source,
     )
 
     display_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
@@ -231,6 +239,11 @@ def serve_callback(
             console.print(
                 f"[green]✓[/green] Gateway webhook listening on "
                 f"http://{display_host}:{cfg.port}/webhook ({cfg.total_routes_count} route(s))"
+            )
+        if cfg.poll_sources_enabled:
+            console.print(
+                f"[green]✓[/green] Gateway pull sources active ({len(cfg.poll_sources)}): "
+                f"{', '.join(cfg.poll_sources)}"
             )
         if cfg.schedule:
             console.print(f"[green]✓[/green] Gateway scheduler active (schedule: {cfg.schedule})")
@@ -257,6 +270,11 @@ def start_cmd(
         [],
         "--route",
         help="Declarative Route config code to evaluate for inbound events (repeatable)",
+    ),
+    poll_source: List[str] = typer.Option(
+        [],
+        "--poll-source",
+        help="Declarative Pull Source config code to actively poll (repeatable)",
     ),
     smee_url: Optional[str] = typer.Option(None, "--smee-url", help="smee.io channel URL"),
     port: int = typer.Option(
@@ -308,6 +326,7 @@ def start_cmd(
         schedule=schedule,
         max_concurrency=max_concurrency,
         route_codes=route,
+        poll_sources=poll_source,
     )
     result = start_gateway(cfg, startup_timeout=timeout)
     if not result.ok:
@@ -321,6 +340,8 @@ def start_cmd(
             f"   Webhook: http://127.0.0.1:{result.port}/webhook "
             f"({cfg.total_routes_count} route(s))"
         )
+    if cfg.poll_sources_enabled:
+        console.print(f"   Pull Sources: {', '.join(cfg.poll_sources)}")
     if cfg.schedule:
         console.print(f"   Schedule: {cfg.schedule}")
     console.print(f"   Health: http://127.0.0.1:{result.port}/health")
@@ -417,6 +438,14 @@ def status_cmd(
             f"(running={sched.get('running')}, cycle={sched.get('current_cycle')}, "
             f"stage={sched.get('current_stage')}, active_pjobs={sched.get('active_pjobs', [])})"
         )
+    pollers = health.get("pollers") or {}
+    if isinstance(pollers, dict) and pollers:
+        summary = ", ".join(
+            f"{name}({info.get('status', 'unknown')}, errors={info.get('consecutive_errors', 0)})"
+            for name, info in sorted(pollers.items())
+            if isinstance(info, dict)
+        )
+        console.print(f"   Pull Sources: {summary}", markup=False, highlight=False, soft_wrap=True)
 
 
 @app.command("logs")

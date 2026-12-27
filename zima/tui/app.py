@@ -233,7 +233,7 @@ class ZimaObserveApp(App[None]):
                     yield Static(id="gateway-overview", markup=False)
                 yield Static(
                     Text(
-                        "Registered EventSources (Pull cursor columns reserved for #350)",
+                        "Registered EventSources (Push & Pull)",
                         style="bold cyan",
                     ),
                     id="sources-section-title",

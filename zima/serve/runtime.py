@@ -15,15 +15,23 @@ from urllib.parse import urlparse
 
 from zima.config.manager import ConfigManager
 from zima.core.daemon_scheduler import DaemonScheduler
+from zima.events.ledger import EventLedger, get_events_db_path
 from zima.models.route import RouteConfig
 from zima.models.schedule import ScheduleConfig
+from zima.models.source import SourceConfig
 from zima.queue.dispatcher import DispatchWorker
 from zima.queue.store import MAX_CONCURRENCY_LIMIT, DispatchQueueStore
+from zima.router.audit import RouteAuditStore
 from zima.router.engine import (
     RouteEngine,
     compile_legacy_pjob_routes,
     load_routes_from_config,
 )
+from zima.serve.poller import PollingManager, load_poll_sources
+from zima.sources.cursor_store import SourceCursorStore
+from zima.sources.exceptions import SourceNotFoundError
+from zima.sources.registry import get_default_polling_registry
+from zima.tickets.store import TicketStore
 from zima.utils import get_zima_home, validate_code_with_error
 from zima.webhook.payload import is_valid_repo
 from zima.webhook.server import PjobRoute, _is_loopback_address, run_server
@@ -40,6 +48,7 @@ class GatewayConfig:
     host: str = "127.0.0.1"
     routes: list[PjobRoute] = field(default_factory=list)
     route_codes: list[str] = field(default_factory=list)
+    poll_sources: list[str] = field(default_factory=list)
     secret: Optional[str] = None
     allow_no_secret: bool = False
     skip_draft: bool = True
@@ -52,6 +61,11 @@ class GatewayConfig:
     def webhook_enabled(self) -> bool:
         """Return True when at least one legacy --pjob or declarative --route is configured."""
         return bool(self.routes or self.route_codes)
+
+    @property
+    def poll_sources_enabled(self) -> bool:
+        """Return True when at least one Pull --poll-source is configured."""
+        return bool(self.poll_sources)
 
     @property
     def total_routes_count(self) -> int:
@@ -158,8 +172,8 @@ def validate_gateway_config(
                 f"expected an integer between 1 and {MAX_CONCURRENCY_LIMIT}"
             )
 
-    if not cfg.webhook_enabled and not cfg.schedule:
-        errors.append("At least one of --pjob, --route, or --schedule is required")
+    if not cfg.webhook_enabled and not cfg.schedule and not cfg.poll_sources_enabled:
+        errors.append("At least one of --pjob, --route, --poll-source, or --schedule is required")
 
     for route in cfg.routes:
         is_valid, err = validate_code_with_error(route.code)
@@ -186,6 +200,36 @@ def validate_gateway_config(
                         errors.append(f"Route '{r_code}': {r_err}")
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"Failed to load route '{r_code}': {exc}")
+
+    if cfg.poll_sources:
+        store = config_store if config_store is not None else ConfigManager()
+        polling_reg = get_default_polling_registry()
+        seen_poll: set[str] = set()
+        for s_code in cfg.poll_sources:
+            is_valid, err = validate_code_with_error(s_code)
+            if not is_valid:
+                errors.append(f"Invalid --poll-source code '{s_code}': {err}")
+                continue
+            norm_code = s_code.strip().lower()
+            if norm_code in seen_poll:
+                errors.append(f"Duplicate --poll-source '{s_code}'")
+                continue
+            seen_poll.add(norm_code)
+            if not store.config_exists("source", s_code):
+                errors.append(f"Source '{s_code}' not found")
+            else:
+                try:
+                    src_cfg = SourceConfig.from_dict(store.load_config("source", s_code))
+                    s_errs = src_cfg.validate()
+                    for s_err in s_errs:
+                        errors.append(f"Source '{s_code}': {s_err}")
+                    if not s_errs and src_cfg.driver.strip().lower() == "plugin":
+                        try:
+                            polling_reg.get(src_cfg.plugin.strip())
+                        except SourceNotFoundError as exc:
+                            errors.append(f"Source '{s_code}': {exc}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"Failed to load source '{s_code}': {exc}")
 
     if cfg.smee_url:
         if not cfg.webhook_enabled:
@@ -371,7 +415,7 @@ def run_gateway(
         scheduler = DaemonScheduler(schedule_cfg, scheduler_dir)
 
     dispatcher: Optional[DispatchWorker] = None
-    if cfg.webhook_enabled and cfg.max_concurrency is not None:
+    if (cfg.webhook_enabled or cfg.poll_sources_enabled) and cfg.max_concurrency is not None:
         dispatcher = DispatchWorker(
             DispatchQueueStore(),
             max_concurrency=cfg.max_concurrency,
@@ -386,14 +430,39 @@ def run_gateway(
     stop_event = threading.Event()
     smee_state = reset_smee_state(enabled=bool(cfg.smee_url))
 
+    shared_ledger: Optional[EventLedger] = None
+    shared_audit_store: Optional[RouteAuditStore] = None
+    shared_ticket_store: Optional[TicketStore] = None
+    poller_manager: Optional[PollingManager] = None
+    if cfg.poll_sources_enabled:
+        db_path = get_events_db_path()
+        shared_ledger = EventLedger(db_path=db_path)
+        shared_audit_store = RouteAuditStore(db_path=db_path)
+        shared_ticket_store = TicketStore(db_path=db_path)
+        loaded_sources = load_poll_sources(store, codes=cfg.poll_sources)
+        poller_manager = PollingManager(
+            loaded_sources,
+            db_path=db_path,
+            event_ledger=shared_ledger,
+            cursor_store=SourceCursorStore(db_path=db_path),
+            route_engine=route_engine,
+            route_audit_store=shared_audit_store,
+            ticket_store=shared_ticket_store,
+            dispatcher=dispatcher,
+            stop_event=stop_event,
+        )
+
     def _health_extra() -> dict[str, Any]:
         extra: dict[str, Any] = {
             "service": "zima-serve",
             "webhook_enabled": cfg.webhook_enabled,
+            "poll_sources_enabled": cfg.poll_sources_enabled,
             "schedule": _schedule_snapshot(scheduler, cfg.schedule),
         }
         if dispatcher is not None:
             extra["queue"] = dispatcher.snapshot()
+        if poller_manager is not None:
+            extra["pollers"] = poller_manager.snapshot()
         return extra
 
     bind_host = "127.0.0.1" if cfg.host.lower() == "localhost" else cfg.host
@@ -403,6 +472,8 @@ def run_gateway(
         nonlocal scheduler_thread
         if dispatcher is not None:
             dispatcher.start()
+        if poller_manager is not None:
+            poller_manager.start()
         if cfg.smee_url:
             target_url = f"http://{loopback_target}:{cfg.port}/webhook"
             threading.Thread(
@@ -428,6 +499,7 @@ def run_gateway(
                     "port": cfg.port,
                     "started_at": datetime.now(timezone.utc).astimezone().isoformat(),
                     "webhook_enabled": cfg.webhook_enabled,
+                    "poll_sources": list(cfg.poll_sources),
                     "schedule": cfg.schedule,
                 },
             )
@@ -446,11 +518,19 @@ def run_gateway(
             webhook_enabled=cfg.webhook_enabled,
             health_extra=_health_extra,
             stop_event=stop_event,
+            event_ledger=shared_ledger,
             dispatcher=dispatcher,
             route_engine=route_engine,
+            route_audit_store=shared_audit_store,
+            ticket_store=shared_ticket_store,
         )
     finally:
         stop_event.set()
+        if poller_manager is not None:
+            try:
+                poller_manager.stop(timeout=5.0)
+            except Exception as exc:  # noqa: BLE001 - ensure cleanup finishes
+                print(f"[serve] error stopping polling manager: {exc}", file=sys.stderr)
         if dispatcher is not None:
             try:
                 dispatcher.stop()

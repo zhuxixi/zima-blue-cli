@@ -14,6 +14,7 @@ from .pmg import (
     PMGConfig,
 )
 from .schedule import ScheduleConfig, ScheduleCycleType, ScheduleStage
+from .source import SourceConfig
 from .variable import VariableConfig
 from .workflow import VALID_TEMPLATE_FORMATS, VALID_VARIABLE_TYPES, VariableDef, WorkflowConfig
 
@@ -46,5 +47,6 @@ __all__ = [
     "ScheduleConfig",
     "ScheduleCycleType",
     "ScheduleStage",
+    "SourceConfig",
     "ConfigBundle",
 ]

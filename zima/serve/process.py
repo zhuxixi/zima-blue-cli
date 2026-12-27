@@ -445,6 +445,8 @@ def _build_child_argv(cfg: GatewayConfig, *, pid_file: Path) -> list[str]:
             argv.extend(["--repo", route.repo])
     for route_code in cfg.route_codes:
         argv.extend(["--route", route_code])
+    for source_code in cfg.poll_sources:
+        argv.extend(["--poll-source", source_code])
     if cfg.smee_url:
         argv.extend(["--smee-url", cfg.smee_url])
     if cfg.allow_no_secret:
@@ -545,6 +547,7 @@ def start_gateway(
                         "port": cfg.port,
                         "started_at": datetime.now(timezone.utc).astimezone().isoformat(),
                         "webhook_enabled": cfg.webhook_enabled,
+                        "poll_sources": list(cfg.poll_sources),
                         "schedule": cfg.schedule,
                     },
                 )

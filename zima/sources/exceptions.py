@@ -1,4 +1,4 @@
-"""Exceptions for the EventSource ingestion layer (#316)."""
+"""Exceptions for the EventSource and PollingSource ingestion layers (#316, #350)."""
 
 from __future__ import annotations
 
@@ -17,3 +17,11 @@ class SourcePayloadError(SourceError):
 
 class SourceNotFoundError(SourceError):
     """Raised when a requested event source is not registered."""
+
+
+class SourcePollError(SourceError):
+    """Raised when an active Pull source poll fails (I/O, timeout, non-zero exit)."""
+
+
+class SourceProtocolError(SourcePollError):
+    """Raised when a Pull plugin violates the batch or CLI/stdio JSONL wire protocol."""

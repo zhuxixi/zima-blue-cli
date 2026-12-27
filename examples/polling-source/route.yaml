@@ -1,0 +1,25 @@
+apiVersion: zima.io/v1
+kind: Route
+metadata:
+  code: ticket-feed-route
+  name: "Route Polled Tickets"
+  description: "Route ticket.created events from the ticket-feed Pull source to ticket-triage-pjob"
+spec:
+  enabled: true
+  priority: 100
+  stopOnMatch: false
+  match:
+    source: ticket-feed
+    eventTypes:
+      - ticket.created
+  auth:
+    allowedActors:
+      - alice
+      - ops-bot
+    allowAnyActor: false
+  target:
+    pjob: ticket-triage-pjob
+    variables:
+      ticket_key: "{{ payload.ticket_key }}"
+      title: "{{ payload.title }}"
+      severity: "{{ payload.severity }}"

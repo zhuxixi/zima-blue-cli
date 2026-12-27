@@ -20,6 +20,7 @@ from zima.commands import route as route_cmd
 from zima.commands import schedule as schedule_cmd
 from zima.commands import serve as serve_cmd
 from zima.commands import service as service_cmd
+from zima.commands import source as source_cmd
 from zima.commands import ticket as ticket_cmd
 from zima.commands import variable as variable_cmd
 from zima.commands import webhook as webhook_cmd
@@ -54,6 +55,7 @@ app.add_typer(schedule_cmd.app, name="schedule")
 app.add_typer(daemon_cmd.app, name="daemon")
 app.add_typer(serve_cmd.app, name="serve")
 app.add_typer(service_cmd.app, name="service")
+app.add_typer(source_cmd.app, name="source")
 app.add_typer(ticket_cmd.app, name="ticket")
 app.add_typer(webhook_cmd.app, name="webhook-server")
 
