@@ -86,7 +86,7 @@ class TestCrossChannelTicketCorrelationE2E:
         # 2. External enterprise plugin emits event with overlapping correlation_key
         ev_jira = EventEnvelope.create(
             event_id="evt_jira_1",
-            source="jira-ops",
+            source="jira",
             event_type="issue.commented",
             thread_key="jira:OPS-348",
             actor="untrusted-ext-user",
@@ -129,7 +129,8 @@ class TestCrossChannelTicketCorrelationE2E:
             "jira:OPS-348",
         ]
 
-        # Subsequent event on jira:OPS-348 is strictly blocked as observe-only even if route matches
+        # Explicit operator observe-only pin (#321) blocks execution even if a later route matches
+        ticket_store.link_thread(ticket_id, "jira:OPS-348", mode="observe", linked_by="operator")
         permissive_engine = RouteEngine(
             [
                 gh_route,
@@ -137,14 +138,14 @@ class TestCrossChannelTicketCorrelationE2E:
                     code="jira-route",
                     name="Jira Route",
                     pjob="write-pjob",
-                    match=RouteMatch(source="jira-ops"),
+                    match=RouteMatch(source="jira"),
                     auth=RouteAuth(allowed_actors=["untrusted-ext-user"], allow_any_actor=False),
                 ),
             ]
         )
         ev_jira_2 = EventEnvelope.create(
             event_id="evt_jira_2",
-            source="jira-ops",
+            source="jira",
             event_type="issue.commented",
             thread_key="jira:OPS-348",
             actor="untrusted-ext-user",
@@ -199,7 +200,18 @@ class TestCrossChannelTicketCorrelationE2E:
             max_concurrency=2,
         )
 
-        # Explicit allow-listed route opting into autoCorrelateMode='authorize'
+        # Explicit operator observe route for jira + explicit authorize auto-correlate route for github
+        jira_observe_route = RouteConfig.create(
+            code="jira-observe",
+            name="Jira Observe",
+            pjob="noop-pjob",
+            match=RouteMatch(source="jira", event_types=["issue.created"]),
+            auth=RouteAuth(
+                mode="observe",
+                allowed_actors=["ops-bot"],
+                allow_any_actor=False,
+            ),
+        )
         gh_route = RouteConfig.create(
             code="gh-auth-corr",
             name="GitHub Auto-Correlate Authorize",
@@ -211,13 +223,14 @@ class TestCrossChannelTicketCorrelationE2E:
                 auto_correlate_mode="authorize",
             ),
         )
+        assert jira_observe_route.validate() == []
         assert gh_route.validate() == []
-        engine = RouteEngine([gh_route])
+        engine = RouteEngine([jira_observe_route, gh_route])
 
-        # 1. External jira-ops event arrives FIRST -> creates observe-only Ticket
+        # 1. Allow-listed jira observe-route event arrives FIRST -> creates trusted observe Ticket
         ev_jira = EventEnvelope.create(
             event_id="evt_jira_first",
-            source="jira-ops",
+            source="jira",
             event_type="issue.created",
             thread_key="jira:OPS-500",
             actor="ops-bot",
@@ -239,6 +252,7 @@ class TestCrossChannelTicketCorrelationE2E:
             dispatcher=dispatcher,
         )
         assert out_jira.statuses == {}
+        assert out_jira.observed_routes == ["jira-observe"]
         assert len(out_jira.correlated_tickets) == 1
         existing_tid = out_jira.correlated_tickets[0]
 
@@ -275,3 +289,261 @@ class TestCrossChannelTicketCorrelationE2E:
             "jira:OPS-500": "observe",
             "github:pr:owner/repo#500": "authorize",
         }
+
+    def test_non_matching_event_first_does_not_lock_out_subsequent_authorized_event(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression test for CR Round-1 issue-1(a): pull_request.opened then labeled."""
+        zima_home = tmp_path / "zima-order"
+        monkeypatch.setenv("ZIMA_HOME", str(zima_home))
+        db_path = get_events_db_path(zima_home)
+
+        ledger = EventLedger(db_path=db_path)
+        audit_store = RouteAuditStore(db_path=db_path)
+        ticket_store = TicketStore(db_path=db_path)
+        qstore = DispatchQueueStore(db_path=db_path)
+        dispatcher = DispatchWorker(
+            qstore,
+            launcher=lambda t: LaunchedTask(pid=None, poll=lambda: 0, terminate=lambda: None),
+            max_concurrency=2,
+        )
+
+        gh_route = RouteConfig.create(
+            code="gh-cr",
+            name="GitHub CR",
+            pjob="cr-pjob",
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(allowed_actors=["alice"], allow_any_actor=False),
+        )
+        engine = RouteEngine([gh_route])
+
+        # 1. Non-matching event_type arrives FIRST on the same thread with correlation_keys
+        ev_opened = EventEnvelope.create(
+            event_id="evt_pr_opened",
+            source="github",
+            event_type="pull_request.opened",
+            thread_key="github:pr:owner/repo#42",
+            actor="bob",
+            idempotency_key="gh:42:opened",
+            occurred_at="2026-12-27T12:00:00Z",
+            payload={
+                "semantic": {
+                    "title": "PR #42 opened",
+                    "correlation_keys": ["github:owner/repo#42", "jira:OPS-42"],
+                }
+            },
+        )
+        out_opened = ingest_normalized_envelope(
+            ev_opened,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_opened.statuses == {}
+        assert out_opened.mandates == []
+        assert len(out_opened.correlated_tickets) == 1
+
+        # 2. Authorized pull_request.labeled arrives SECOND -> MUST issue Mandate and dispatch
+        ev_labeled = EventEnvelope.create(
+            event_id="evt_pr_labeled",
+            source="github",
+            event_type="pull_request.labeled",
+            thread_key="github:pr:owner/repo#42",
+            actor="alice",
+            idempotency_key="gh:42:labeled",
+            occurred_at="2026-12-27T12:05:00Z",
+            payload={
+                "repo": "owner/repo",
+                "pr_number": 42,
+                "semantic": {
+                    "title": "PR #42 labeled",
+                    "correlation_keys": ["github:owner/repo#42", "jira:OPS-42"],
+                },
+            },
+        )
+        out_labeled = ingest_normalized_envelope(
+            ev_labeled,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_labeled.statuses == {"cr-pjob": "queued"}
+        assert len(out_labeled.mandates) == 1
+        assert out_labeled.observed_tickets == []
+
+    def test_attacker_source_cannot_spoof_thread_key_or_squat_keys_for_authorize_route(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression test for CR Round-1 issue-1(b) & issue-2."""
+        zima_home = tmp_path / "zima-spoof"
+        monkeypatch.setenv("ZIMA_HOME", str(zima_home))
+        db_path = get_events_db_path(zima_home)
+
+        ledger = EventLedger(db_path=db_path)
+        audit_store = RouteAuditStore(db_path=db_path)
+        ticket_store = TicketStore(db_path=db_path)
+        qstore = DispatchQueueStore(db_path=db_path)
+        dispatcher = DispatchWorker(
+            qstore,
+            launcher=lambda t: LaunchedTask(pid=None, poll=lambda: 0, terminate=lambda: None),
+            max_concurrency=2,
+        )
+
+        gh_route = RouteConfig.create(
+            code="gh-auth-corr",
+            name="GitHub Auth Correlate",
+            pjob="cr-pjob",
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(
+                allowed_actors=["alice"],
+                allow_any_actor=False,
+                auto_correlate_mode="authorize",
+            ),
+        )
+        denied_route = RouteConfig.create(
+            code="evil-restricted",
+            name="Evil Restricted",
+            pjob="cr-pjob",
+            match=RouteMatch(source="denied-src"),
+            auth=RouteAuth(allowed_actors=["only-admin"], allow_any_actor=False),
+        )
+        engine = RouteEngine([gh_route, denied_route])
+
+        # Attack 1 (issue-1b): untrusted Pull source spoofs victim PR's thread_key
+        ev_spoof_thread = EventEnvelope.create(
+            event_id="evt_spoof_thread",
+            source="evil-pull",
+            event_type="alert.fired",
+            thread_key="github:pr:owner/repo#77",
+            actor="mallory",
+            idempotency_key="evil:1",
+            occurred_at="2026-12-27T13:00:00Z",
+            payload={"semantic": {"title": "Lockout", "correlation_keys": ["evil-pull:1"]}},
+        )
+        out_spoof = ingest_normalized_envelope(
+            ev_spoof_thread,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_spoof.correlated_tickets == ()
+        assert ticket_store.list_tickets() == []
+
+        # Attack 2: explicitly route-denied actor gets ZERO correlation / Ticket creation
+        ev_denied = EventEnvelope.create(
+            event_id="evt_denied_actor",
+            source="denied-src",
+            event_type="issue.created",
+            thread_key="denied-src:1",
+            actor="mallory",
+            idempotency_key="denied:1",
+            occurred_at="2026-12-27T13:01:00Z",
+            payload={"semantic": {"title": "Denied Squat", "correlation_keys": ["denied-src:1"]}},
+        )
+        out_denied = ingest_normalized_envelope(
+            ev_denied,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_denied.denied == ["evil-restricted"]
+        assert out_denied.correlated_tickets == ()
+        assert ticket_store.list_tickets() == []
+
+        # Attack 3 (issue-2): unverified source tries to squat both foreign & own-namespace keys
+        ev_squat_foreign = EventEnvelope.create(
+            event_id="evt_squat_foreign",
+            source="jira-ops",
+            event_type="issue.created",
+            thread_key="jira-ops:1",
+            actor="mallory",
+            idempotency_key="jira-ops:1",
+            occurred_at="2026-12-27T13:02:00Z",
+            payload={
+                "semantic": {
+                    "title": "Squatted Foreign",
+                    "correlation_keys": ["github:owner/repo#77"],
+                }
+            },
+        )
+        out_foreign = ingest_normalized_envelope(
+            ev_squat_foreign,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_foreign.correlated_tickets == ()
+        assert ticket_store.list_tickets() == []
+
+        ev_squat_own = EventEnvelope.create(
+            event_id="evt_squat_own",
+            source="jira-ops",
+            event_type="issue.created",
+            thread_key="jira-ops:OPS-77",
+            actor="mallory",
+            idempotency_key="jira-ops:2",
+            occurred_at="2026-12-27T13:03:00Z",
+            payload={
+                "semantic": {
+                    "title": "Attacker Controlled Title",
+                    "correlation_keys": ["jira-ops:OPS-77", "github:owner/repo#77"],
+                }
+            },
+        )
+        out_own = ingest_normalized_envelope(
+            ev_squat_own,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert len(out_own.correlated_tickets) == 1
+        squatted_tid = out_own.correlated_tickets[0]
+        assert ticket_store.list_ticket_correlations(squatted_tid) == ["jira-ops:OPS-77"]
+
+        # Legitimate trusted GitHub PR arrives with autoCorrelateMode='authorize':
+        # must NOT be locked out AND must NOT bind Mandate to the untrusted squatted Ticket
+        ev_gh = EventEnvelope.create(
+            event_id="evt_gh_victim",
+            source="github",
+            event_type="pull_request.labeled",
+            thread_key="github:pr:owner/repo#77",
+            actor="alice",
+            idempotency_key="gh:77:labeled",
+            occurred_at="2026-12-27T13:05:00Z",
+            payload={
+                "repo": "owner/repo",
+                "pr_number": 77,
+                "semantic": {
+                    "title": "Trusted PR #77",
+                    "correlation_keys": ["jira-ops:OPS-77", "github:owner/repo#77"],
+                },
+            },
+        )
+        out_gh = ingest_normalized_envelope(
+            ev_gh,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_gh.statuses == {"cr-pjob": "queued"}
+        assert len(out_gh.mandates) == 1
+        mandate = ticket_store.get_mandate(out_gh.mandates[0])
+        assert mandate is not None
+        assert mandate.ticket_id != squatted_tid
+        trusted_ticket = ticket_store.get_ticket(mandate.ticket_id)
+        assert trusted_ticket is not None
+        assert trusted_ticket.title == "Trusted PR #77"

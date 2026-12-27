@@ -34,11 +34,11 @@ Full upstream business records remain preserved verbatim in `raw_payload`.
 
 ```json
 {
-  "source": "jira-ops",
+  "source": "jira",
   "event_type": "issue.updated",
   "thread_key": "jira:OPS-123",
   "actor": "alice",
-  "idempotency_key": "jira-ops:OPS-123:rev-4",
+  "idempotency_key": "jira:OPS-123:rev-4",
   "occurred_at": "2026-12-27T12:00:00Z",
   "payload": {
     "semantic": {
@@ -80,9 +80,10 @@ When events from different channels (for example `github` and an internal `jira-
 
 ### Security Invariants
 
-1. **Default `observe`-only linking**: Any new `thread_key` auto-correlated into an existing open `Ticket` is linked strictly in **`observe`** mode (read-only projection context). An unauthenticated or external plugin can **never** escalate to `authorize` execution rights merely by emitting a known `correlation_key`.
-2. **No privilege downgrade or cross-ticket pollution**: Existing `authorize` links are never downgraded to `observe`, and incoming unverified events matching an existing `Ticket` do **not** append extra foreign `correlation_keys` onto that existing `Ticket`.
-3. **Explicit fail-closed opt-in for `authorize` correlation**: Upgrading auto-correlation into an existing correlated Ticket as `authorize` requires explicit route policy in `Route.spec.auth`:
+1. **Default `observe`-only linking & non-blocking auto-correlation**: Any new `thread_key` auto-correlated into a `Ticket` is linked strictly in **`observe`** mode (`linked_by="auto-correlate:<actor>"`) for read-only projection context. Auto-correlated observe links are separated from explicit operator-pinned `observe` links (`zima ticket link --mode observe`), so non-matching earlier events (for example `pull_request.opened`) never lock out subsequent authorized events (for example `pull_request.labeled`).
+2. **Source-namespace isolation & anti-squatting**: On unverified or observe-only ingestion paths, Zima refuses to auto-link a `thread_key` whose prefix does not match the emitting `source` namespace (with `generic-webhook` aliasing `webhook`), refuses to auto-correlate events explicitly denied by a Route, registers only `source`-owned `correlation_keys` when auto-creating a Ticket, enforces a per-source cap (`100` open auto-created Tickets per source), and tags Tickets auto-created by unmatched sources as `untrusted_origin: true` (excluded from `autoCorrelateMode: authorize` lookups).
+3. **No privilege downgrade or cross-ticket pollution**: Existing `authorize` links are never downgraded to `observe`, explicit operator `observe` links are never overwritten by auto-correlation, and incoming unverified events matching an existing `Ticket` do **not** append extra foreign `correlation_keys` onto that existing `Ticket`.
+4. **Explicit fail-closed opt-in for `authorize` correlation**: Upgrading auto-correlation into an existing trusted correlated Ticket (created by an operator, an `authorize` route, or an allow-listed `observe` route) as `authorize` requires explicit route policy in `Route.spec.auth`:
    ```yaml
    spec:
      match:

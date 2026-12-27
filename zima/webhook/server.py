@@ -567,7 +567,12 @@ def ingest_normalized_envelope(
     semantic = extract_semantic_fields(envelope)
     corr_keys = semantic.correlation_keys
 
-    def _correlate_observe_only(*, allow_create: bool = True) -> tuple[str, ...]:
+    def _correlate_observe_only(
+        *,
+        allow_create: bool = True,
+        enforce_source_namespace: bool = True,
+        trusted_create: bool = False,
+    ) -> tuple[str, ...]:
         if not corr_keys:
             return ()
         try:
@@ -578,6 +583,8 @@ def ingest_normalized_envelope(
                 title=semantic.title,
                 allow_create=allow_create,
                 mode="observe",
+                source=envelope.source if enforce_source_namespace else None,
+                trusted_create=trusted_create,
             )
             return res.ticket_ids
         except (
@@ -726,13 +733,38 @@ def ingest_normalized_envelope(
                 # Attach context-only observe links to any other existing correlated Tickets
                 # without downgrading this thread's authorized Ticket link.
                 if corr_keys:
-                    for cid in _correlate_observe_only(allow_create=False):
+                    for cid in _correlate_observe_only(
+                        allow_create=False,
+                        enforce_source_namespace=False,
+                        trusted_create=False,
+                    ):
                         if cid not in correlated_ids:
                             correlated_ids.append(cid)
         elif corr_keys:
-            # No authorized route matched (denied / observe route / no_match):
-            # auto-correlate strictly in read-only 'observe' mode (zero execution rights).
-            correlated_ids.extend(_correlate_observe_only(allow_create=True))
+            # No authorized route matched:
+            # - If an operator-configured observe route matched (allow-listed actor),
+            #   auto-correlate strictly in read-only 'observe' mode with trusted Ticket creation
+            #   (still namespace-scoped & capped).
+            # - If all matching routes explicitly denied the actor, fail closed (skip correlation).
+            # - If no route matched at all, auto-correlate strictly in 'observe' mode with
+            #   untrusted_origin=True (excluded from autoCorrelateMode='authorize' lookups)
+            #   and source-namespace enforcement.
+            if evaluation.observed:
+                correlated_ids.extend(
+                    _correlate_observe_only(
+                        allow_create=True,
+                        enforce_source_namespace=True,
+                        trusted_create=True,
+                    )
+                )
+            elif not evaluation.denied:
+                correlated_ids.extend(
+                    _correlate_observe_only(
+                        allow_create=True,
+                        enforce_source_namespace=True,
+                        trusted_create=False,
+                    )
+                )
 
         event = envelope_to_pr_labeled_event(envelope)
         if event is not None and on_event and dispatchable_matches:
@@ -760,7 +792,15 @@ def ingest_normalized_envelope(
             correlated_tickets=tuple(correlated_ids),
         )
 
-    correlated_no_route = _correlate_observe_only(allow_create=True) if corr_keys else ()
+    correlated_no_route = (
+        _correlate_observe_only(
+            allow_create=True,
+            enforce_source_namespace=True,
+            trusted_create=False,
+        )
+        if corr_keys
+        else ()
+    )
 
     event = envelope_to_pr_labeled_event(envelope)
     if event is None:
