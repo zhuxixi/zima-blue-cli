@@ -157,6 +157,51 @@ time.sleep(60)
             time.sleep(0.05)
         assert not _is_pid_alive(grandchild_pid)
 
+    def test_exited_child_with_lingering_pipe_grandchild_fails_and_cleans_up(self, tmp_path):
+        pid_file = tmp_path / "linger_grandchild.pid"
+        script = tmp_path / "linger_pipe.py"
+        script.write_text(
+            f"""
+import json, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open({str(pid_file)!r}, "w", encoding="utf-8") as fh:
+    fh.write(str(child.pid))
+sys.stdout.write(json.dumps({{
+    "type": "event",
+    "event": {{
+        "event_type": "ticket.created",
+        "thread_key": "linger:1",
+        "actor": "alice",
+        "idempotency_key": "linger:1",
+    }},
+}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "cursor", "cursor": "c1"}}) + "\\n")
+sys.stdout.flush()
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        poller = CliPollingSource(
+            source_name="linger-src",
+            command=[sys.executable, str(script)],
+            timeout_seconds=10.0,
+            terminate_grace_seconds=0.5,
+        )
+        with pytest.raises(SourcePollError, match="left stdout/stderr pipes open"):
+            poller.poll(None, {}, max_events=10)
+
+        assert pid_file.exists()
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if sys.platform != "win32":
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _is_pid_alive(grandchild_pid):
+                time.sleep(0.05)
+            assert not _is_pid_alive(grandchild_pid)
+        else:
+            from zima.execution.process_control import terminate_pid
+
+            terminate_pid(grandchild_pid, grace_seconds=1.0, tree=True)
+
     def test_stop_event_interrupts_running_plugin(self, tmp_path):
         script = tmp_path / "sleep_plugin.py"
         script.write_text("import time; time.sleep(30)\n", encoding="utf-8")

@@ -285,10 +285,11 @@ class CliPollingSource(PollingSource):
         def _read_stdout() -> None:
             if proc.stdout is None:
                 return
+            read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
             total = 0
             try:
                 while True:
-                    chunk = proc.stdout.read(_CHUNK_BYTES)
+                    chunk = read_fn(_CHUNK_BYTES)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -297,7 +298,7 @@ class CliPollingSource(PollingSource):
                         _kill_tree(min(self._terminate_grace_seconds, 1.0))
                         break
                     stdout_chunks.append(chunk)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             finally:
                 try:
@@ -308,10 +309,11 @@ class CliPollingSource(PollingSource):
         def _read_stderr() -> None:
             if proc.stderr is None:
                 return
+            read_fn = getattr(proc.stderr, "read1", proc.stderr.read)
             kept = 0
             try:
                 while True:
-                    chunk = proc.stderr.read(_CHUNK_BYTES)
+                    chunk = read_fn(_CHUNK_BYTES)
                     if not chunk:
                         break
                     if kept < self._stderr_max_bytes:
@@ -319,7 +321,7 @@ class CliPollingSource(PollingSource):
                         piece = chunk[:remaining]
                         stderr_chunks.append(piece)
                         kept += len(piece)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             finally:
                 try:
@@ -337,6 +339,7 @@ class CliPollingSource(PollingSource):
         deadline = time.monotonic() + self._timeout_seconds
         timed_out = False
         interrupted = False
+        pipes_lingered = False
 
         try:
             while proc.poll() is None:
@@ -357,9 +360,26 @@ class CliPollingSource(PollingSource):
             t_in.join(timeout=1.0)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
+            if t_out.is_alive() or t_err.is_alive():
+                pipes_lingered = True
+                # A descendant kept inherited stdout/stderr pipes open after the direct
+                # child exited; tear down the whole process group and release pipe fds.
+                _kill_tree(min(self._terminate_grace_seconds, 1.0))
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                if t_out.is_alive():
+                    t_out.join(timeout=0.5)
+                if t_err.is_alive():
+                    t_err.join(timeout=0.5)
 
         stderr_text = redact_string(
-            b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            b"".join(list(stderr_chunks)).decode("utf-8", errors="replace")
         ).strip()
         if stderr_text:
             print(f"[poller:{self._source_name}] stderr: {stderr_text}", file=sys.stderr)
@@ -376,6 +396,11 @@ class CliPollingSource(PollingSource):
         if timed_out:
             raise SourcePollError(
                 f"CLI plugin '{self._source_name}' timed out after {self._timeout_seconds}s"
+            )
+        if pipes_lingered:
+            raise SourcePollError(
+                f"CLI plugin '{self._source_name}' left stdout/stderr pipes open after exit "
+                "(lingering descendant process terminated)"
             )
 
         rc = proc.returncode
@@ -602,6 +627,7 @@ class PollingManager:
         triggered: list[str] = []
 
         try:
+            delivery_errors: list[str] = []
             for env in batch.events:
                 outcome = ingest_normalized_envelope(
                     env,
@@ -620,9 +646,24 @@ class PollingManager:
                     duplicate_count += 1
                 else:
                     recorded_count += 1
+                if outcome.error:
+                    delivery_errors.append(f"{outcome.event_id}: {outcome.error}")
+                if outcome.mandate_failed_routes:
+                    delivery_errors.append(
+                        f"{outcome.event_id}: mandate issuance failed for route(s) "
+                        + ", ".join(outcome.mandate_failed_routes)
+                    )
                 for code, st_val in outcome.statuses.items():
                     if st_val in {"ok", "queued"}:
                         triggered.append(code)
+                    elif isinstance(st_val, str) and st_val.startswith("error:"):
+                        delivery_errors.append(f"{outcome.event_id}/{code}: {st_val}")
+
+            if delivery_errors:
+                raise SourcePollError(
+                    f"Delivery failed for {len(delivery_errors)} route/event item(s): "
+                    + "; ".join(delivery_errors)
+                )
 
             next_delay = (
                 min(_HAS_MORE_DELAY_SECONDS, float(cfg.interval_seconds))

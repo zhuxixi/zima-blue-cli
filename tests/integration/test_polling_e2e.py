@@ -356,3 +356,93 @@ class TestPollingGatewayE2E:
             assert http_shutdown("127.0.0.1", port2, timeout=3.0) is True
             t2.join(timeout=8.0)
             assert not t2.is_alive()
+
+    def test_poll_once_does_not_advance_cursor_when_route_dispatch_fails(
+        self, tmp_path, monkeypatch
+    ):
+        from zima.events.envelope import EventEnvelope, now_utc_iso
+        from zima.serve.poller import PollingManager
+        from zima.sources.polling import PollBatch, PollingSource
+        from zima.sources.registry import PollingSourceRegistry
+        from zima.webhook.server import IngestOutcome
+
+        class _StaticSource(PollingSource):
+            @property
+            def name(self) -> str:
+                return "static-test"
+
+            def poll(self, cursor, config, *, max_events=200, stop_event=None):
+                ev = EventEnvelope.create(
+                    source="retry-src",
+                    event_type="ticket.created",
+                    thread_key="retry:1",
+                    actor="alice",
+                    idempotency_key="retry-src:1",
+                    occurred_at=now_utc_iso(),
+                )
+                return PollBatch(events=[ev], next_cursor="c2", cursor_provided=True)
+
+        zima_home = tmp_path / "retry-home"
+        monkeypatch.setenv("ZIMA_HOME", str(zima_home))
+        db_path = get_events_db_path(zima_home)
+
+        reg = PollingSourceRegistry()
+        reg.register(_StaticSource())
+        cfg = SourceConfig.create(
+            code="retry-src",
+            name="Retry Source",
+            driver="plugin",
+            plugin="static-test",
+        )
+        manager = PollingManager([cfg], db_path=db_path, polling_registry=reg)
+
+        # Simulate transient dispatch failure (status starts with "error:")
+        monkeypatch.setattr(
+            "zima.serve.poller.ingest_normalized_envelope",
+            lambda *args, **kwargs: IngestOutcome(
+                event_id="evt_fail_1",
+                ledger_duplicate=False,
+                statuses={"pjob-a": "error: database is locked"},
+                denied=[],
+                observed_routes=[],
+                observed_tickets=[],
+                mandates=[],
+                mandate_failed_routes=[],
+            ),
+        )
+        res_fail = manager.poll_once(cfg, dry_run=False)
+        assert res_fail.ok is False
+        assert res_fail.cursor_advanced is False
+        assert res_fail.next_cursor is None
+        assert "database is locked" in res_fail.error
+
+        rec_fail = SourceCursorStore(db_path=db_path, read_only=True).get("retry-src")
+        assert rec_fail is not None
+        assert rec_fail.cursor is None
+        assert rec_fail.consecutive_errors == 1
+        assert "database is locked" in rec_fail.last_error
+
+        # Once dispatch succeeds on retry, cursor advances and error counter resets
+        monkeypatch.setattr(
+            "zima.serve.poller.ingest_normalized_envelope",
+            lambda *args, **kwargs: IngestOutcome(
+                event_id="evt_fail_1",
+                ledger_duplicate=True,
+                statuses={"pjob-a": "queued"},
+                denied=[],
+                observed_routes=[],
+                observed_tickets=[],
+                mandates=["mnd_1"],
+                mandate_failed_routes=[],
+            ),
+        )
+        res_ok = manager.poll_once(cfg, dry_run=False)
+        assert res_ok.ok is True
+        assert res_ok.cursor_advanced is True
+        assert res_ok.next_cursor == "c2"
+
+        rec_ok = SourceCursorStore(db_path=db_path, read_only=True).get("retry-src")
+        assert rec_ok is not None
+        assert rec_ok.cursor == "c2"
+        assert rec_ok.consecutive_errors == 0
+        assert rec_ok.last_error == ""
