@@ -202,6 +202,42 @@ sys.exit(0)
 
             terminate_pid(grandchild_pid, grace_seconds=1.0, tree=True)
 
+    def test_detached_grandchild_holding_pipe_returns_within_bounded_grace(self, tmp_path):
+        from zima.execution.process_control import terminate_pid
+
+        pid_file = tmp_path / "detached_grandchild.pid"
+        script = tmp_path / "detached_pipe.py"
+        script.write_text(
+            f"""
+import subprocess, sys
+kwargs = {{"start_new_session": True}} if sys.platform != "win32" else {{
+    "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+}}
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(25)"], **kwargs)
+with open({str(pid_file)!r}, "w", encoding="utf-8") as fh:
+    fh.write(str(child.pid))
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        poller = CliPollingSource(
+            source_name="detached-src",
+            command=[sys.executable, str(script)],
+            timeout_seconds=10.0,
+            terminate_grace_seconds=0.5,
+        )
+        t0 = time.monotonic()
+        try:
+            with pytest.raises(SourcePollError, match="left stdout/stderr pipes open"):
+                poller.poll(None, {}, max_events=10)
+            elapsed = time.monotonic() - t0
+            # Must return promptly after bounded reader joins, NOT block for the 25s grandchild
+            assert elapsed < 10.0
+        finally:
+            if pid_file.exists():
+                detached_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                terminate_pid(detached_pid, grace_seconds=1.0, tree=True)
+
     def test_stop_event_interrupts_running_plugin(self, tmp_path):
         script = tmp_path / "sleep_plugin.py"
         script.write_text("import time; time.sleep(30)\n", encoding="utf-8")

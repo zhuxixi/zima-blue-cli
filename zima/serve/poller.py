@@ -363,20 +363,15 @@ class CliPollingSource(PollingSource):
             if t_out.is_alive() or t_err.is_alive():
                 pipes_lingered = True
                 # A descendant kept inherited stdout/stderr pipes open after the direct
-                # child exited; tear down the whole process group and release pipe fds.
+                # child exited; tear down the process group and wait within a bounded grace
+                # window. Never call stream.close() from this thread while a reader thread
+                # may still hold CPython's BufferedReader lock inside read1(); the daemon
+                # reader's own finally block closes the stream once EOF arrives.
                 _kill_tree(min(self._terminate_grace_seconds, 1.0))
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
                 if t_out.is_alive():
-                    t_out.join(timeout=0.5)
+                    t_out.join(timeout=1.0)
                 if t_err.is_alive():
-                    t_err.join(timeout=0.5)
+                    t_err.join(timeout=1.0)
 
         stderr_text = redact_string(
             b"".join(list(stderr_chunks)).decode("utf-8", errors="replace")
