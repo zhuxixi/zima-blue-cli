@@ -58,6 +58,10 @@ class TestPJobWorkDirOverride:
         (repo_dir / ".git").mkdir(parents=True)
         (repo_dir / "AGENTS.md").write_text("# Contract rules\n", encoding="utf-8")
 
+        # Force xterm-256color like GitHub Actions CI so Rich ReprHighlighter would inject
+        # ANSI escapes if highlight=False were missing (#293 CR round-1).
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR", raising=False)
         # Run from inside the repo just like the #293 repro
         monkeypatch.chdir(repo_dir)
         result = runner.invoke(
@@ -70,8 +74,10 @@ class TestPJobWorkDirOverride:
         assert not (repo_dir / "workspace").exists()
 
     def test_background_cli_forwards_work_dir_in_overrides_and_prints_brackets_safely(
-        self, isolated_zima_home: Path, tmp_path: Path
+        self, isolated_zima_home: Path, tmp_path: Path, monkeypatch
     ):
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("NO_COLOR", raising=False)
         manager = ConfigManager()
         _seed_pi_pjob_without_work_dir(manager)
 

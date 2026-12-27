@@ -640,7 +640,12 @@ def run(
                     )
                 )
             if result.work_dir:
-                console.print(f"\nWork Dir: {result.work_dir}", markup=False, soft_wrap=True)
+                console.print(
+                    f"\nWork Dir: {result.work_dir}",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
             console.print("\nCommand that would be executed:")
             console.print(Syntax(" ".join(result.command), "bash"))
             console.print("\nEnvironment variables:")
@@ -769,7 +774,12 @@ def run(
     console.print(f"   Execution ID: {execution_id}")
     console.print(f"   PID: {process.pid}")
     if dry_result.work_dir:
-        console.print(f"   Work Dir: {dry_result.work_dir}", markup=False, soft_wrap=True)
+        console.print(
+            f"   Work Dir: {dry_result.work_dir}",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
     console.print(f"   Log: {log_path}")
     console.print(f"   Status: [bold]zima pjob status {code}[/bold]")
 
