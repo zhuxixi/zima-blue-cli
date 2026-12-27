@@ -99,7 +99,9 @@ def test_script_exists():
 
 def test_journey_template_reads_script_duration_fields():
     text = _text(SKILL)
-    section = text.split("## 第 1 段：会话旅程（Session Travel）", 1)[1].split("## 第 2 段：主线判定", 1)[0]
+    section = text.split("## 第 1 段：会话旅程（Session Travel）", 1)[1].split(
+        "## 第 2 段：主线判定", 1
+    )[0]
     assert "跨 <时长>" not in section
     assert "<duration_human>" in section
     assert "<active_human>" in section
@@ -119,7 +121,9 @@ def test_changelog_registers_issue_282_fix():
 
 def test_journey_template_requires_readable_ref_topics():
     text = _text(SKILL)
-    section = text.split("## 第 1 段：会话旅程（Session Travel）", 1)[1].split("## 第 2 段：主线判定", 1)[0]
+    section = text.split("## 第 1 段：会话旅程（Session Travel）", 1)[1].split(
+        "## 第 2 段：主线判定", 1
+    )[0]
     assert "stages[i].refs" in section
     assert "裸编号" in section
     assert "不得编造" in section
@@ -138,7 +142,9 @@ def test_confidence_driven_mode_and_manual_escape_hatch():
     text = _text(SKILL)
     frontmatter = text.split("---\n", 2)[1]
     assert "置信度驱动" in frontmatter
-    stage0 = text.split("## 前置检查（第 0 段）", 1)[1].split("## 第 1 段：会话旅程（Session Travel）", 1)[0]
+    stage0 = text.split("## 前置检查（第 0 段）", 1)[1].split(
+        "## 第 1 段：会话旅程（Session Travel）", 1
+    )[0]
     assert "默认模式（置信度驱动自动收尾）" in stage0
     assert "显式全手动模式" in stage0
     assert "手动收尾" in stage0 and "逐条审阅" in stage0
