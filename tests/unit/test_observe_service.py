@@ -22,7 +22,9 @@ from zima.observe.formatters import (
 from zima.observe.models import EventFilter, EventSummary
 from zima.observe.service import (
     ReadOnlyObserver,
+    _probe_legacy_webhook_health,
     filter_events,
+    is_legacy_webhook_health_payload,
     parse_event_filter_query,
     read_redacted_log_tail,
 )
@@ -613,3 +615,116 @@ class TestReadOnlyObserver:
         assert len(snap.running_pjobs) == 1
         assert snap.recent_pjobs[0].execution_id == "live-oldest"
         assert len(snap.recent_pjobs) == 10
+
+
+class TestLegacyWebhookHealthFallback:
+    def test_is_legacy_webhook_health_payload_accepts_webhook_server_and_rejects_foreign(self):
+        valid_payload = {
+            "status": "ok",
+            "pid": 2396023,
+            "version": "0.11.0",
+            "uptime_seconds": 120.5,
+            "routes_count": 11,
+            "smee": {
+                "enabled": True,
+                "status": "connected",
+                "last_activity_age_seconds": 12.0,
+            },
+        }
+        assert is_legacy_webhook_health_payload(valid_payload) is True
+
+        # Reject foreign services or malformed fields
+        assert is_legacy_webhook_health_payload({**valid_payload, "service": "other-app"}) is False
+        assert is_legacy_webhook_health_payload({**valid_payload, "status": "degraded"}) is False
+        assert is_legacy_webhook_health_payload({**valid_payload, "pid": True}) is False
+        assert is_legacy_webhook_health_payload({**valid_payload, "pid": 0}) is False
+        assert is_legacy_webhook_health_payload({**valid_payload, "routes_count": -1}) is False
+        assert is_legacy_webhook_health_payload({**valid_payload, "smee": {}}) is False
+        assert is_legacy_webhook_health_payload({"status": "ok"}) is False
+
+    def test_default_observer_falls_back_to_legacy_webhook_health_without_writes(
+        self, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "empty-home"
+        legacy_payload = {
+            "status": "ok",
+            "pid": 2396023,
+            "version": "0.11.0",
+            "uptime_seconds": 46083.6,
+            "routes_count": 11,
+            "smee": {
+                "enabled": True,
+                "status": "connected",
+                "last_activity_age_seconds": 23.0,
+            },
+        }
+        monkeypatch.setattr(
+            "zima.observe.service.get_gateway_status",
+            lambda **_kw: GatewayStatus(running=False, host="127.0.0.1", port=8765),
+        )
+        monkeypatch.setattr(
+            "zima.observe.service._probe_legacy_webhook_health",
+            lambda host, port, *, timeout: legacy_payload,
+        )
+
+        observer = ReadOnlyObserver(zima_home=home)
+        snap = observer.get_gateway_snapshot()
+
+        assert snap.running is True
+        assert snap.pid == 2396023
+        assert snap.version == "0.11.0"
+        assert snap.routes_count == 11
+        assert snap.smee_enabled is True
+        assert snap.smee_status == "connected"
+        assert snap.webhook_enabled is True
+        assert any(s.status == "active" for s in snap.sources)
+        assert not home.exists()
+
+    def test_probe_legacy_webhook_health_over_real_local_http_server(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        state = {
+            "payload": {
+                "status": "ok",
+                "pid": 4242,
+                "version": "0.11.0",
+                "uptime_seconds": 10.0,
+                "routes_count": 3,
+                "smee": {"enabled": False, "status": "disabled", "last_activity_age_seconds": None},
+            }
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path != "/health":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(state["payload"]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            detected = _probe_legacy_webhook_health("127.0.0.1", port, timeout=1.0)
+            assert detected is not None
+            assert detected["pid"] == 4242
+            assert detected["routes_count"] == 3
+
+            # Non-Zima service payload on /health must be rejected
+            state["payload"] = {"status": "ok", "service": "foreign-service", "pid": 4242}
+            assert _probe_legacy_webhook_health("127.0.0.1", port, timeout=1.0) is None
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)

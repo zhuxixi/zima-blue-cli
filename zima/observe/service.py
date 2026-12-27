@@ -14,10 +14,13 @@ Guarantees zero write side effects:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import sqlite3
+import urllib.error
+import urllib.request
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -372,6 +375,85 @@ def _read_optional_source_cursors(db_path: Path) -> dict[str, dict[str, Any]]:
             conn.close()
 
 
+def is_legacy_webhook_health_payload(payload: Any) -> bool:
+    """Verify a JSON payload matches the legacy ``zima webhook-server`` ``GET /health`` contract.
+
+    ``zima serve`` adds ``"service": "zima-serve"`` via ``health_extra`` whereas
+    ``zima webhook-server`` omits ``service`` while returning ``status``, ``pid``,
+    ``version``, ``routes_count``, and ``smee``. Read-only observation accepts
+    both without loosening ``zima serve stop`` process identity checks.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("status") != "ok":
+        return False
+    service = payload.get("service")
+    if service is not None and service not in {"zima-serve", "zima-webhook-server"}:
+        return False
+    pid = payload.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if not isinstance(payload.get("version"), str):
+        return False
+    routes_count = payload.get("routes_count")
+    if isinstance(routes_count, bool) or not isinstance(routes_count, int) or routes_count < 0:
+        return False
+    smee = payload.get("smee")
+    if not isinstance(smee, dict):
+        return False
+    return isinstance(smee.get("enabled"), bool) and isinstance(smee.get("status"), str)
+
+
+def _probe_legacy_webhook_health(
+    host: str,
+    port: int,
+    *,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+) -> Optional[dict[str, Any]]:
+    """Probe ``GET http://{host}:{port}/health`` read-only for legacy ``zima webhook-server``."""
+    url = f"http://{host}:{port}/health"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            raw = resp.read(65536)
+        data = json.loads(raw.decode("utf-8"))
+        return data if is_legacy_webhook_health_payload(data) else None
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def _default_observable_gateway_status(
+    *,
+    port: Optional[int] = None,
+    clean_stale_pid: bool = False,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    pid_file: Optional[Path] = None,
+) -> GatewayStatus:
+    """Probe ``zima serve`` first, then fall back to read-only ``zima webhook-server`` detection."""
+    st = get_gateway_status(
+        port=port,
+        clean_stale_pid=clean_stale_pid,
+        timeout=timeout,
+        pid_file=pid_file,
+    )
+    if st.running:
+        return st
+
+    legacy_health = _probe_legacy_webhook_health(st.host, st.port, timeout=timeout)
+    if legacy_health is not None:
+        return GatewayStatus(
+            running=True,
+            host=st.host,
+            port=st.port,
+            pid=legacy_health["pid"],
+            health=legacy_health,
+            pid_data=None,
+        )
+    return st
+
+
 class ReadOnlyObserver:
     """Unified read-only facade over Zima gateway, ledger, router, tickets, queue, and PJobs."""
 
@@ -388,7 +470,9 @@ class ReadOnlyObserver:
         self._port = port
         self._source_registry = source_registry
         self._gateway_status_fn = (
-            gateway_status_fn if gateway_status_fn is not None else get_gateway_status
+            gateway_status_fn
+            if gateway_status_fn is not None
+            else _default_observable_gateway_status
         )
         self._probe_timeout = max(0.1, float(probe_timeout))
 
