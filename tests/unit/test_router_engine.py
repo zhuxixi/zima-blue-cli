@@ -213,6 +213,51 @@ class TestRouteEngineMatchingAndPriority:
         assert rendered["a"] == "{{ 7 * 7 }}"
         assert rendered["b"] == ""
 
+    def test_observe_route_sets_actor_allowed_fail_closed(self):
+        strict_obs = RouteConfig.create(
+            code="jira-obs-strict",
+            name="Strict Observe",
+            pjob="noop",
+            match=RouteMatch(source="jira"),
+            auth=RouteAuth(mode="observe", allowed_actors=["ops-bot"], allow_any_actor=False),
+        )
+        wildcard_obs = RouteConfig.create(
+            code="jira-obs-any",
+            name="Wildcard Observe",
+            pjob="noop",
+            match=RouteMatch(source="jira"),
+            auth=RouteAuth(mode="observe", allow_any_actor=True),
+        )
+        no_source_obs = RouteConfig.create(
+            code="no-src-obs",
+            name="No Source Observe",
+            pjob="noop",
+            match=RouteMatch(event_types=["issue.created"]),
+            auth=RouteAuth(mode="observe", allowed_actors=["ops-bot"], allow_any_actor=False),
+        )
+        engine = RouteEngine([strict_obs, wildcard_obs, no_source_obs])
+
+        allowed_ev = _make_envelope(
+            source="jira", event_type="issue.created", thread_key="jira:1", actor="ops-bot"
+        )
+        res_ok = engine.evaluate(allowed_ev)
+        obs_by_code = {o.route_code: o.actor_allowed for o in res_ok.observed}
+        assert obs_by_code == {
+            "jira-obs-strict": True,
+            "jira-obs-any": False,
+            "no-src-obs": False,
+        }
+
+        unallowed_ev = _make_envelope(
+            source="jira", event_type="issue.created", thread_key="jira:2", actor="mallory"
+        )
+        res_bad = engine.evaluate(unallowed_ev)
+        assert {o.route_code: o.actor_allowed for o in res_bad.observed} == {
+            "jira-obs-strict": False,
+            "jira-obs-any": False,
+            "no-src-obs": False,
+        }
+
 
 class TestLegacyPjobRouteCompatibility:
     @pytest.mark.parametrize(

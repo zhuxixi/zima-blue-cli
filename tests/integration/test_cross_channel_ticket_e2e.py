@@ -547,3 +547,117 @@ class TestCrossChannelTicketCorrelationE2E:
         trusted_ticket = ticket_store.get_ticket(mandate.ticket_id)
         assert trusted_ticket is not None
         assert trusted_ticket.title == "Trusted PR #77"
+
+    def test_non_allowlisted_actor_on_observe_route_cannot_squat_authorize_mandate(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression test for CR Round-2 issue-3: observe route must check actor allow-list."""
+        zima_home = tmp_path / "zima-obs-actor"
+        monkeypatch.setenv("ZIMA_HOME", str(zima_home))
+        db_path = get_events_db_path(zima_home)
+
+        ledger = EventLedger(db_path=db_path)
+        audit_store = RouteAuditStore(db_path=db_path)
+        ticket_store = TicketStore(db_path=db_path)
+        qstore = DispatchQueueStore(db_path=db_path)
+        dispatcher = DispatchWorker(
+            qstore,
+            launcher=lambda t: LaunchedTask(pid=None, poll=lambda: 0, terminate=lambda: None),
+            max_concurrency=2,
+        )
+
+        jira_observe_route = RouteConfig.create(
+            code="jira-observe",
+            name="Jira Observe",
+            pjob="noop-pjob",
+            match=RouteMatch(source="jira", event_types=["issue.created"]),
+            auth=RouteAuth(
+                mode="observe",
+                allowed_actors=["alice"],
+                allow_any_actor=False,
+            ),
+        )
+        gh_route = RouteConfig.create(
+            code="gh-auth-corr",
+            name="GitHub Auto-Correlate Authorize",
+            pjob="cr-pjob",
+            match=RouteMatch(source="github", event_types=["pull_request.labeled"]),
+            auth=RouteAuth(
+                allowed_actors=["alice"],
+                allow_any_actor=False,
+                auto_correlate_mode="authorize",
+            ),
+        )
+        engine = RouteEngine([jira_observe_route, gh_route])
+
+        # 1. Non-allow-listed actor 'mallory' hits the jira observe route
+        ev_mallory = EventEnvelope.create(
+            event_id="evt_mallory_obs",
+            source="jira",
+            event_type="issue.created",
+            thread_key="jira:OPS-88",
+            actor="mallory",
+            idempotency_key="jira:OPS-88:1",
+            occurred_at="2026-12-27T14:00:00Z",
+            payload={
+                "semantic": {
+                    "title": "Attacker Squatted Observe Ticket",
+                    "correlation_keys": ["jira:OPS-88"],
+                }
+            },
+        )
+        out_mallory = ingest_normalized_envelope(
+            ev_mallory,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_mallory.statuses == {}
+        assert out_mallory.observed_routes == ["jira-observe"]
+        assert len(out_mallory.correlated_tickets) == 1
+        squatted_tid = out_mallory.correlated_tickets[0]
+        squatted_ticket = ticket_store.get_ticket(squatted_tid)
+        assert squatted_ticket is not None
+        assert squatted_ticket.metadata.get("untrusted_origin") is True
+
+        # 2. Trusted GitHub event with autoCorrelateMode='authorize' must NOT land on mallory's Ticket
+        ev_gh = EventEnvelope.create(
+            event_id="evt_gh_88",
+            source="github",
+            event_type="pull_request.labeled",
+            thread_key="github:pr:owner/repo#88",
+            actor="alice",
+            idempotency_key="gh:88:1",
+            occurred_at="2026-12-27T14:05:00Z",
+            payload={
+                "repo": "owner/repo",
+                "pr_number": 88,
+                "semantic": {
+                    "title": "Legitimate PR #88",
+                    "correlation_keys": ["jira:OPS-88", "github:owner/repo#88"],
+                },
+            },
+        )
+        out_gh = ingest_normalized_envelope(
+            ev_gh,
+            event_ledger=ledger,
+            route_engine=engine,
+            route_audit_store=audit_store,
+            ticket_store=ticket_store,
+            dispatcher=dispatcher,
+        )
+        assert out_gh.statuses == {"cr-pjob": "queued"}
+        assert len(out_gh.mandates) == 1
+        mandate = ticket_store.get_mandate(out_gh.mandates[0])
+        assert mandate is not None
+        assert mandate.ticket_id != squatted_tid
+        trusted_ticket = ticket_store.get_ticket(mandate.ticket_id)
+        assert trusted_ticket is not None
+        assert trusted_ticket.title == "Legitimate PR #88"
+        # Mallory's untrusted jira thread must NOT be attached to the authorized Ticket
+        trusted_threads = {
+            lk.thread_key for lk in ticket_store.list_ticket_threads(mandate.ticket_id)
+        }
+        assert "jira:OPS-88" not in trusted_threads

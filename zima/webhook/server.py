@@ -742,19 +742,23 @@ def ingest_normalized_envelope(
                             correlated_ids.append(cid)
         elif corr_keys:
             # No authorized route matched:
-            # - If an operator-configured observe route matched (allow-listed actor),
-            #   auto-correlate strictly in read-only 'observe' mode with trusted Ticket creation
-            #   (still namespace-scoped & capped).
+            # - If an operator-configured observe route matched, auto-correlate strictly in
+            #   read-only 'observe' mode; mark the created Ticket trusted ONLY when at least
+            #   one matched observe route explicitly verified the actor against a non-empty
+            #   allowedActors list with allowAnyActor=False and pinned match.source.
             # - If all matching routes explicitly denied the actor, fail closed (skip correlation).
             # - If no route matched at all, auto-correlate strictly in 'observe' mode with
             #   untrusted_origin=True (excluded from autoCorrelateMode='authorize' lookups)
             #   and source-namespace enforcement.
             if evaluation.observed:
+                has_trusted_observe = any(
+                    bool(getattr(obs, "actor_allowed", False)) for obs in evaluation.observed
+                )
                 correlated_ids.extend(
                     _correlate_observe_only(
                         allow_create=True,
                         enforce_source_namespace=True,
-                        trusted_create=True,
+                        trusted_create=has_trusted_observe,
                     )
                 )
             elif not evaluation.denied:

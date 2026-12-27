@@ -50,14 +50,18 @@ class ObservedRoute:
     priority: int
     pjob_code: str
     reason: str
+    actor_allowed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "route_code": self.route_code,
             "priority": self.priority,
             "pjob_code": self.pjob_code,
             "reason": self.reason,
         }
+        if self.actor_allowed:
+            payload["actor_allowed"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -311,12 +315,23 @@ class RouteEngine:
                 str(getattr(route.auth, "mode", "authorize") or "authorize").strip().lower()
                 == "observe"
             ):
+                # Fail-closed trust check (#351): observe routes never deny audit recording,
+                # but only grant trusted Ticket creation when match.source is pinned,
+                # allowAnyActor is False, allowedActors is non-empty, AND actor matches.
+                obs_actor_allowed = False
+                if (
+                    route.auth.allow_any_actor is False
+                    and bool(route.auth.allowed_actors)
+                    and bool(isinstance(route.match.source, str) and route.match.source.strip())
+                ):
+                    obs_actor_allowed, _ = _check_actor_auth(route, envelope.actor)
                 observed.append(
                     ObservedRoute(
                         route_code=code,
                         priority=route.priority,
                         pjob_code=route.target.pjob,
                         reason=f"route '{code}' is observe-only (context recorded, execution suppressed)",
+                        actor_allowed=obs_actor_allowed,
                     )
                 )
                 if route.stop_on_match:
