@@ -25,6 +25,7 @@ class MatchedRoute:
     variables: dict[str, str] = field(default_factory=dict)
     reason: str = ""
     scope: dict[str, Any] = field(default_factory=dict)
+    auto_correlate_mode: str = "observe"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -36,6 +37,8 @@ class MatchedRoute:
         }
         if self.scope:
             payload["scope"] = dict(self.scope)
+        if self.auto_correlate_mode != "observe":
+            payload["auto_correlate_mode"] = self.auto_correlate_mode
         return payload
 
 
@@ -47,14 +50,18 @@ class ObservedRoute:
     priority: int
     pjob_code: str
     reason: str
+    actor_allowed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "route_code": self.route_code,
             "priority": self.priority,
             "pjob_code": self.pjob_code,
             "reason": self.reason,
         }
+        if self.actor_allowed:
+            payload["actor_allowed"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -308,12 +315,23 @@ class RouteEngine:
                 str(getattr(route.auth, "mode", "authorize") or "authorize").strip().lower()
                 == "observe"
             ):
+                # Fail-closed trust check (#351): observe routes never deny audit recording,
+                # but only grant trusted Ticket creation when match.source is pinned,
+                # allowAnyActor is False, allowedActors is non-empty, AND actor matches.
+                obs_actor_allowed = False
+                if (
+                    route.auth.allow_any_actor is False
+                    and bool(route.auth.allowed_actors)
+                    and bool(isinstance(route.match.source, str) and route.match.source.strip())
+                ):
+                    obs_actor_allowed, _ = _check_actor_auth(route, envelope.actor)
                 observed.append(
                     ObservedRoute(
                         route_code=code,
                         priority=route.priority,
                         pjob_code=route.target.pjob,
                         reason=f"route '{code}' is observe-only (context recorded, execution suppressed)",
+                        actor_allowed=obs_actor_allowed,
                     )
                 )
                 if route.stop_on_match:
@@ -337,6 +355,18 @@ class RouteEngine:
 
             rendered_vars = render_route_variables(route.target.variables, envelope)
             route_scope = dict(route.auth.scope) if isinstance(route.auth.scope, dict) else {}
+            raw_corr_mode = (
+                str(getattr(route.auth, "auto_correlate_mode", "observe") or "observe")
+                .strip()
+                .lower()
+            )
+            # Fail closed: only allow authorize correlation when explicit allow-list holds
+            can_auth_correlate = (
+                raw_corr_mode == "authorize"
+                and route.auth.allow_any_actor is False
+                and bool(route.auth.allowed_actors)
+                and bool(isinstance(route.match.source, str) and route.match.source.strip())
+            )
             matched.append(
                 MatchedRoute(
                     route_code=code,
@@ -345,6 +375,7 @@ class RouteEngine:
                     variables=rendered_vars,
                     reason=auth_reason,
                     scope=route_scope,
+                    auto_correlate_mode="authorize" if can_auth_correlate else "observe",
                 )
             )
             if route.stop_on_match:

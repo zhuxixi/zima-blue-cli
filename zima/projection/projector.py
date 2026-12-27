@@ -12,6 +12,7 @@ from typing import Any, Optional, Sequence
 
 from zima.events.envelope import EventEnvelope
 from zima.events.ledger import get_events_db_path
+from zima.events.semantic import SEMANTIC_FIELD_NAMES, extract_semantic_fields
 from zima.tickets.store import TicketStore
 
 DEFAULT_MAX_EVENTS: int = 50
@@ -149,12 +150,69 @@ class TicketProjection:
         return md_path, json_path
 
 
+def _format_size_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
+def _sanitize_semantic_dict(
+    envelope: EventEnvelope,
+    *,
+    max_string_bytes: Optional[int] = _PER_STRING_JSON_CAP,
+) -> Optional[dict[str, Any]]:
+    fields = extract_semantic_fields(envelope)
+    if not fields.has_content:
+        return None
+
+    def _cap_str(text: str) -> str:
+        cleaned = redact_string(text)
+        if max_string_bytes is not None and len(cleaned.encode("utf-8")) > max_string_bytes:
+            suffix = "...[truncated]"
+            budget = max(0, max_string_bytes - len(suffix.encode("utf-8")))
+            return truncate_utf8_bytes(cleaned, budget) + suffix
+        return cleaned
+
+    sem: dict[str, Any] = {"schema": fields.schema}
+    if fields.title is not None:
+        sem["title"] = _cap_str(fields.title)
+    if fields.summary is not None:
+        sem["summary"] = _cap_str(fields.summary)
+    if fields.body_markdown is not None:
+        sem["body_markdown"] = _cap_str(fields.body_markdown)
+    if fields.status is not None:
+        sem["status"] = redact_string(fields.status)
+    if fields.priority is not None:
+        sem["priority"] = redact_string(fields.priority)
+    if fields.labels:
+        sem["labels"] = [redact_string(lbl) for lbl in fields.labels]
+    if fields.url is not None:
+        sem["url"] = redact_string(fields.url)
+    if fields.attachments:
+        sanitized_atts: list[dict[str, Any]] = []
+        for att in fields.attachments:
+            entry: dict[str, Any] = {"name": redact_string(att.name)}
+            if att.mime_type is not None:
+                entry["mime_type"] = redact_string(att.mime_type)
+            if att.size_bytes is not None:
+                entry["size_bytes"] = att.size_bytes
+            if att.url is not None:
+                entry["url"] = redact_string(att.url)
+            sanitized_atts.append(entry)
+        sem["attachments"] = sanitized_atts
+    if fields.correlation_keys:
+        sem["correlation_keys"] = [redact_string(k) for k in fields.correlation_keys]
+    return sem
+
+
 def _sanitize_event_dict(
     envelope: EventEnvelope,
     *,
     max_string_bytes: Optional[int] = _PER_STRING_JSON_CAP,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "event_id": envelope.event_id,
         "source": envelope.source,
         "event_type": envelope.event_type,
@@ -165,6 +223,113 @@ def _sanitize_event_dict(
         "received_at": envelope.received_at,
         "payload": redact_value(envelope.payload, max_string_bytes=max_string_bytes),
     }
+    sem = _sanitize_semantic_dict(envelope, max_string_bytes=max_string_bytes)
+    if sem is not None:
+        out["semantic"] = sem
+    return out
+
+
+def _extract_extra_payload(ev_dict: dict[str, Any]) -> dict[str, Any]:
+    payload = ev_dict.get("payload")
+    if not isinstance(payload, dict):
+        return {}
+    if isinstance(payload.get("semantic"), dict):
+        return {k: v for k, v in payload.items() if k != "semantic"}
+    return {k: v for k, v in payload.items() if k not in SEMANTIC_FIELD_NAMES}
+
+
+def _format_semantic_event_markdown(
+    ev_dict: dict[str, Any],
+    sem: dict[str, Any],
+    *,
+    is_trigger: bool = False,
+    payload_byte_cap: Optional[int] = None,
+    include_thread: bool = False,
+    subscription_mode: Optional[str] = None,
+) -> str:
+    tag = " [LATEST/TRIGGER]" if is_trigger else ""
+    title = sem.get("title")
+    if title:
+        heading = f"## {title} (`{ev_dict['event_type']}` · `{ev_dict['event_id']}`){tag}"
+    else:
+        heading = f"## {ev_dict['event_type']} (`{ev_dict['event_id']}`){tag}"
+
+    lines = [
+        heading,
+        f"- **Source**: `{ev_dict['source']}`",
+    ]
+    if include_thread:
+        mode_note = f" ({subscription_mode})" if subscription_mode else ""
+        lines.append(f"- **Thread**: `{ev_dict['thread_key']}`{mode_note}")
+    lines.append(f"- **Actor**: `{ev_dict['actor']}`")
+
+    meta_parts: list[str] = []
+    if sem.get("status"):
+        meta_parts.append(f"**Status**: `{sem['status']}`")
+    if sem.get("priority"):
+        meta_parts.append(f"**Priority**: `{sem['priority']}`")
+    if meta_parts:
+        lines.append("- " + " | ".join(meta_parts))
+
+    if sem.get("labels"):
+        labels_fmt = ", ".join(f"`{lbl}`" for lbl in sem["labels"])
+        lines.append(f"- **Labels**: {labels_fmt}")
+    if sem.get("url"):
+        lines.append(f"- **URL**: {sem['url']}")
+    if sem.get("correlation_keys"):
+        keys_fmt = ", ".join(f"`{k}`" for k in sem["correlation_keys"])
+        lines.append(f"- **Correlation Keys**: {keys_fmt}")
+
+    lines.append(f"- **Occurred At**: `{ev_dict['occurred_at']}`")
+    lines.append(f"- **Received At**: `{ev_dict['received_at']}`")
+
+    remaining_cap = payload_byte_cap
+    if sem.get("summary"):
+        summary_text = str(sem["summary"])
+        if remaining_cap is not None and _utf8_len(summary_text) > remaining_cap:
+            suffix = "...[truncated]"
+            budget = max(0, remaining_cap - _utf8_len(suffix))
+            summary_text = truncate_utf8_bytes(summary_text, budget) + suffix
+        lines.append(f"- **Summary**: {summary_text}")
+        if remaining_cap is not None:
+            remaining_cap = max(0, remaining_cap - _utf8_len(summary_text))
+
+    if sem.get("body_markdown"):
+        body_text = str(sem["body_markdown"])
+        if remaining_cap is not None and _utf8_len(body_text) > remaining_cap:
+            suffix = "\n... [body truncated]"
+            budget = max(0, remaining_cap - _utf8_len(suffix))
+            body_text = truncate_utf8_bytes(body_text, budget) + suffix
+        lines.append("- **Body**:")
+        lines.append("")
+        lines.append(body_text)
+        lines.append("")
+        if remaining_cap is not None:
+            remaining_cap = max(0, remaining_cap - _utf8_len(body_text))
+
+    if sem.get("attachments"):
+        lines.append("- **Attachments**:")
+        for att in sem["attachments"]:
+            details: list[str] = []
+            if att.get("mime_type"):
+                details.append(str(att["mime_type"]))
+            if isinstance(att.get("size_bytes"), int):
+                details.append(_format_size_bytes(att["size_bytes"]))
+            meta_str = f" ({', '.join(details)})" if details else ""
+            url_str = f" — {att['url']}" if att.get("url") else ""
+            lines.append(f"  - `{att['name']}`{meta_str}{url_str}")
+
+    extra_payload = _extract_extra_payload(ev_dict)
+    if extra_payload:
+        extra_str = json.dumps(extra_payload, indent=2, ensure_ascii=False, sort_keys=True)
+        if remaining_cap is not None and _utf8_len(extra_str) > remaining_cap:
+            suffix = "\n... [payload truncated]"
+            budget = max(0, remaining_cap - _utf8_len(suffix))
+            extra_str = truncate_utf8_bytes(extra_str, budget) + suffix
+        lines.extend(["- **Details**:", "```json", extra_str, "```"])
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _format_event_markdown(
@@ -175,6 +340,17 @@ def _format_event_markdown(
     include_thread: bool = False,
     subscription_mode: Optional[str] = None,
 ) -> str:
+    sem = ev_dict.get("semantic")
+    if isinstance(sem, dict) and sem:
+        return _format_semantic_event_markdown(
+            ev_dict,
+            sem,
+            is_trigger=is_trigger,
+            payload_byte_cap=payload_byte_cap,
+            include_thread=include_thread,
+            subscription_mode=subscription_mode,
+        )
+
     tag = " [LATEST/TRIGGER]" if is_trigger else ""
     payload_str = json.dumps(ev_dict["payload"], indent=2, ensure_ascii=False, sort_keys=True)
     if payload_byte_cap is not None and len(payload_str.encode("utf-8")) > payload_byte_cap:
@@ -509,11 +685,18 @@ class ThreadProjector:
             remaining_budget = max_bytes - _utf8_len(reserve_header)
 
             if _utf8_len(anchor_block) > remaining_budget:
-                # Shrink anchor event payload safely at UTF-8 boundary so it fits.
+                # Shrink anchor event payload/body safely at UTF-8 boundary so it fits.
                 is_anchor_trigger = trigger_idx is not None and anchor_idx == trigger_idx
+                anchor_shell = {**sanitized_all[anchor_idx], "payload": {}}
+                if isinstance(anchor_shell.get("semantic"), dict):
+                    anchor_shell["semantic"] = {
+                        k: v
+                        for k, v in anchor_shell["semantic"].items()
+                        if k not in {"body_markdown", "summary"}
+                    }
                 shell_overhead = _utf8_len(
                     _format_event_markdown(
-                        {**sanitized_all[anchor_idx], "payload": {}},
+                        anchor_shell,
                         is_trigger=is_anchor_trigger,
                     )
                 )
@@ -671,6 +854,7 @@ class ThreadProjector:
         if ticket is None:
             raise ValueError(f"Ticket '{clean_ticket_id}' not found")
         links = store.list_ticket_threads(clean_ticket_id)
+        correlation_keys = tuple(store.list_ticket_correlations(clean_ticket_id))
         mode_by_thread = {link.thread_key: link.mode for link in links}
         thread_keys = tuple(link.thread_key for link in links)
         events, total = self._load_multi_thread_events(
@@ -704,9 +888,15 @@ class ThreadProjector:
                 if links
                 else "  - _none_"
             )
+            corr_line = (
+                f"- **Correlation Keys**: {', '.join(f'`{redact_string(k)}`' for k in correlation_keys)}\n"
+                if correlation_keys
+                else ""
+            )
             header = (
                 f"# Ticket Context: `{clean_ticket_id}` — {ticket.title}\n\n"
                 f"- **Status**: `{ticket.status}`\n"
+                f"{corr_line}"
                 f"- **Subscribed Threads ({len(links)})**:\n{threads_lines}\n"
                 "- **Total Events**: 0\n"
                 "- **Included Events**: 0\n"
@@ -719,6 +909,7 @@ class ThreadProjector:
                 "ticket_id": clean_ticket_id,
                 "ticket_title": ticket.title,
                 "ticket_status": ticket.status,
+                "correlation_keys": [redact_string(k) for k in correlation_keys],
                 "threads": threads_meta,
                 "total_events": 0,
                 "included_events": 0,
@@ -790,14 +981,23 @@ class ThreadProjector:
                 f"# Ticket Context: `{clean_ticket_id}` — {ticket.title}",
                 "",
                 f"- **Status**: `{ticket.status}`",
-                f"- **Subscribed Threads ({len(links)})**: "
-                + ", ".join(f"`{link.thread_key}` ({link.mode})" for link in links),
-                f"- **Total Events**: {computed_total}",
-                f"- **Included Events**: {included_count}",
-                f"- **Trigger Event**: `{latest_id}`{trigger_suffix}",
-                f"- **Truncated**: {'true' if is_truncated else 'false'}",
-                "",
             ]
+            if correlation_keys:
+                lines.append(
+                    "- **Correlation Keys**: "
+                    + ", ".join(f"`{redact_string(k)}`" for k in correlation_keys)
+                )
+            lines.extend(
+                [
+                    f"- **Subscribed Threads ({len(links)})**: "
+                    + ", ".join(f"`{link.thread_key}` ({link.mode})" for link in links),
+                    f"- **Total Events**: {computed_total}",
+                    f"- **Included Events**: {included_count}",
+                    f"- **Trigger Event**: `{latest_id}`{trigger_suffix}",
+                    f"- **Truncated**: {'true' if is_truncated else 'false'}",
+                    "",
+                ]
+            )
             if omitted_count > 0:
                 lines.append(
                     f"> Note: {omitted_count} older event(s) omitted "
@@ -823,9 +1023,16 @@ class ThreadProjector:
 
             if _utf8_len(anchor_block) > remaining_budget:
                 is_anchor_trigger = trigger_idx is not None and anchor_idx == trigger_idx
+                anchor_shell = {**sanitized_all[anchor_idx], "payload": {}}
+                if isinstance(anchor_shell.get("semantic"), dict):
+                    anchor_shell["semantic"] = {
+                        k: v
+                        for k, v in anchor_shell["semantic"].items()
+                        if k not in {"body_markdown", "summary"}
+                    }
                 shell_overhead = _utf8_len(
                     _format_event_markdown(
-                        {**sanitized_all[anchor_idx], "payload": {}},
+                        anchor_shell,
                         is_trigger=is_anchor_trigger,
                         include_thread=True,
                         subscription_mode=sanitized_all[anchor_idx]["subscription_mode"],
@@ -864,6 +1071,7 @@ class ThreadProjector:
             "ticket_id": clean_ticket_id,
             "ticket_title": ticket.title,
             "ticket_status": ticket.status,
+            "correlation_keys": [redact_string(k) for k in correlation_keys],
             "threads": threads_meta,
             "total_events": computed_total,
             "included_events": len(selected_events),

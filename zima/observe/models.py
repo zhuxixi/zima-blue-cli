@@ -243,10 +243,12 @@ class TicketDetailSnapshot:
     projection_omitted_events: int
     projection_truncated: bool
     projection_error: str = ""
+    correlation_keys: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ticket": self.ticket.to_dict(),
+            "correlation_keys": list(self.correlation_keys),
             "threads": [t.to_dict() for t in self.threads],
             "mandates": [m.to_dict() for m in self.mandates],
             "audits": [a.to_dict() for a in self.audits],

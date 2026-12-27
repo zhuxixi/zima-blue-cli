@@ -316,6 +316,8 @@ def render_ticket_detail(
     text.append(f"  View: {mode_label} (press 't' to toggle)\n", style="dim")
     _append_kv(text, "Status", t.status, value_style="bold green" if t.status == "open" else "")
     _append_kv(text, "Updated At", t.updated_at)
+    if detail.correlation_keys:
+        _append_kv(text, "Correlation Keys", ", ".join(detail.correlation_keys), value_style="cyan")
 
     if view_mode != "projection":
         # Subscribed Threads with explicit literal [observe] / [authorize] badges

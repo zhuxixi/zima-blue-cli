@@ -906,6 +906,9 @@ class ReadOnlyObserver:
         )
 
         try:
+            correlation_keys = tuple(
+                redact_string(k) for k in store.list_ticket_correlations(ticket.ticket_id)
+            )
             threads = tuple(store.list_ticket_threads(ticket.ticket_id))
             raw_mandates = store.list_mandates(ticket_id=ticket.ticket_id, limit=100)
             mandates = tuple(
@@ -942,6 +945,7 @@ class ReadOnlyObserver:
                 for a in raw_audits
             )
         except sqlite3.Error:
+            correlation_keys = ()
             threads = ()
             mandates = ()
             audits = ()
@@ -977,6 +981,7 @@ class ReadOnlyObserver:
             projection_omitted_events=omitted_events,
             projection_truncated=truncated,
             projection_error=projection_error,
+            correlation_keys=correlation_keys,
         )
 
     # ------------------------------------------------------------------

@@ -10,15 +10,42 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from zima.events.envelope import now_utc_iso
 from zima.events.ledger import get_events_db_path
+from zima.events.semantic import normalize_correlation_key
 
 VALID_TICKET_STATUSES: frozenset[str] = frozenset({"open", "in_progress", "blocked", "closed"})
 VALID_SUBSCRIPTION_MODES: frozenset[str] = frozenset({"observe", "authorize"})
 DEFAULT_TICKET_LIMIT: int = 50
 MAX_TICKET_LIMIT: int = 500
+AUTO_CORRELATE_LINKED_BY_PREFIX: str = "auto-correlate:"
+DEFAULT_MAX_AUTO_CREATED_TICKETS_PER_SOURCE: int = 100
+
+_SOURCE_NAMESPACE_ALIASES: dict[str, frozenset[str]] = {
+    "generic-webhook": frozenset({"generic-webhook", "webhook"}),
+}
+
+
+def is_auto_correlated_link(linked_by: str) -> bool:
+    """Return True iff ``linked_by`` marks an automatic observe-correlation link."""
+    cleaned = str(linked_by or "").strip().lower()
+    return cleaned == "auto-correlate" or cleaned.startswith(AUTO_CORRELATE_LINKED_BY_PREFIX)
+
+
+def source_owns_key_namespace(key: str, source: str) -> bool:
+    """Return True iff ``key`` (``<namespace>:<rest>``) belongs to ``source``'s namespace."""
+    clean_source = str(source or "").strip().lower()
+    clean_key = str(key or "").strip()
+    if not clean_source or ":" not in clean_key:
+        return False
+    prefix = clean_key.split(":", 1)[0].strip().lower()
+    if not prefix:
+        return False
+    allowed = _SOURCE_NAMESPACE_ALIASES.get(clean_source, frozenset({clean_source}))
+    return prefix in allowed
+
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _BUSY_TIMEOUT_MS: int = 15_000
@@ -90,6 +117,18 @@ CREATE INDEX IF NOT EXISTS idx_mandate_executions_mandate_id
     ON mandate_executions(mandate_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_mandate_executions_ticket_id
     ON mandate_executions(ticket_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS ticket_correlations (
+    correlation_key TEXT NOT NULL,
+    ticket_id TEXT NOT NULL REFERENCES tickets(ticket_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'system',
+    PRIMARY KEY (correlation_key, ticket_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_correlations_ticket
+    ON ticket_correlations(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_ticket_correlations_key
+    ON ticket_correlations(correlation_key);
 """
 
 
@@ -228,6 +267,29 @@ class MandateExecutionAudit:
             "thread_key": self.thread_key,
             "scope": dict(self.scope),
         }
+
+
+@dataclass(frozen=True)
+class CorrelationResult:
+    """Result of cross-channel Ticket correlation via ``correlation_keys`` (#351)."""
+
+    ticket_ids: tuple[str, ...] = ()
+    created_ticket_id: Optional[str] = None
+    linked_mode: str = "observe"
+    correlation_keys: tuple[str, ...] = ()
+
+
+def _normalize_unique_correlation_keys(keys: Optional[Sequence[str]]) -> list[str]:
+    if not keys:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in keys:
+        norm = normalize_correlation_key(raw)
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
 
 
 class TicketStore:
@@ -648,15 +710,26 @@ class TicketStore:
             results.append((ticket, link))
         return results
 
-    def classify_thread_subscription(self, thread_key: str) -> tuple[list[str], list[str]]:
-        """Return ``(authorize_ticket_ids, observe_ticket_ids)`` for non-closed Tickets."""
+    def classify_thread_subscription(
+        self,
+        thread_key: str,
+        *,
+        include_auto_observe: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """Return ``(authorize_ticket_ids, observe_ticket_ids)`` for non-closed Tickets.
+
+        By default (``include_auto_observe=False``), automatic correlation links
+        (``linked_by`` starting with ``auto-correlate:``) are excluded from
+        ``observe_ticket_ids`` so they never trigger the #321 pre-route observe-only
+        lockout gate reserved for explicit operator-granted observe pins.
+        """
         pairs = self.get_tickets_for_thread(thread_key, include_closed=False)
         authorize_ids: list[str] = []
         observe_ids: list[str] = []
         for ticket, link in pairs:
             if link.mode == "authorize":
                 authorize_ids.append(ticket.ticket_id)
-            else:
+            elif include_auto_observe or not is_auto_correlated_link(link.linked_by):
                 observe_ids.append(ticket.ticket_id)
         return authorize_ids, observe_ids
 
@@ -798,6 +871,329 @@ class TicketStore:
             raise
         return [self._row_to_mandate(row) for row in rows]
 
+    def add_correlation_keys(
+        self,
+        ticket_id: str,
+        keys: Sequence[str],
+        *,
+        created_by: str = "system",
+    ) -> list[str]:
+        """Attach normalized cross-channel ``correlation_keys`` to an existing Ticket."""
+        self._require_writable()
+        clean_id = _validate_id(ticket_id, "ticket_id")
+        norm_keys = _normalize_unique_correlation_keys(keys)
+        if not norm_keys:
+            return []
+        clean_actor = str(created_by or "system").strip() or "system"
+        now = now_utc_iso()
+        with self._write_lock:
+            with closing(self._connect_rw()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    exists = conn.execute(
+                        "SELECT 1 FROM tickets WHERE ticket_id = ?", (clean_id,)
+                    ).fetchone()
+                    if exists is None:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Ticket '{clean_id}' not found")
+                    for key in norm_keys:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO ticket_correlations (
+                                correlation_key, ticket_id, created_at, created_by
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (key, clean_id, now, clean_actor[:128]),
+                        )
+                    conn.execute(
+                        "UPDATE tickets SET updated_at = ? WHERE ticket_id = ?",
+                        (now, clean_id),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        return norm_keys
+
+    def list_ticket_correlations(self, ticket_id: str) -> list[str]:
+        """Return sorted ``correlation_keys`` registered on ``ticket_id`` (read-only safe)."""
+        clean_id = str(ticket_id or "").strip()
+        if not clean_id or (self._read_only and not self._db_path.exists()):
+            return []
+        try:
+            with closing(self._connect_for_read()) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT correlation_key FROM ticket_correlations
+                    WHERE ticket_id = ?
+                    ORDER BY correlation_key ASC
+                    """,
+                    (clean_id,),
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        return [str(row["correlation_key"]) for row in rows]
+
+    def find_tickets_by_correlation_keys(
+        self,
+        keys: Sequence[str],
+        *,
+        include_closed: bool = False,
+        exclude_untrusted: bool = False,
+    ) -> list[Ticket]:
+        """Find Tickets indexed by any of ``keys`` in deterministic creation order."""
+        norm_keys: list[str] = []
+        seen: set[str] = set()
+        for raw in keys:
+            try:
+                norm = normalize_correlation_key(raw)
+            except ValueError:
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                norm_keys.append(norm)
+        if not norm_keys or (self._read_only and not self._db_path.exists()):
+            return []
+
+        placeholders = ", ".join("?" for _ in norm_keys)
+        status_clause = "" if include_closed else "AND t.status != 'closed'"
+        sql = f"""
+            SELECT DISTINCT t.*
+            FROM ticket_correlations tc
+            JOIN tickets t ON t.ticket_id = tc.ticket_id
+            WHERE tc.correlation_key IN ({placeholders}) {status_clause}
+            ORDER BY t.created_at ASC, t.ticket_id ASC
+        """
+        try:
+            with closing(self._connect_for_read()) as conn:
+                rows = conn.execute(sql, tuple(norm_keys)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        tickets = [self._row_to_ticket(row) for row in rows]
+        if exclude_untrusted:
+            tickets = [t for t in tickets if not bool(t.metadata.get("untrusted_origin"))]
+        return tickets
+
+    def correlate_thread_by_keys(
+        self,
+        thread_key: str,
+        correlation_keys: Sequence[str],
+        *,
+        actor: str = "system",
+        title: Optional[str] = None,
+        allow_create: bool = True,
+        mode: str = "observe",
+        source: Optional[str] = None,
+        trusted_create: bool = True,
+        max_auto_tickets_per_source: Optional[int] = DEFAULT_MAX_AUTO_CREATED_TICKETS_PER_SOURCE,
+    ) -> CorrelationResult:
+        """Link ``thread_key`` to Tickets matching ``correlation_keys`` (default ``observe``).
+
+        Security invariants (#351):
+        - Defaults to ``mode='observe'`` so unauthenticated/external channels can never
+          gain ``authorize`` execution rights merely by supplying a known correlation key.
+        - Auto-created ``observe`` links are tagged with ``linked_by='auto-correlate:<actor>'``
+          so they are distinguishable from explicit operator-pinned observe links and never
+          lock out subsequent authorized routes on the same thread.
+        - Never downgrades an existing ``authorize`` link to ``observe`` and never overwrites
+          an explicit operator ``observe`` link.
+        - When ``source`` is supplied on an ``observe`` path:
+          1. Refuses to auto-link a ``thread_key`` whose namespace does not belong to ``source``.
+          2. When creating a new Ticket, registers only ``correlation_keys`` whose namespace
+             belongs to ``source`` (prevents cross-namespace key squatting) and enforces a
+             per-source cap on open auto-created Tickets.
+        - When ``trusted_create=False``, auto-created Tickets are marked ``untrusted_origin=True``
+          and excluded from ``allow_correlated_authorize`` lookups.
+        - When matching existing Tickets, does NOT write extra unverified correlation keys
+          from the incoming event onto those existing Tickets (prevents cross-ticket
+          pollution by spoofed multi-key payloads).
+        """
+        self._require_writable()
+        clean_thread = str(thread_key or "").strip()
+        if not clean_thread:
+            raise ValueError("thread_key cannot be empty")
+        norm_mode = str(mode or "").strip().lower()
+        if norm_mode not in VALID_SUBSCRIPTION_MODES:
+            raise ValueError(
+                f"Invalid subscription mode '{mode}': expected one of "
+                f"{sorted(VALID_SUBSCRIPTION_MODES)}"
+            )
+        norm_keys = _normalize_unique_correlation_keys(correlation_keys)
+        if not norm_keys:
+            return CorrelationResult(linked_mode=norm_mode)
+
+        clean_source = str(source or "").strip().lower() or None
+        if clean_source is not None and norm_mode == "observe":
+            if not source_owns_key_namespace(clean_thread, clean_source):
+                return CorrelationResult(linked_mode=norm_mode)
+
+        clean_actor = str(actor or "system").strip() or "system"
+        if norm_mode == "observe":
+            link_actor = (
+                clean_actor
+                if is_auto_correlated_link(clean_actor)
+                else f"{AUTO_CORRELATE_LINKED_BY_PREFIX}{clean_actor}"
+            )[:128]
+        else:
+            link_actor = clean_actor[:128]
+
+        now = now_utc_iso()
+        placeholders = ", ".join("?" for _ in norm_keys)
+        recorded_keys: list[str] = list(norm_keys)
+
+        with self._write_lock:
+            with closing(self._connect_rw()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    matched_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT t.ticket_id
+                        FROM ticket_correlations tc
+                        JOIN tickets t ON t.ticket_id = tc.ticket_id
+                        WHERE tc.correlation_key IN ({placeholders})
+                          AND t.status != 'closed'
+                        ORDER BY t.created_at ASC, t.ticket_id ASC
+                        """,
+                        tuple(norm_keys),
+                    ).fetchall()
+                    matched_ids = [str(r["ticket_id"]) for r in matched_rows]
+                    created_id: Optional[str] = None
+
+                    if matched_ids:
+                        for tid in matched_ids:
+                            existing = conn.execute(
+                                """
+                                SELECT mode FROM ticket_threads
+                                WHERE ticket_id = ? AND thread_key = ?
+                                """,
+                                (tid, clean_thread),
+                            ).fetchone()
+                            if existing is None:
+                                conn.execute(
+                                    """
+                                    INSERT INTO ticket_threads (
+                                        ticket_id, thread_key, mode, linked_at, linked_by
+                                    ) VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    (tid, clean_thread, norm_mode, now, link_actor),
+                                )
+                                conn.execute(
+                                    "UPDATE tickets SET updated_at = ? WHERE ticket_id = ?",
+                                    (now, tid),
+                                )
+                            elif existing["mode"] == "observe" and norm_mode == "authorize":
+                                conn.execute(
+                                    """
+                                    UPDATE ticket_threads
+                                    SET mode = 'authorize', linked_at = ?, linked_by = ?
+                                    WHERE ticket_id = ? AND thread_key = ?
+                                    """,
+                                    (now, link_actor, tid, clean_thread),
+                                )
+                                conn.execute(
+                                    "UPDATE tickets SET updated_at = ? WHERE ticket_id = ?",
+                                    (now, tid),
+                                )
+                    elif allow_create:
+                        creatable_keys = (
+                            [k for k in norm_keys if source_owns_key_namespace(k, clean_source)]
+                            if clean_source is not None and norm_mode == "observe"
+                            else list(norm_keys)
+                        )
+                        cap_exceeded = False
+                        if (
+                            creatable_keys
+                            and clean_source is not None
+                            and max_auto_tickets_per_source is not None
+                        ):
+                            encoded_source = json.dumps(clean_source, ensure_ascii=False)
+                            open_rows = conn.execute(
+                                """
+                                SELECT metadata_json FROM tickets
+                                WHERE status != 'closed'
+                                  AND metadata_json LIKE ?
+                                """,
+                                (f'%"auto_created_source": {encoded_source}%',),
+                            ).fetchall()
+                            source_count = 0
+                            for o_row in open_rows:
+                                try:
+                                    o_meta = json.loads(o_row["metadata_json"] or "{}")
+                                except (TypeError, ValueError):
+                                    continue
+                                if (
+                                    isinstance(o_meta, dict)
+                                    and o_meta.get("auto_created_source") == clean_source
+                                ):
+                                    source_count += 1
+                            if source_count >= max_auto_tickets_per_source:
+                                cap_exceeded = True
+
+                        if creatable_keys and not cap_exceeded:
+                            created_id = f"tkt_{uuid.uuid4().hex[:12]}"
+                            clean_title = (str(title or "").strip() or creatable_keys[0])[:512]
+                            meta: dict[str, Any] = {
+                                "origin_thread_key": clean_thread,
+                                "auto_correlated": True,
+                            }
+                            if clean_source is not None:
+                                meta["auto_created_source"] = clean_source
+                            if not trusted_create:
+                                meta["untrusted_origin"] = True
+                            conn.execute(
+                                """
+                                INSERT INTO tickets (
+                                    ticket_id, title, status, created_at, updated_at, metadata_json
+                                ) VALUES (?, ?, 'open', ?, ?, ?)
+                                """,
+                                (
+                                    created_id,
+                                    clean_title,
+                                    now,
+                                    now,
+                                    json.dumps(meta, ensure_ascii=False, sort_keys=True),
+                                ),
+                            )
+                            for key in creatable_keys:
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO ticket_correlations (
+                                        correlation_key, ticket_id, created_at, created_by
+                                    ) VALUES (?, ?, ?, ?)
+                                    """,
+                                    (key, created_id, now, link_actor),
+                                )
+                            conn.execute(
+                                """
+                                INSERT INTO ticket_threads (
+                                    ticket_id, thread_key, mode, linked_at, linked_by
+                                ) VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (created_id, clean_thread, norm_mode, now, link_actor),
+                            )
+                            matched_ids = [created_id]
+                            recorded_keys = creatable_keys
+                        else:
+                            recorded_keys = []
+
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+
+        return CorrelationResult(
+            ticket_ids=tuple(matched_ids),
+            created_ticket_id=created_id,
+            linked_mode=norm_mode,
+            correlation_keys=tuple(recorded_keys),
+        )
+
     def ensure_authorized_ticket_and_mandate(
         self,
         *,
@@ -808,27 +1204,52 @@ class TicketStore:
         target_pjob: Optional[str] = None,
         scope: Optional[dict[str, Any]] = None,
         default_title: Optional[str] = None,
+        correlation_keys: Optional[Sequence[str]] = None,
+        allow_correlated_authorize: bool = False,
     ) -> tuple[Ticket, Mandate]:
         """Find or create an ``authorize``-linked Ticket for ``thread_key`` and issue a Mandate."""
         self._require_writable()
+        norm_keys = _normalize_unique_correlation_keys(correlation_keys)
         authorize_pairs = self.get_tickets_for_thread(
             thread_key, mode="authorize", include_closed=False
         )
         if authorize_pairs:
             ticket = authorize_pairs[0][0]
+            if norm_keys:
+                self.add_correlation_keys(ticket.ticket_id, norm_keys, created_by=granted_by)
         else:
-            title = (default_title or f"Thread {thread_key}").strip()
-            ticket = self.create_ticket(
-                title=title,
-                status="open",
-                metadata={"origin_thread_key": thread_key},
+            correlated_tickets = (
+                self.find_tickets_by_correlation_keys(
+                    norm_keys,
+                    include_closed=False,
+                    exclude_untrusted=True,
+                )
+                if allow_correlated_authorize and norm_keys
+                else []
             )
-            self.link_thread(
-                ticket.ticket_id,
-                thread_key,
-                mode="authorize",
-                linked_by=granted_by,
-            )
+            if correlated_tickets:
+                ticket = correlated_tickets[0]
+                self.link_thread(
+                    ticket.ticket_id,
+                    thread_key,
+                    mode="authorize",
+                    linked_by=granted_by,
+                )
+            else:
+                title = (default_title or f"Thread {thread_key}").strip()
+                ticket = self.create_ticket(
+                    title=title,
+                    status="open",
+                    metadata={"origin_thread_key": thread_key},
+                )
+                self.link_thread(
+                    ticket.ticket_id,
+                    thread_key,
+                    mode="authorize",
+                    linked_by=granted_by,
+                )
+                if norm_keys:
+                    self.add_correlation_keys(ticket.ticket_id, norm_keys, created_by=granted_by)
         mandate = self.issue_mandate(
             ticket_id=ticket.ticket_id,
             granted_by=granted_by,
