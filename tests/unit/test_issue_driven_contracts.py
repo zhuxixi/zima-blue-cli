@@ -354,3 +354,55 @@ class TestPortability:
         with pytest.raises(AssertionError):
             for literal in BANNED_LITERALS:
                 assert literal not in mutated, f"{literal!r} found in mutated text"
+
+
+def assert_cr_fix_loop_decoupled_from_tiers(flow: str, monitor: str) -> None:
+    """Pure contract check: PR CR auto-fix to LGTM is default and tier-decoupled (#356)."""
+    for fragment in (
+        "PR 开启后默认自动修复到 LGTM（与授权档位解耦）",
+        "PR 开启后的 CR 自动修复到 LGTM 与授权档位解耦（默认行为）",
+        "不受 `authorization.md` 缺失或 `stepwise` 档阻断",
+        "禁碰 `main`、禁 `force push`",
+    ):
+        if fragment not in flow:
+            raise AssertionError(f"missing CR auto-fix decoupling fragment in flow: {fragment}")
+
+    for fragment in (
+        "### 默认自动修复到 LGTM（与授权档位解耦）",
+        "不再每轮暂停请示 commit / push / 重打标签",
+    ):
+        if fragment not in monitor:
+            raise AssertionError(f"missing CR auto-fix decoupling fragment in monitor: {fragment}")
+
+
+class TestCrAutoFixToLgtmDefault:
+    @pytest.fixture(scope="class")
+    def texts(self) -> dict[str, str]:
+        return load_skill_texts()
+
+    def test_cr_fix_loop_decoupled_from_tiers(self, texts: dict[str, str]) -> None:
+        assert_cr_fix_loop_decoupled_from_tiers(
+            texts["github-issue-driven/SKILL.md"], texts["zima-pr-monitor/SKILL.md"]
+        )
+
+    def test_mutation_dropping_flow_decoupling_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        mutated = texts["github-issue-driven/SKILL.md"].replace(
+            "不受 `authorization.md` 缺失或 `stepwise` 档阻断",
+            "按 `stepwise` 档每轮暂停",
+        )
+        assert mutated != texts["github-issue-driven/SKILL.md"]
+        with pytest.raises(AssertionError):
+            assert_cr_fix_loop_decoupled_from_tiers(mutated, texts["zima-pr-monitor/SKILL.md"])
+
+    def test_mutation_dropping_monitor_loop_clause_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        mutated = texts["zima-pr-monitor/SKILL.md"].replace(
+            "不再每轮暂停请示 commit / push / 重打标签",
+            "每轮暂停请示",
+        )
+        assert mutated != texts["zima-pr-monitor/SKILL.md"]
+        with pytest.raises(AssertionError):
+            assert_cr_fix_loop_decoupled_from_tiers(texts["github-issue-driven/SKILL.md"], mutated)

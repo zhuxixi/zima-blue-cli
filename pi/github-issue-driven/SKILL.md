@@ -57,7 +57,7 @@ description: Use when starting work on a GitHub issue — scanning or claiming a
 7. **实现** → **REQUIRED SUB-SKILL: Use subagent-driven-development**（worktree 内，**禁碰 main**）。**🚪 Gate：Step 6 的 plan 文档必须存在才能开始实现——spec 不算 plan。** 派 implementer/reviewer 时**显式传 `cwd: <worktree 绝对路径>`**（subagent 工具原生参数，机制强制），并在 task 里保留 `Work from: <worktree 绝对路径>` 作双保险——别让 subagent 回主仓库作业。
    - **硬约束**：spec 里定义的可测性拆分设计（独立方法/函数、纯函数优先、副作用隔离、测试边界）是实现阶段的硬约束；plan 的每个 task 必须保留这些测试边界，实现不得把已拆分的纯函数/副作用隔离逻辑重新耦合回去。
 8. **本地快速 CR** → `requesting-code-review`（superpowers）或 pi 原生 `workflow` 工具的 `code-review` 模式（agent 按问题复杂度自选深度；**必做**，深度自定）
-9. **PR + Zima 单 Bot CR + 前台阻塞等待** → **REQUIRED SUB-SKILL: Use zima-pr-monitor**（**🚪 push/开 PR 前按授权档位判定（见「授权与档位」节；未授权 = 暂停等许可，用户 AGENTS.md 硬规则不变）**；开 PR、打 `zima:needs-review`、**同 turn 立即前台阻塞等待 CR job 完成（禁止结束 turn，helper 见 zima-pr-monitor）**、解析 review meta（`cc-cr-meta` / `pi-cr-meta` 前缀区分；`kimi-cr-meta` 忽略）、worktree 修、重打标签、收敛判定、合并）。**修复纪律（#326）**：进入修复循环默认**只修 `effective blocking=true` 的 open finding，不顺手批量修改 `advisory`**，避免 diff 膨胀触发多轮打地鼠（详见 `zima-pr-monitor`）。**zima 缺席降级**：个人 fork / 无 bot 仓库（无 zima CR 环境）时，降级为人工 CR 或 pi 原生 `workflow` 工具 `code-review` 模式，并在 issue 评论说明降级原因。
+9. **PR + Zima 单 Bot CR + 前台阻塞等待** → **REQUIRED SUB-SKILL: Use zima-pr-monitor**（**🚪 首次 push/开 PR 前按授权档位判定（见「授权与档位」节；未授权 = 暂停等许可，用户 AGENTS.md 硬规则不变）**；开 PR、打 `zima:needs-review`、**同 turn 立即前台阻塞等待 CR job 完成（禁止结束 turn，helper 见 zima-pr-monitor）**、解析 review meta（`cc-cr-meta` / `pi-cr-meta` 前缀区分；`kimi-cr-meta` 忽略）、worktree 修、重打标签、收敛判定、合并）。**PR 开启后默认自动修复到 LGTM（与授权档位解耦）**：一旦 PR 已创建并进入 CR 阶段，无论是否存在 `authorization.md` 或当前档位为 `stepwise` / `design-only` / `auto`，遇到 `effective blocking=true` 的 open finding 或 CI 失败均默认在隔离 worktree 分支自动循环执行「修复并验证 → 精准 `add`/`commit` → 非强推 `push` → 重打 `zima:needs-review` → 前台等待下轮」直到 LGTM（CR 收敛 + CI 全绿），不再每轮暂停请示 commit/push；仍严禁触碰 `main`、严禁 `force push`，若遇推翻 Spec / 争议 `wontfix` / 需强推或 stuck 守卫 / 用户喊停则立即熔断暂停。**修复纪律（#326）**：进入修复循环默认**只修 `effective blocking=true` 的 open finding，不顺手批量修改 `advisory`**，避免 diff 膨胀触发多轮打地鼠（详见 `zima-pr-monitor`）。**zima 缺席降级**：个人 fork / 无 bot 仓库（无 zima CR 环境）时，降级为人工 CR 或 pi 原生 `workflow` 工具 `code-review` 模式，并在 issue 评论说明降级原因。
 
    **验收逐项对账**：本地 CR 和合并前检查必须按 spec 验收矩阵逐项核对。自动化项记录实际执行的命令及结果；用户实测项按清单实际执行并记录观察结果。单测或其他自动化命令通过，不能替代尚未执行的用户实测；用户实测暂时无法执行时标记为 `pending`，不能宣称全部验收完成。自动化验证失败必须修复或明确记录阻塞原因，用户实测失败或 `pending` 状态必须在最终报告中如实呈现。
 
@@ -72,12 +72,13 @@ description: Use when starting work on a GitHub issue — scanning or claiming a
 
 | 档位 | 标识 | step 4 设计 gate | step 9 push/开 PR gate | 覆盖动作 | 上限 |
 |---|---|---|---|---|---|
-| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 无（每次都要许可） | 与现状一致（含合并步骤不变） |
-| 设计后停一次 | `design-only` | ⏸ 停 | 自动 | push、开 PR、打 `zima:needs-review`、修复重推 | 到「可合并判定」（合并前停） |
+| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 无（设计与首次开 PR 需许可；PR 开启后的 CR 修复到 LGTM 默认自动） | 与现状一致（含合并步骤不变） |
+| 设计后停一次 | `design-only` | ⏸ 停 | 自动 | 首次 push、开 PR、首轮打 `zima:needs-review` | 到「可合并判定」（合并前停） |
 | 全自动 | `auto` | 不停 | 自动 | 同上 | 到「可合并判定」（合并前停） |
 
 - `stepwise` 是默认值，也是**任何异常情况的兜底值**：授权文件缺失、档位值非法、文件不可读 → 一律按 `stepwise`（fail-closed）。
 - 两档自动档的差别只在步 4 是否暂停；步 9 之后的行为完全一致。
+- **PR 开启后的 CR 自动修复到 LGTM 与授权档位解耦（默认行为）**：上述三档仅控制步 4 设计 gate 与步 9 **首次** push/开 PR gate；PR 一旦创建并进入 CR 阶段，当前 PR 隔离 worktree 分支上的阻塞项修复、精准 `add`/`commit`、非强推 `push` 与重打 `zima:needs-review` 直到 LGTM 属于默认已启用闭环，不受 `authorization.md` 缺失或 `stepwise` 档阻断（仍禁碰 `main`、禁 `force push`，且命中推翻 Spec / 争议 `wontfix` / stuck / 用户喊停时立即熔断暂停）。
 
 ### 授权记录
 
