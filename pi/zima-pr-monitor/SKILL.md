@@ -97,8 +97,13 @@ gh pr view <N> --json state,labels,statusCheckRollup,reviews
 决策树（**用 state 判终态，不用 label**）：
 
 - `MERGED/CLOSED` → 结束。
-- 有 effective blocking 的 open finding → 读 finding → **worktree** 修 → push → `gh pr edit <N> --add-label zima:needs-review`（重打触发下轮）；仅 advisory open findings 不进入 fix 循环。
+- 有 effective blocking 的 open finding 或 CI 失败 → **默认自动循环修到 LGTM（与授权档位解耦）**：读 finding / CI 日志 → 在隔离 **worktree** 修复并验证 → 按文件精准 `git add` / `commit` / 非强推 `push` 到当前 PR 分支 → `gh pr edit <N> --add-label zima:needs-review`（重打触发下轮）→ 继续等待下轮；仅 advisory open findings 不进入 fix 循环。
 - 仍 needs-review / CI pending → 等。
+
+### 默认自动修复到 LGTM（与授权档位解耦）
+
+- **默认闭环范围**：只要 PR 已创建并进入本监控流程，**无论是否存在 `authorization.md` 或当前授权档位为 `stepwise` / `design-only` / `auto`**，上述「修复阻塞项与 CI 失败 → `commit` → 非强推 `push` 到当前 PR 分支 → 重打 `zima:needs-review` → 等下轮」循环均默认自动执行直至 **LGTM**（所有活跃流 `blocking_new_count == 0` 且无 carried actionable open blocking finding，同时 `gh pr checks` 全绿），**不再每轮暂停请示 commit / push / 重打标签**。
+- **不变红线与提前熔断**：仅限当前 PR 隔离 worktree 分支，严禁触碰 `main`、严禁 `force push`。命中以下任一条件时立即暂停并向用户汇报：① 修复需推翻已批准 Spec 设计决策或超出 issue 范围；② 对 `blocking` finding 需回复存在设计争议的 `wontfix` 或同一阻塞项连续多轮无法收敛；③ 需 `force push` / rebase、外部 CI 环境故障或触发下方 stuck 守卫；④ 用户明确喊停。
 
 ### 修复纪律（防打地鼠循环，#326）
 
@@ -136,7 +141,7 @@ Effective blocking fallback 必须统一：finding 的 `blocking` 是 JSON boole
 
 ## 合并
 
-CR bot 0 actionable open blocking findings + `blocking_new_count == 0` + CI 全绿 + **多流收敛确认与 in-flight 检查通过**（见上节）→ `gh pr merge <N> --squash --delete-branch`。in-flight 检查按模式分叉：本地模式看 `zima pjob ps`；`--pr` 模式只能看触发时钟（≥15min 无新 review 视为静止）。**档位限定**：授权档位为 `auto` / `design-only` 时，合并前需用户明确许可（两档授权的上限是「可合并判定」）；`stepwise` 档行为不变——收敛 + CI 全绿即合并。Advisory / non-blocking findings 可保持 `status: open`，不影响该判定。
+CR bot 0 actionable open blocking findings + `blocking_new_count == 0` + CI 全绿 + **多流收敛确认与 in-flight 检查通过**（见上节）→ 达成「可合并判定（LGTM）」，获用户明确许可后执行 `gh pr merge <N> --squash --delete-branch`。in-flight 检查按模式分叉：本地模式看 `zima pjob ps`；`--pr` 模式只能看触发时钟（≥15min 无新 review 视为静止）。**合并前永远需要用户明确许可**：无论当前授权档位为 `stepwise`、`design-only` 还是 `auto`（或无 `authorization.md`），自动闭环的上限均为「可合并判定（LGTM）」，执行 `gh pr merge` 前均必须暂停并获得用户明确许可。Advisory / non-blocking findings 可保持 `status: open`，不影响该判定。
 
 ## CR 验证纪律
 

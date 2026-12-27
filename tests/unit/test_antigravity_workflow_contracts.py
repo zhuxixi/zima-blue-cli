@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 AGY_FLOW = _REPO_ROOT / "antigravity" / "skills" / "github-issue-driven" / "SKILL.md"
 AGY_SPEC_TPL = (
@@ -142,3 +144,49 @@ def test_antigravity_flow_step6_matches_confidence_driven_finalize():
         "`ask_question`",
     ):
         assert token in step6, f"missing step-6 sync token: {token}"
+
+
+def assert_antigravity_auto_fix_to_lgtm_contract(agy_flow: str, monitor: str) -> None:
+    """Pure contract check: PR CR auto-fix to LGTM is default and tier-decoupled (#356)."""
+    for token in (
+        "默认自动修复到 LGTM",
+        "与授权档位解耦",
+        "无论是否存在 `authorization.md` 或授权档位为 `stepwise` / `design-only` / `auto`",
+        "不再每轮暂停请示 commit / push / 重打标签",
+        "严禁触碰 `main` 分支、严禁 `force push`",
+        "提前熔断条件",
+        "与 PR CR 自动修复到 LGTM 解耦",
+    ):
+        if token not in agy_flow:
+            raise AssertionError(f"missing auto-fix-to-LGTM token in Antigravity flow: {token}")
+
+    for token in (
+        "### 默认自动修复到 LGTM（与授权档位解耦）",
+        "不再每轮暂停请示 commit / push / 重打标签",
+        "严禁触碰 `main`、严禁 `force push`",
+        "提前熔断",
+    ):
+        if token not in monitor:
+            raise AssertionError(f"missing auto-fix-to-LGTM token in zima-pr-monitor: {token}")
+
+
+def test_antigravity_auto_fix_to_lgtm_default_contract():
+    assert_antigravity_auto_fix_to_lgtm_contract(_read(AGY_FLOW), _read(MONITOR_SKILL))
+
+
+def test_mutation_dropping_lgtm_decoupling_breaks_antigravity_contract():
+    agy_flow = _read(AGY_FLOW).replace("与 PR CR 自动修复到 LGTM 解耦", "仅自动档允许修复")
+    with pytest.raises(AssertionError):
+        assert_antigravity_auto_fix_to_lgtm_contract(agy_flow, _read(MONITOR_SKILL))
+
+
+def test_mutation_dropping_circuit_breaker_breaks_antigravity_contract():
+    agy_flow = _read(AGY_FLOW).replace("提前熔断条件", "其他说明")
+    with pytest.raises(AssertionError):
+        assert_antigravity_auto_fix_to_lgtm_contract(agy_flow, _read(MONITOR_SKILL))
+
+
+def test_mutation_dropping_monitor_default_loop_breaks_antigravity_contract():
+    monitor = _read(MONITOR_SKILL).replace("### 默认自动修复到 LGTM（与授权档位解耦）", "")
+    with pytest.raises(AssertionError):
+        assert_antigravity_auto_fix_to_lgtm_contract(_read(AGY_FLOW), monitor)

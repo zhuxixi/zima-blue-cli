@@ -304,13 +304,16 @@ class TestStepWiring:
             assert_step4_pause_substring_preserved(reordered)
 
 
-def assert_merge_scoped_to_auto_tiers(flow: str, monitor: str) -> None:
-    """The merge pause is scoped to auto tiers; stepwise keeps today's behaviour."""
-    assert "`auto` / `design-only`" in monitor, "merge pause is not tier-scoped"
+def assert_merge_requires_explicit_approval_for_all_tiers(flow: str, monitor: str) -> None:
+    """Merge always requires explicit user approval across all tiers (#356)."""
+    assert "合并前永远需要用户明确许可" in monitor, "universal merge approval clause missing"
+    assert (
+        "`stepwise`、`design-only` 还是 `auto`" in monitor
+    ), "all-tier merge approval scope missing"
     assert "gh pr merge" in monitor, "merge command documentation missing"
     assert (
-        "`stepwise` 档行为不变——收敛 + CI 全绿即合并" in monitor
-    ), "stepwise carve-out wording missing from monitor skill"
+        "`stepwise` 档行为不变——收敛 + CI 全绿即合并" not in monitor
+    ), "legacy stepwise auto-merge carve-out must be removed"
     assert "Merge: requires-explicit-user-approval" in flow
 
 
@@ -319,8 +322,8 @@ class TestMergeGate:
     def texts(self) -> dict[str, str]:
         return load_skill_texts()
 
-    def test_merge_pause_scoped_to_auto_tiers(self, texts: dict[str, str]) -> None:
-        assert_merge_scoped_to_auto_tiers(
+    def test_merge_requires_explicit_approval_for_all_tiers(self, texts: dict[str, str]) -> None:
+        assert_merge_requires_explicit_approval_for_all_tiers(
             texts["github-issue-driven/SKILL.md"], texts["zima-pr-monitor/SKILL.md"]
         )
 
@@ -328,11 +331,25 @@ class TestMergeGate:
         monitor = texts["zima-pr-monitor/SKILL.md"]
         assert "`gh pr merge <N> --squash --delete-branch`" in monitor
 
-    def test_mutation_inverting_scope_breaks_assertion(self, texts: dict[str, str]) -> None:
+    def test_mutation_reintroducing_stepwise_auto_merge_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
         flow = texts["github-issue-driven/SKILL.md"]
-        monitor = texts["zima-pr-monitor/SKILL.md"].replace("`auto` / `design-only`", "`stepwise`")
+        monitor = (
+            texts["zima-pr-monitor/SKILL.md"] + "\n`stepwise` 档行为不变——收敛 + CI 全绿即合并\n"
+        )
         with pytest.raises(AssertionError):
-            assert_merge_scoped_to_auto_tiers(flow, monitor)
+            assert_merge_requires_explicit_approval_for_all_tiers(flow, monitor)
+
+    def test_mutation_dropping_universal_merge_approval_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        flow = texts["github-issue-driven/SKILL.md"]
+        monitor = texts["zima-pr-monitor/SKILL.md"].replace(
+            "合并前永远需要用户明确许可", "收敛即自动合并"
+        )
+        with pytest.raises(AssertionError):
+            assert_merge_requires_explicit_approval_for_all_tiers(flow, monitor)
 
 
 class TestPortability:
@@ -354,3 +371,55 @@ class TestPortability:
         with pytest.raises(AssertionError):
             for literal in BANNED_LITERALS:
                 assert literal not in mutated, f"{literal!r} found in mutated text"
+
+
+def assert_cr_fix_loop_decoupled_from_tiers(flow: str, monitor: str) -> None:
+    """Pure contract check: PR CR auto-fix to LGTM is default and tier-decoupled (#356)."""
+    for fragment in (
+        "PR 开启后默认自动修复到 LGTM（与授权档位解耦）",
+        "PR 开启后的 CR 自动修复到 LGTM 与授权档位解耦（默认行为）",
+        "不受 `authorization.md` 缺失或 `stepwise` 档阻断",
+        "禁碰 `main`、禁 `force push`",
+    ):
+        if fragment not in flow:
+            raise AssertionError(f"missing CR auto-fix decoupling fragment in flow: {fragment}")
+
+    for fragment in (
+        "### 默认自动修复到 LGTM（与授权档位解耦）",
+        "不再每轮暂停请示 commit / push / 重打标签",
+    ):
+        if fragment not in monitor:
+            raise AssertionError(f"missing CR auto-fix decoupling fragment in monitor: {fragment}")
+
+
+class TestCrAutoFixToLgtmDefault:
+    @pytest.fixture(scope="class")
+    def texts(self) -> dict[str, str]:
+        return load_skill_texts()
+
+    def test_cr_fix_loop_decoupled_from_tiers(self, texts: dict[str, str]) -> None:
+        assert_cr_fix_loop_decoupled_from_tiers(
+            texts["github-issue-driven/SKILL.md"], texts["zima-pr-monitor/SKILL.md"]
+        )
+
+    def test_mutation_dropping_flow_decoupling_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        mutated = texts["github-issue-driven/SKILL.md"].replace(
+            "不受 `authorization.md` 缺失或 `stepwise` 档阻断",
+            "按 `stepwise` 档每轮暂停",
+        )
+        assert mutated != texts["github-issue-driven/SKILL.md"]
+        with pytest.raises(AssertionError):
+            assert_cr_fix_loop_decoupled_from_tiers(mutated, texts["zima-pr-monitor/SKILL.md"])
+
+    def test_mutation_dropping_monitor_loop_clause_breaks_assertion(
+        self, texts: dict[str, str]
+    ) -> None:
+        mutated = texts["zima-pr-monitor/SKILL.md"].replace(
+            "不再每轮暂停请示 commit / push / 重打标签",
+            "每轮暂停请示",
+        )
+        assert mutated != texts["zima-pr-monitor/SKILL.md"]
+        with pytest.raises(AssertionError):
+            assert_cr_fix_loop_decoupled_from_tiers(texts["github-issue-driven/SKILL.md"], mutated)

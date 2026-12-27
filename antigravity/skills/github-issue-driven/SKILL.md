@@ -65,9 +65,11 @@ description: Use in Antigravity when starting work on a GitHub issue — scannin
 3. **Push 与开 PR（按授权档位判定）**：
    - `stepwise` 档：暂停汇报改动摘要与测试结果，等用户明确许可后再 push 与 `gh pr create`；
    - `design-only` / `auto` 档：直接 push 并开 PR，汇报首行标注 `[auth] gate=<档位> · 依据 <授权文件绝对路径>`。
-4. **PR 审查与等待**：
-   - 若目标仓库启用了 Zima CR webhook：打标签 `gh pr edit <N> --add-label zima:needs-review`，调用 `zima-pr-monitor`（在 Antigravity 下用后台 `run_command` + `NotificationTimeoutSeconds` 等待系统异步唤醒，收敛后进入合并前确认）；进入修复循环时遵守**只修 `effective blocking=true`、默认不顺手批量修改 `advisory`** 的纪律（防打地鼠循环，#326）；
-   - 若仓库未挂 Zima bot：等待 CI 全绿（`gh pr checks`）与人工审阅。
+4. **PR 审查、自动修复到 LGTM 与等待（默认行为，与授权档位解耦）**：
+   - **默认自动修复到 LGTM**：PR 一旦创建并进入 CR / CI 阶段，**无论是否存在 `authorization.md` 或授权档位为 `stepwise` / `design-only` / `auto`**，遇到 `effective blocking=true` 的 open finding 或 CI 失败时，均默认自动循环执行「在 `$WT` 修复并验证 → 按文件精准 `git -C "$WT" add` / `commit` / 非强推 `push` 到当前 PR 分支 → 重打 `zima:needs-review` → 等待下轮审查」，直至达成 **LGTM**（所有活跃 CR 流 `blocking_new_count == 0` 且无 carried actionable open blocking finding，同时 `gh pr checks` 全绿），**不再每轮暂停请示 commit / push / 重打标签**。
+   - **PR 分支默认闭环适用声明**：PR 处于 CR 修复阶段时，在当前 PR 隔离 worktree 分支上执行的修复提交、非强推推送与重打 `zima:needs-review` 标签属于该阶段默认已启用的自动闭环范围；仍严禁触碰 `main` 分支、严禁 `force push`，且最终 `gh pr merge` 合并前永远停下等待用户明确许可。
+   - **执行循环与修复纪律**：若目标仓库启用了 Zima CR webhook，打标签 `gh pr edit <N> --add-label zima:needs-review`，调用 `zima-pr-monitor`（在 Antigravity 下用后台 `run_command` + `NotificationTimeoutSeconds` 等待系统异步唤醒，收敛且 CI 全绿后进入合并前确认）；进入修复循环时遵守**只修 `effective blocking=true`、默认不顺手批量修改 `advisory`** 的纪律（防打地鼠循环，#326）；若仓库未挂 Zima bot，则等待 CI 全绿（`gh pr checks`）与人工审阅，CI 失败同样默认自动修至绿灯。
+   - **提前熔断条件（命中任一条立即暂停并向用户汇报）**：① 修复需推翻已批准 Spec 设计决策或超出当前 issue 范围；② 对 `blocking` finding 需回复存在设计争议的 `wontfix` 或连续多轮同一阻塞项无法收敛；③ 无法通过非强推更新 PR 分支（需 `force push` / rebase）、外部 CI 环境故障或触发 `zima-pr-monitor` 的 stuck 守卫（连续 3 轮 / 45–60min 无进展）；④ 用户明确喊停（如「停下等我」「每轮修复先问我」）。
 5. **合并与清理（合并前永远需要用户明确许可）**：
    - 任何授权档位的上限均为「可合并判定」，执行 `gh pr merge <N> --squash --delete-branch` 前必须获得用户明确同意；
    - 合并完成后执行 post-merge 清理：
@@ -89,16 +91,17 @@ description: Use in Antigravity when starting work on a GitHub issue — scannin
 
 ---
 
-## 授权与档位（步 3 / 步 5 的许可闸门）
+## 授权与档位（步 3 / 步 5.3 的许可闸门）
 
 与 Pi / Claude Code 共用同一份授权落盘契约，可跨会话与跨宿主查证：
 
-| 档位 | 标识 | 步 3 设计 gate | 步 5 push/开 PR gate | 上限 |
+| 档位 | 标识 | 步 3 设计 gate | 步 5.3 首次 push/开 PR gate | 上限 |
 | :--- | :--- | :--- | :--- | :--- |
-| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 每次动作均需许可 |
+| 逐步确认（默认） | `stepwise` | ⏸ 停 | 🚪 停 | 设计与首次开 PR 需许可（PR 开启后 CR 修复到 LGTM 默认自动） |
 | 设计后停一次 | `design-only` | ⏸ 停 | 自动 | 到「可合并判定」（合并前仍停） |
 | 全自动 | `auto` | 不停 | 自动 | 到「可合并判定」（合并前仍停） |
 
+- **与 PR CR 自动修复到 LGTM 解耦**：上述三档仅控制「步 3 设计 gate」与「步 5.3 首次 push/开 PR gate」；PR 开启进入步 5.4 CR 阶段后的阻塞项自动修复、提交、非强推推送与重打 `zima:needs-review` 直到 LGTM 为默认行为，不依赖 `authorization.md`，不受 `stepwise` 档阻断；最终合并（`gh pr merge`）仍永远需要用户明确许可。
 - **落盘路径**：`~/.github-issue-driven/<owner>/<repo>/issue-<N>/authorization.md`（若设了 `GITHUB_ISSUE_DRIVEN_HOME` 则用其替代 `~/.github-issue-driven`）。
 - **固定键名**：`Gate:` / `Granted-by-user-quote:` / `Granted-at:` / `Session: antigravity/<conversation-id>` / `Scope:` / `Merge: requires-explicit-user-approval`。
 - **安全兜底（fail-closed）**：文件不存在、不可读、档位非法或 issue 号不匹配时，一律按 `stepwise` 处理。
