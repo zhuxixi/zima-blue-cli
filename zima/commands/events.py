@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import Optional
+import sys
+from pathlib import Path
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -15,6 +17,11 @@ from zima.events.ledger import (
     EventLedger,
     get_events_db_path,
 )
+from zima.events.semantic import (
+    SEMANTIC_SCHEMA_VERSION,
+    format_schema_json,
+    validate_semantic_envelope,
+)
 from zima.projection.projector import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_EVENTS,
@@ -22,6 +29,7 @@ from zima.projection.projector import (
     MAX_MAX_BYTES,
     MIN_MAX_BYTES,
     ThreadProjector,
+    redact_string,
 )
 
 app = typer.Typer(
@@ -29,6 +37,13 @@ app = typer.Typer(
     help="Inspect normalized inbound events stored in the local event ledger",
 )
 console = Console(legacy_windows=False)
+err_console = Console(stderr=True, legacy_windows=False)
+_MAX_CONTRACT_INPUT_BYTES: int = 10_485_760  # 10 MiB
+
+
+def _print_plain(msg: str, *, err: bool = False) -> None:
+    target = err_console if err else console
+    target.print(msg, markup=False, highlight=False, soft_wrap=True)
 
 
 @app.command("list")
@@ -193,3 +208,197 @@ def thread_cmd(
         typer.echo(projection.json_text, nl=False)
     else:
         typer.echo(projection.markdown, nl=False)
+
+
+def _parse_contract_samples(raw_text: str) -> tuple[list[tuple[int, Any]], list[str]]:
+    """Parse JSON object, JSON array, or JSONL (including CLI Pull frames) into indexed samples."""
+    stripped = raw_text.strip()
+    if not stripped:
+        return [], ["Input is empty; expected a JSON object, JSON array, or JSONL event stream"]
+
+    # Try full-document JSON first (object or array).
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if parsed is not None:
+        if isinstance(parsed, dict):
+            if parsed.get("type") == "event" and isinstance(parsed.get("event"), dict):
+                return [(1, parsed["event"])], []
+            if parsed.get("type") == "cursor":
+                return [], ["Input contains only a CLI cursor frame and no event objects"]
+            return [(1, parsed)], []
+        if isinstance(parsed, list):
+            if not parsed:
+                return [], ["JSON array is empty; expected at least one event object"]
+            samples: list[tuple[int, Any]] = []
+            for idx, item in enumerate(parsed, start=1):
+                if isinstance(item, dict) and item.get("type") == "cursor":
+                    continue
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "event"
+                    and isinstance(item.get("event"), dict)
+                ):
+                    samples.append((idx, item["event"]))
+                else:
+                    samples.append((idx, item))
+            if not samples:
+                return [], ["Input contains no event objects"]
+            return samples, []
+        return [], [f"Expected a JSON object, array, or JSONL (got {type(parsed).__name__})"]
+
+    # Fall back to JSONL line-by-line parsing (supports #350 CLI/stdio JSONL streams directly).
+    samples = []
+    parse_errors: list[str] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            parse_errors.append(f"Line {line_no}: invalid JSON: {exc}")
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "cursor":
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("type") == "event"
+            and isinstance(obj.get("event"), dict)
+        ):
+            samples.append((line_no, obj["event"]))
+        else:
+            samples.append((line_no, obj))
+    if not samples and not parse_errors:
+        parse_errors.append("Input contains no event objects")
+    return samples, parse_errors
+
+
+@app.command("validate-contract")
+def validate_contract_cmd(
+    input_path: Optional[str] = typer.Argument(
+        None,
+        help="Path to JSON/JSONL event sample file, or '-' for stdin (omit with --schema)",
+    ),
+    schema: bool = typer.Option(
+        False,
+        "--schema",
+        help="Print the authoritative zima.semantic/v1 JSON Schema (Draft 2020-12) and exit",
+    ),
+    project: bool = typer.Option(
+        False,
+        "--project",
+        help="Render an offline redacted Markdown projection preview for validated events",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print validation report as JSON"),
+) -> None:
+    """Offline validator for plugin EventEnvelope & zima.semantic/v1 projection contract."""
+    if schema:
+        typer.echo(format_schema_json(), nl=False)
+        return
+
+    if not input_path:
+        _print_plain(
+            "Error: provide an input file path (or '-' for stdin), or pass --schema.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    try:
+        if input_path == "-":
+            raw_bytes = sys.stdin.buffer.read(_MAX_CONTRACT_INPUT_BYTES + 1)
+        else:
+            path = Path(input_path).expanduser()
+            if not path.is_file():
+                _print_plain(f"Error: file not found: {path}", err=True)
+                raise typer.Exit(1)
+            if path.stat().st_size > _MAX_CONTRACT_INPUT_BYTES:
+                _print_plain(
+                    f"Error: input exceeds maximum size ({_MAX_CONTRACT_INPUT_BYTES} bytes)",
+                    err=True,
+                )
+                raise typer.Exit(1)
+            raw_bytes = path.read_bytes()
+    except OSError as exc:
+        _print_plain(f"Error reading input: {redact_string(str(exc))}", err=True)
+        raise typer.Exit(1) from exc
+
+    if len(raw_bytes) > _MAX_CONTRACT_INPUT_BYTES:
+        _print_plain(
+            f"Error: input exceeds maximum size ({_MAX_CONTRACT_INPUT_BYTES} bytes)",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _print_plain(f"Error: input is not valid UTF-8: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    samples, parse_errors = _parse_contract_samples(raw_text)
+    reports = []
+    valid_envelopes = []
+    all_ok = len(parse_errors) == 0
+
+    for item_idx, sample in samples:
+        rep = validate_semantic_envelope(sample)
+        reports.append((item_idx, rep))
+        if rep.valid and rep.envelope is not None:
+            valid_envelopes.append(rep.envelope)
+        else:
+            all_ok = False
+
+    projections_md: dict[str, str] = {}
+    if project and valid_envelopes:
+        projector = ThreadProjector()
+        by_thread: dict[str, list[Any]] = {}
+        for env in valid_envelopes:
+            by_thread.setdefault(env.thread_key, []).append(env)
+        for tkey, envs in by_thread.items():
+            projections_md[tkey] = projector.project_events(tkey, envs).markdown
+
+    if as_json:
+        payload: dict[str, Any] = {
+            "valid": all_ok,
+            "schema_version": SEMANTIC_SCHEMA_VERSION,
+            "checked": len(reports),
+            "parse_errors": parse_errors,
+            "results": [{"index": idx, **rep.to_dict()} for idx, rep in reports],
+        }
+        if project:
+            payload["projections"] = projections_md
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        if not all_ok:
+            raise typer.Exit(1)
+        return
+
+    for p_err in parse_errors:
+        _print_plain(f"INVALID: {redact_string(p_err)}", err=True)
+
+    for idx, rep in reports:
+        if rep.valid:
+            sem_tag = "semantic=yes" if rep.has_semantic_fields else "semantic=legacy-fallback"
+            _print_plain(
+                f"VALID [#{idx}] source={rep.envelope.source if rep.envelope else '?'} "
+                f"thread={rep.envelope.thread_key if rep.envelope else '?'} ({sem_tag})"
+            )
+            for warn in rep.warnings:
+                _print_plain(f"  WARN: {redact_string(warn)}")
+        else:
+            _print_plain(f"INVALID [#{idx}]:", err=True)
+            for err_msg in rep.errors:
+                _print_plain(f"  - {redact_string(err_msg)}", err=True)
+
+    if project and projections_md:
+        for tkey, md in projections_md.items():
+            _print_plain(f"\n--- Offline Projection Preview ({tkey}) ---")
+            typer.echo(md, nl=False)
+
+    if not all_ok:
+        raise typer.Exit(1)
+    _print_plain(
+        f"Contract validation passed: {len(reports)} event(s) valid ({SEMANTIC_SCHEMA_VERSION})."
+    )

@@ -458,6 +458,23 @@ zima events thread [OPTIONS] THREAD_KEY
 | `limit` | `--limit, -n` | INTEGER | no | `50` | — | no | no |
 | `max_bytes` | `--max-bytes` | INTEGER | no | `32768` | — | no | no |
 
+## `zima events validate-contract`
+
+Offline validator and JSON Schema exporter for the zima.semantic/v1 event contract
+
+**Usage**:
+
+```text
+zima events validate-contract [OPTIONS] [INPUT_PATH]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `input_path` | `INPUT_PATH` | TEXT | no | — | — | no | no |
+| `schema` | `--schema` | BOOL | no | `false` | — | no | yes |
+| `project` | `--project` | BOOL | no | `false` | — | no | yes |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `zima pjob`
 
 PJob management - execute Agent tasks

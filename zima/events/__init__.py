@@ -21,8 +21,22 @@ from zima.events.ledger import (
     RecordResult,
     get_events_db_path,
 )
+from zima.events.semantic import (
+    SEMANTIC_FIELD_NAMES,
+    SEMANTIC_SCHEMA_VERSION,
+    AttachmentMeta,
+    SemanticFields,
+    SemanticValidationReport,
+    extract_semantic_fields,
+    format_schema_json,
+    get_semantic_json_schema,
+    is_safe_http_url,
+    normalize_correlation_key,
+    validate_semantic_envelope,
+)
 
 __all__ = [
+    "AttachmentMeta",
     "DEFAULT_LIST_LIMIT",
     "EventEnvelope",
     "EventLedger",
@@ -36,8 +50,18 @@ __all__ = [
     "MAX_SOURCE_LEN",
     "MAX_THREAD_KEY_LEN",
     "RecordResult",
+    "SEMANTIC_FIELD_NAMES",
+    "SEMANTIC_SCHEMA_VERSION",
+    "SemanticFields",
+    "SemanticValidationReport",
+    "extract_semantic_fields",
+    "format_schema_json",
     "generate_event_id",
     "get_events_db_path",
+    "get_semantic_json_schema",
+    "is_safe_http_url",
+    "normalize_correlation_key",
     "normalize_utc_timestamp",
     "now_utc_iso",
+    "validate_semantic_envelope",
 ]

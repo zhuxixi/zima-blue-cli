@@ -92,3 +92,46 @@ class TestRouteConfigModel:
         loaded = RouteConfig.from_dict(manager.load_config("route", "my-route"))
         assert loaded.metadata.code == "my-route"
         assert loaded.auth.allow_any_actor is False  # fail-closed default
+        assert loaded.auth.auto_correlate_mode == "observe"  # fail-closed default (#351)
+
+    def test_auto_correlate_mode_fail_closed_validation(self):
+        # Missing source, empty actors, allowAnyActor=True, mode='observe' must all fail
+        bad1 = RouteConfig.create(
+            code="bad-corr-1",
+            name="Bad Corr 1",
+            pjob="my-pjob",
+            match=RouteMatch(source=""),
+            auth=RouteAuth(
+                allowed_actors=[],
+                allow_any_actor=True,
+                mode="observe",
+                auto_correlate_mode="authorize",
+            ),
+        )
+        errs = bad1.validate()
+        assert any("requires spec.auth.mode='authorize'" in e for e in errs)
+        assert any("allowAnyActor=true" in e for e in errs)
+        assert any("non-empty spec.auth.allowedActors" in e for e in errs)
+        assert any("non-empty spec.match.source" in e for e in errs)
+
+        bad_val = RouteConfig.create(
+            code="bad-corr-val",
+            name="Bad Val",
+            pjob="my-pjob",
+            auth=RouteAuth(auto_correlate_mode="admin"),
+        )
+        assert any("spec.auth.autoCorrelateMode" in e for e in bad_val.validate())
+
+        good = RouteConfig.create(
+            code="good-corr",
+            name="Good Corr",
+            pjob="my-pjob",
+            match=RouteMatch(source="github"),
+            auth=RouteAuth(
+                allowed_actors=["alice"],
+                allow_any_actor=False,
+                mode="authorize",
+                auto_correlate_mode="authorize",
+            ),
+        )
+        assert good.validate() == []

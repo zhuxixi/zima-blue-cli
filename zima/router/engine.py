@@ -25,6 +25,7 @@ class MatchedRoute:
     variables: dict[str, str] = field(default_factory=dict)
     reason: str = ""
     scope: dict[str, Any] = field(default_factory=dict)
+    auto_correlate_mode: str = "observe"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -36,6 +37,8 @@ class MatchedRoute:
         }
         if self.scope:
             payload["scope"] = dict(self.scope)
+        if self.auto_correlate_mode != "observe":
+            payload["auto_correlate_mode"] = self.auto_correlate_mode
         return payload
 
 
@@ -337,6 +340,18 @@ class RouteEngine:
 
             rendered_vars = render_route_variables(route.target.variables, envelope)
             route_scope = dict(route.auth.scope) if isinstance(route.auth.scope, dict) else {}
+            raw_corr_mode = (
+                str(getattr(route.auth, "auto_correlate_mode", "observe") or "observe")
+                .strip()
+                .lower()
+            )
+            # Fail closed: only allow authorize correlation when explicit allow-list holds
+            can_auth_correlate = (
+                raw_corr_mode == "authorize"
+                and route.auth.allow_any_actor is False
+                and bool(route.auth.allowed_actors)
+                and bool(isinstance(route.match.source, str) and route.match.source.strip())
+            )
             matched.append(
                 MatchedRoute(
                     route_code=code,
@@ -345,6 +360,7 @@ class RouteEngine:
                     variables=rendered_vars,
                     reason=auth_reason,
                     scope=route_scope,
+                    auto_correlate_mode="authorize" if can_auth_correlate else "observe",
                 )
             )
             if route.stop_on_match:

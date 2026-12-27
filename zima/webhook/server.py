@@ -20,6 +20,7 @@ from typing import Callable, ClassVar, Iterator, Optional
 from zima import get_version
 from zima.events.envelope import EventEnvelope, now_utc_iso
 from zima.events.ledger import EventLedger, get_events_db_path
+from zima.events.semantic import extract_semantic_fields
 from zima.queue.dispatcher import DispatchWorker
 from zima.router.audit import RouteAuditStore
 from zima.router.engine import MatchedRoute, RouteEngine
@@ -496,6 +497,7 @@ class IngestOutcome:
     mandates: list[str]
     mandate_failed_routes: list[str]
     error: Optional[str] = None
+    correlated_tickets: tuple[str, ...] = ()
 
 
 def ingest_normalized_envelope(
@@ -562,6 +564,31 @@ def ingest_normalized_envelope(
             return [], []
         return TicketStore(db_path=db_path, read_only=True).classify_thread_subscription(thread_key)
 
+    semantic = extract_semantic_fields(envelope)
+    corr_keys = semantic.correlation_keys
+
+    def _correlate_observe_only(*, allow_create: bool = True) -> tuple[str, ...]:
+        if not corr_keys:
+            return ()
+        try:
+            res = _get_ticket_store().correlate_thread_by_keys(
+                envelope.thread_key,
+                corr_keys,
+                actor=envelope.actor,
+                title=semantic.title,
+                allow_create=allow_create,
+                mode="observe",
+            )
+            return res.ticket_ids
+        except (
+            Exception
+        ) as corr_exc:  # noqa: BLE001 - never escalate privilege on correlation error
+            print(
+                f"{log_prefix} failed to correlate thread '{envelope.thread_key}': {corr_exc}",
+                file=sys.stderr,
+            )
+            return ()
+
     if route_engine is not None:
         # Permission boundary (#321): if this thread is subscribed exclusively
         # in observe mode across open Tickets, keep the event in the ledger for
@@ -589,6 +616,8 @@ def ingest_normalized_envelope(
             )
 
         if obs_ticket_ids and not auth_ticket_ids:
+            extra_corr = _correlate_observe_only(allow_create=False)
+            all_obs_tickets = list(dict.fromkeys([*obs_ticket_ids, *extra_corr]))
             try:
                 _get_audit_store().record_decision(
                     event_id=persisted_event_id,
@@ -596,7 +625,7 @@ def ingest_normalized_envelope(
                     decision="observed_only",
                     reason=(
                         f"thread '{envelope.thread_key}' is observe-only for ticket(s): "
-                        + ", ".join(obs_ticket_ids)
+                        + ", ".join(all_obs_tickets)
                     ),
                     actor=envelope.actor,
                     target_pjob=None,
@@ -613,9 +642,10 @@ def ingest_normalized_envelope(
                 statuses={},
                 denied=[],
                 observed_routes=[],
-                observed_tickets=list(obs_ticket_ids),
+                observed_tickets=all_obs_tickets,
                 mandates=[],
                 mandate_failed_routes=[],
+                correlated_tickets=extra_corr,
             )
 
         evaluation = route_engine.evaluate(envelope)
@@ -631,6 +661,7 @@ def ingest_normalized_envelope(
         issued_mandates: list[Mandate] = []
         dispatchable_matches: list[MatchedRoute] = []
         mandate_failed_routes: list[str] = []
+        correlated_ids: list[str] = []
         if evaluation.matched:
             try:
                 t_store = _get_ticket_store()
@@ -660,6 +691,9 @@ def ingest_normalized_envelope(
                         if reuse is not None:
                             mandate = reuse
                         else:
+                            allow_corr_auth = (
+                                getattr(matched, "auto_correlate_mode", "observe") == "authorize"
+                            )
                             _, mandate = t_store.ensure_authorized_ticket_and_mandate(
                                 thread_key=envelope.thread_key,
                                 granted_by=envelope.actor,
@@ -667,6 +701,9 @@ def ingest_normalized_envelope(
                                 route_code=matched.route_code,
                                 target_pjob=matched.pjob_code,
                                 scope=_build_mandate_scope(matched, envelope),
+                                default_title=semantic.title,
+                                correlation_keys=corr_keys,
+                                allow_correlated_authorize=allow_corr_auth,
                             )
                     except Exception as mandate_exc:  # noqa: BLE001 - fail closed per route
                         print(
@@ -677,12 +714,25 @@ def ingest_normalized_envelope(
                         mandate_failed_routes.append(matched.route_code)
                         continue
                     issued_mandates.append(mandate)
+                    if corr_keys and mandate.ticket_id not in correlated_ids:
+                        correlated_ids.append(mandate.ticket_id)
                     dispatchable_matches.append(matched)
                     extra_vars_by_route[matched.route_code] = {
                         "mandate_id": mandate.mandate_id,
                         "ticket_id": mandate.ticket_id,
                         "trigger_event_id": persisted_event_id,
                     }
+
+                # Attach context-only observe links to any other existing correlated Tickets
+                # without downgrading this thread's authorized Ticket link.
+                if corr_keys:
+                    for cid in _correlate_observe_only(allow_create=False):
+                        if cid not in correlated_ids:
+                            correlated_ids.append(cid)
+        elif corr_keys:
+            # No authorized route matched (denied / observe route / no_match):
+            # auto-correlate strictly in read-only 'observe' mode (zero execution rights).
+            correlated_ids.extend(_correlate_observe_only(allow_create=True))
 
         event = envelope_to_pr_labeled_event(envelope)
         if event is not None and on_event and dispatchable_matches:
@@ -707,7 +757,10 @@ def ingest_normalized_envelope(
             observed_tickets=[],
             mandates=[m.mandate_id for m in issued_mandates],
             mandate_failed_routes=mandate_failed_routes,
+            correlated_tickets=tuple(correlated_ids),
         )
+
+    correlated_no_route = _correlate_observe_only(allow_create=True) if corr_keys else ()
 
     event = envelope_to_pr_labeled_event(envelope)
     if event is None:
@@ -720,6 +773,7 @@ def ingest_normalized_envelope(
             observed_tickets=[],
             mandates=[],
             mandate_failed_routes=[],
+            correlated_tickets=correlated_no_route,
         )
 
     if on_event:
@@ -738,6 +792,7 @@ def ingest_normalized_envelope(
         observed_tickets=[],
         mandates=[],
         mandate_failed_routes=[],
+        correlated_tickets=correlated_no_route,
     )
 
 

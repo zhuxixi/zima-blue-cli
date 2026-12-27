@@ -55,11 +55,13 @@ class RouteAuth(YamlSerializable):
     FIELD_ALIASES = {
         "allowed_actors": "allowedActors",
         "allow_any_actor": "allowAnyActor",
+        "auto_correlate_mode": "autoCorrelateMode",
     }
 
     allowed_actors: list[str] = field(default_factory=list)
     allow_any_actor: bool = False
     mode: str = "authorize"
+    auto_correlate_mode: str = "observe"
     scope: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -69,11 +71,13 @@ class RouteAuth(YamlSerializable):
         raw_actors = data.get("allowedActors", data.get("allowed_actors", []))
         raw_allow_any = data.get("allowAnyActor", data.get("allow_any_actor", False))
         raw_mode = data.get("mode", "authorize")
+        raw_auto_corr = data.get("autoCorrelateMode", data.get("auto_correlate_mode", "observe"))
         raw_scope = data.get("scope", {})
         return cls(
             allowed_actors=list(raw_actors) if isinstance(raw_actors, list) else raw_actors,
             allow_any_actor=raw_allow_any,
             mode=raw_mode if raw_mode is not None else "authorize",
+            auto_correlate_mode=raw_auto_corr if raw_auto_corr is not None else "observe",
             scope=dict(raw_scope) if isinstance(raw_scope, dict) else raw_scope,
         )
 
@@ -208,6 +212,40 @@ class RouteConfig(BaseConfig):
                 or self.auth.mode.strip().lower() not in VALID_ROUTE_AUTH_MODES
             ):
                 errors.append(f"spec.auth.mode must be one of {sorted(VALID_ROUTE_AUTH_MODES)}")
+            if (
+                not isinstance(self.auth.auto_correlate_mode, str)
+                or self.auth.auto_correlate_mode.strip().lower() not in VALID_ROUTE_AUTH_MODES
+            ):
+                errors.append(
+                    f"spec.auth.autoCorrelateMode must be one of {sorted(VALID_ROUTE_AUTH_MODES)}"
+                )
+            elif self.auth.auto_correlate_mode.strip().lower() == "authorize":
+                # Fail-closed guard (#351): upgrading cross-channel correlation to authorize
+                # requires explicit source + explicit non-empty actor allow-list + authorize mode.
+                if (
+                    not isinstance(self.auth.mode, str)
+                    or self.auth.mode.strip().lower() != "authorize"
+                ):
+                    errors.append(
+                        "spec.auth.autoCorrelateMode='authorize' requires spec.auth.mode='authorize'"
+                    )
+                if self.auth.allow_any_actor is True:
+                    errors.append(
+                        "spec.auth.autoCorrelateMode='authorize' cannot be combined with "
+                        "spec.auth.allowAnyActor=true"
+                    )
+                if not isinstance(self.auth.allowed_actors, list) or not self.auth.allowed_actors:
+                    errors.append(
+                        "spec.auth.autoCorrelateMode='authorize' requires a non-empty "
+                        "spec.auth.allowedActors allow-list"
+                    )
+                if not isinstance(self.match, RouteMatch) or not (
+                    isinstance(self.match.source, str) and self.match.source.strip()
+                ):
+                    errors.append(
+                        "spec.auth.autoCorrelateMode='authorize' requires an explicit "
+                        "non-empty spec.match.source"
+                    )
             if not isinstance(self.auth.scope, dict):
                 errors.append("spec.auth.scope must be a mapping")
             if not isinstance(self.auth.allowed_actors, list):

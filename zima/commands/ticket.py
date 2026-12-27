@@ -224,6 +224,7 @@ def show_cmd(
             typer.echo(proj.markdown, nl=False)
         return
 
+    correlations = store.list_ticket_correlations(ticket_id)
     threads = store.list_ticket_threads(ticket_id)
     mandates = store.list_mandates(ticket_id=ticket_id)
     audits = store.list_execution_audits(ticket_id=ticket_id, latest_only=True)
@@ -231,6 +232,7 @@ def show_cmd(
     if as_json:
         payload = {
             **ticket.to_dict(),
+            "correlation_keys": correlations,
             "threads": [lk.to_dict() for lk in threads],
             "mandates": [m.to_dict() for m in mandates],
             "executions": [a.to_dict() for a in audits],
@@ -242,6 +244,13 @@ def show_cmd(
     console.print(f"  Status:     {ticket.status}")
     console.print(f"  Created At: {ticket.created_at}")
     console.print(f"  Updated At: {ticket.updated_at}")
+    if correlations:
+        console.print(
+            f"  Correlations: {', '.join(correlations)}",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
 
     console.print(f"\n[bold]Subscribed Threads ({len(threads)}):[/bold]")
     if not threads:
