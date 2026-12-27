@@ -138,6 +138,18 @@ class TestOverrides:
         assert d["agentParams"] == {"model": "m"}
         assert d["envVars"] == {"KEY": "val"}
 
+    def test_work_dir_override_round_trip(self):
+        """Overrides.work_dir serializes via workDir alias and affects is_empty (#293)."""
+        ov = Overrides(work_dir="/tmp/my-repo")
+        assert ov.is_empty() is False
+
+        d = ov.to_dict()
+        assert d["workDir"] == "/tmp/my-repo"
+
+        restored = Overrides.from_dict(d)
+        assert restored.work_dir == "/tmp/my-repo"
+        assert restored.is_empty() is False
+
 
 class TestPJobSpec:
     """Tests for PJobSpec."""

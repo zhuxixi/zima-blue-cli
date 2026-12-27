@@ -54,7 +54,7 @@ def run_pjob_in_background(
     Returns:
         Exit code (0 for success or clean skip, 1 for failure).
     """
-    from zima.execution.executor import PJobExecutor
+    from zima.execution.executor import PJobExecutor, resolve_effective_work_dir
     from zima.execution.history import ExecutionHistory
     from zima.models.pjob import Overrides
 
@@ -92,6 +92,7 @@ def run_pjob_in_background(
             "stderr_preview": "",
             "error_detail": "",
             "log_path": "",
+            "work_dir": "",
             "agent": "",
             "workflow": "",
         }
@@ -103,6 +104,14 @@ def run_pjob_in_background(
     # for this target (#181 CR round-1).
     history.update_runtime_state(pjob_code, execution_id, pid=os.getpid())
 
+    # Announce resolved work_dir at the top of the background log (#293)
+    raw_announced_work_dir = str(state.get("work_dir") or overrides.work_dir or "").strip()
+    announced_work_dir = (
+        resolve_effective_work_dir(raw_announced_work_dir) if raw_announced_work_dir else ""
+    )
+    if announced_work_dir:
+        print(f"[pjob] Work Dir: {announced_work_dir}", flush=True)
+
     result = executor.execute(
         pjob_code=pjob_code,
         overrides=overrides,
@@ -111,6 +120,11 @@ def run_pjob_in_background(
         dedup_off=dedup_off,
         execution_id=execution_id,
     )
+
+    # getattr: fake/legacy results in tests may omit `work_dir` (#293).
+    result_work_dir = getattr(result, "work_dir", "") or ""
+    if result_work_dir and result_work_dir != announced_work_dir:
+        print(f"[pjob] Work Dir: {result_work_dir}", flush=True)
 
     # Update state file with completion data
     stdout_preview = result.stdout[:500] + "..." if len(result.stdout) > 500 else result.stdout
@@ -127,6 +141,7 @@ def run_pjob_in_background(
         stdout_preview=stdout_preview,
         stderr_preview=stderr_preview,
         error_detail=result.error_detail[:2000] if result.error_detail else "",
+        work_dir=result_work_dir or announced_work_dir,
         scan_pr_result=result.scan_pr_result,
         # getattr: ExecutionResult gains `usage` in Task 10; older/fake results
         # without the attribute must forward as None, never raise (#213).

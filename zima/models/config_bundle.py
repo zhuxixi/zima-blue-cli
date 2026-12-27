@@ -168,6 +168,10 @@ class ConfigBundle:
         if overrides.variable_values and self.variable:
             self._deep_update(self.variable.values, overrides.variable_values)
 
+        # Apply working directory override (highest priority, #293)
+        if overrides.work_dir:
+            self.work_dir = overrides.work_dir
+
         # Apply env var overrides (stored in bundle, applied at execution)
         # PMG params are handled during command building
 
