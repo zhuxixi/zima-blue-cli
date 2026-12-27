@@ -190,6 +190,7 @@ _STATE_FILE_FIELDS = [
     "stderr_preview",
     "error_detail",
     "log_path",
+    "work_dir",
     "agent",
     "workflow",
     "scan_pr_result",

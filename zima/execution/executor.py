@@ -72,6 +72,14 @@ class ExecutionStatus(Enum):
     SKIPPED = "skipped"
 
 
+def resolve_effective_work_dir(work_dir: str) -> str:
+    """Resolve a configured or overridden working directory to an absolute path (#293)."""
+    cleaned = str(work_dir or "").strip()
+    if not cleaned:
+        return ""
+    return str(Path(cleaned).expanduser().resolve())
+
+
 @dataclass
 class ExecutionResult:
     """
@@ -426,7 +434,9 @@ class PJobExecutor:
 
             # 2. Resolve config bundle
             bundle = self._resolve_bundle(pjob, overrides)
-            result.work_dir = bundle.work_dir
+            effective_work_dir = resolve_effective_work_dir(bundle.work_dir)
+            bundle.work_dir = effective_work_dir
+            result.work_dir = effective_work_dir
 
             # 3. Create temp directory
             temp_dir = self._create_temp_dir(pjob_code, execution_id)

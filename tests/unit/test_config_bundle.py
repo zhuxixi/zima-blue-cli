@@ -193,6 +193,82 @@ class TestConfigBundle:
         assert bundle.agent.parameters["model"] == "overridden-model"
         assert bundle.overrides.env_vars["DEBUG"] == "true"
 
+    def test_apply_overrides_work_dir_precedence(self, mock_configs):
+        """Runtime Overrides.work_dir has highest precedence over PJob, Agent, and default (#293)."""
+        manager = Mock()
+        manager.config_exists.return_value = True
+        manager.load_config.side_effect = lambda kind, code: mock_configs.get(kind, {})
+
+        # Default fallback when neither PJob nor Agent sets workDir
+        bundle_default = ConfigBundle.resolve(
+            pjob_agent="test-agent",
+            pjob_workflow="test-workflow",
+            config_store=manager,
+        )
+        assert bundle_default.work_dir == "./workspace"
+
+        # Runtime override beats default
+        bundle_default.apply_overrides(Overrides(work_dir="/tmp/runtime-repo"))
+        assert bundle_default.work_dir == "/tmp/runtime-repo"
+
+        # Empty work_dir in a subsequent override preserves existing work_dir
+        bundle_default.apply_overrides(Overrides(variable_values={"foo": "bar"}))
+        assert bundle_default.work_dir == "/tmp/runtime-repo"
+
+        # Runtime override also beats explicit PJob work_dir
+        bundle_pjob = ConfigBundle.resolve(
+            pjob_agent="test-agent",
+            pjob_workflow="test-workflow",
+            pjob_work_dir="/tmp/pjob-dir",
+            config_store=manager,
+        )
+        assert bundle_pjob.work_dir == "/tmp/pjob-dir"
+        bundle_pjob.apply_overrides(Overrides(work_dir="/tmp/cli-override"))
+        assert bundle_pjob.work_dir == "/tmp/cli-override"
+
+    def test_apply_overrides_merges_with_pjob_overrides_without_clobbering(self, mock_configs):
+        """Runtime --work-dir override layers on top of PJob spec.overrides (#293 CR round-1)."""
+        manager = Mock()
+        manager.config_exists.return_value = True
+        manager.load_config.side_effect = lambda kind, code: mock_configs.get(kind, {})
+
+        bundle = ConfigBundle.resolve(
+            pjob_agent="test-agent",
+            pjob_workflow="test-workflow",
+            pjob_variable="test-var",
+            config_store=manager,
+        )
+        pjob_overrides = Overrides(
+            agent_params={"model": "pjob-model"},
+            variable_values={"repo": "owner/repo", "nested": {"a": "1", "b": "2"}},
+            env_vars={"FROM_YAML": "yes", "SHARED": "yaml"},
+            pmg_params=[{"flag": "--pjob-flag"}],
+            failure_guard_off=True,
+        )
+        runtime_overrides = Overrides(
+            work_dir="/tmp/some-repo",
+            env_vars={"SHARED": "runtime"},
+            variable_values={"nested": {"b": "override"}},
+        )
+
+        bundle.apply_overrides(pjob_overrides)
+        bundle.apply_overrides(runtime_overrides)
+
+        assert bundle.work_dir == "/tmp/some-repo"
+        assert bundle.overrides.work_dir == "/tmp/some-repo"
+        # PJob YAML envVars, pmgParams, variableValues, and flags survive runtime --work-dir
+        env = bundle.get_env_variables()
+        assert env["FROM_YAML"] == "yes"
+        assert env["SHARED"] == "runtime"
+        assert bundle.overrides.pmg_params == [{"flag": "--pjob-flag"}]
+        assert bundle.overrides.variable_values["repo"] == "owner/repo"
+        assert bundle.overrides.variable_values["nested"] == {"a": "1", "b": "override"}
+        assert bundle.agent.parameters["model"] == "pjob-model"
+        assert bundle.overrides.failure_guard_off is True
+        # Original input Overrides objects are not mutated
+        assert pjob_overrides.env_vars == {"FROM_YAML": "yes", "SHARED": "yaml"}
+        assert pjob_overrides.work_dir == ""
+
     def test_get_variable_values(self, mock_configs):
         """Test getting variable values."""
         manager = Mock()

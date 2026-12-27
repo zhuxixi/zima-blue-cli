@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -158,15 +159,42 @@ class ConfigBundle:
         if overrides.is_empty():
             return
 
-        self.overrides = overrides
+        # Merge incoming overrides field-by-field onto self.overrides so runtime
+        # overrides layer on top of PJob YAML spec.overrides rather than wiping
+        # unrelated fields like envVars, pmgParams, or variableValues (#293).
+        merged = Overrides(
+            agent_params=copy.deepcopy(self.overrides.agent_params),
+            variable_values=copy.deepcopy(self.overrides.variable_values),
+            env_vars=copy.deepcopy(self.overrides.env_vars),
+            pmg_params=copy.deepcopy(self.overrides.pmg_params),
+            failure_guard_off=self.overrides.failure_guard_off or overrides.failure_guard_off,
+            work_dir=overrides.work_dir or self.overrides.work_dir,
+        )
 
         # Apply agent parameter overrides
         if overrides.agent_params:
-            self.agent.parameters.update(overrides.agent_params)
+            agent_param_updates = copy.deepcopy(overrides.agent_params)
+            merged.agent_params.update(agent_param_updates)
+            self.agent.parameters.update(agent_param_updates)
 
         # Apply variable value overrides
-        if overrides.variable_values and self.variable:
-            self._deep_update(self.variable.values, overrides.variable_values)
+        if overrides.variable_values:
+            var_updates = copy.deepcopy(overrides.variable_values)
+            self._deep_update(merged.variable_values, var_updates)
+            if self.variable:
+                self._deep_update(self.variable.values, copy.deepcopy(overrides.variable_values))
+
+        # Apply env var and PMG parameter overrides
+        if overrides.env_vars:
+            merged.env_vars.update(copy.deepcopy(overrides.env_vars))
+        if overrides.pmg_params:
+            merged.pmg_params.extend(copy.deepcopy(overrides.pmg_params))
+
+        self.overrides = merged
+
+        # Apply working directory override (highest priority, #293)
+        if overrides.work_dir:
+            self.work_dir = overrides.work_dir
 
         # Apply env var overrides (stored in bundle, applied at execution)
         # PMG params are handled during command building

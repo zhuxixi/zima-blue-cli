@@ -10,10 +10,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
 from rich.tree import Tree
 
 from zima.config.manager import ConfigManager
-from zima.execution.executor import PJobExecutor
+from zima.execution.executor import PJobExecutor, resolve_effective_work_dir
 from zima.execution.history import ExecutionHistory
 from zima.execution.usage_collector import format_usage_line
 from zima.models.actions import VALID_ACTION_CONDITIONS, VALID_POST_ACTION_TYPES, PostExecAction
@@ -534,6 +535,21 @@ def run(
     data = manager.load_config("pjob", code)
     config = PJobConfig.from_dict(data)
 
+    # Validate and normalize explicit --work-dir override (#293)
+    resolved_work_dir_override: Optional[str] = None
+    if work_dir is not None:
+        if not work_dir.strip():
+            console.print("[red]✗[/red] Invalid --work-dir: path cannot be empty")
+            raise typer.Exit(1)
+        resolved_work_dir_override = resolve_effective_work_dir(work_dir)
+        candidate_wd = Path(resolved_work_dir_override)
+        if candidate_wd.exists() and not candidate_wd.is_dir():
+            err_line = Text()
+            err_line.append("✗ ", style="red")
+            err_line.append(f"Work directory '{candidate_wd}' is a file, not a directory")
+            console.print(err_line)
+            raise typer.Exit(1)
+
     # Pre-execution validation
     if not skip_validation:
         try:
@@ -549,19 +565,25 @@ def run(
             if config.spec.pmg and not manager.config_exists("pmg", config.spec.pmg):
                 validation_errors.append(f"PMG '{config.spec.pmg}' not found")
 
-            check_dir = work_dir or config.spec.execution.work_dir
+            check_dir = resolved_work_dir_override or config.spec.execution.work_dir
             if check_dir:
-                wd = Path(check_dir)
-                if not wd.exists():
-                    console.print(
-                        f"[yellow]⚠[/yellow] Work directory '{wd}' does not exist, creating..."
-                    )
+                wd = Path(check_dir).expanduser()
+                if wd.exists() and not wd.is_dir():
+                    validation_errors.append(f"Work directory '{wd}' is a file, not a directory")
+                elif not wd.exists() and not dry_run:
+                    warn_line = Text()
+                    warn_line.append("⚠ ", style="yellow")
+                    warn_line.append(f"Work directory '{wd}' does not exist, creating...")
+                    console.print(warn_line)
                     wd.mkdir(parents=True, exist_ok=True)
 
             if validation_errors:
                 console.print("[red]✗[/red] Validation failed:")
                 for error in validation_errors:
-                    console.print(f"   [red]•[/red] {error}")
+                    err_item = Text("   ")
+                    err_item.append("•", style="red")
+                    err_item.append(f" {error}")
+                    console.print(err_item, soft_wrap=True)
                 raise typer.Exit(1)
         except typer.Exit:
             raise
@@ -593,6 +615,8 @@ def run(
                 overrides.agent_params[key] = value
     if failure_guard_off:
         overrides.failure_guard_off = True
+    if resolved_work_dir_override:
+        overrides.work_dir = resolved_work_dir_override
 
     # ==================================================================
     # Dry-run: render only, no background spawn
@@ -614,6 +638,13 @@ def run(
                         title="[bold]Rendered Workflow[/bold]",
                         border_style="blue",
                     )
+                )
+            if result.work_dir:
+                console.print(
+                    f"\nWork Dir: {result.work_dir}",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
                 )
             console.print("\nCommand that would be executed:")
             console.print(Syntax(" ".join(result.command), "bash"))
@@ -695,6 +726,7 @@ def run(
             "stderr_preview": "",
             "error_detail": "",
             "log_path": str(log_path),
+            "work_dir": dry_result.work_dir,
             "agent": config.spec.agent,
             "workflow": config.spec.workflow,
         },
@@ -741,6 +773,13 @@ def run(
     console.print(f"\n[green]✓[/green] PJob '{code}' started")
     console.print(f"   Execution ID: {execution_id}")
     console.print(f"   PID: {process.pid}")
+    if dry_result.work_dir:
+        console.print(
+            f"   Work Dir: {dry_result.work_dir}",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
     console.print(f"   Log: {log_path}")
     console.print(f"   Status: [bold]zima pjob status {code}[/bold]")
 

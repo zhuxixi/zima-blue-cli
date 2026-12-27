@@ -81,6 +81,7 @@ class Overrides(YamlSerializable):
         failure_guard_off: Operator override — bypass the failure-guard
             cooldown check for this run (#202). Does not bypass the dedup
             guard (use --dedup-off for that); outcomes are still recorded.
+        work_dir: Runtime working directory override (highest priority, #293).
     """
 
     FIELD_ALIASES = {
@@ -88,6 +89,7 @@ class Overrides(YamlSerializable):
         "variable_values": "variableValues",
         "env_vars": "envVars",
         "pmg_params": "pmgParams",
+        "work_dir": "workDir",
     }
 
     agent_params: dict = field(default_factory=dict)
@@ -95,6 +97,7 @@ class Overrides(YamlSerializable):
     env_vars: dict = field(default_factory=dict)
     pmg_params: list[dict] = field(default_factory=list)
     failure_guard_off: bool = False
+    work_dir: str = ""
 
     def is_empty(self) -> bool:
         """Check if overrides are empty."""
@@ -105,6 +108,7 @@ class Overrides(YamlSerializable):
                 self.env_vars,
                 self.pmg_params,
                 self.failure_guard_off,
+                self.work_dir,
             ]
         )
 
