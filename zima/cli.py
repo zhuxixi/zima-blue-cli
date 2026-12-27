@@ -25,6 +25,7 @@ from zima.commands import variable as variable_cmd
 from zima.commands import webhook as webhook_cmd
 from zima.commands import workflow as workflow_cmd
 from zima.commands.quickstart import quickstart
+from zima.commands.ui import ui
 
 app = typer.Typer(
     name="zima",
@@ -57,6 +58,7 @@ app.add_typer(ticket_cmd.app, name="ticket")
 app.add_typer(webhook_cmd.app, name="webhook-server")
 
 app.command("quickstart")(quickstart)
+app.command("ui")(ui)
 
 
 @app.callback()

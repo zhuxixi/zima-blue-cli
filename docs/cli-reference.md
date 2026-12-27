@@ -1456,6 +1456,22 @@ zima ticket show [OPTIONS] TICKET_ID
 | `max_bytes` | `--max-bytes` | INTEGER | no | `32768` | — | no | no |
 | `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
 
+## `zima ui`
+
+Launch the read-only terminal observation and debugging console (TUI)
+
+**Usage**:
+
+```text
+zima ui [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `port` | `--port, -p` | INTEGER | no | — | — | no | no |
+| `refresh` | `--refresh` | FLOAT | no | `2.0` | — | no | no |
+| `tab` | `--tab` | TEXT | no | `gateway` | — | no | no |
+
 ## `zima variable`
 
 Variable management commands

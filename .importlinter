@@ -9,6 +9,8 @@ layers =
     zima.__main__
     zima.cli
     zima.commands
+    zima.tui
+    zima.observe
     zima.serve
     zima.daemon_runner | zima.webhook
     zima.queue
@@ -39,3 +41,4 @@ forbidden_modules =
     requests
     typer
     rich
+    textual

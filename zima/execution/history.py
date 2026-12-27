@@ -212,12 +212,21 @@ class ExecutionHistory:
     HISTORY_DIR_NAME = "pjobs"
     MAX_HISTORY_PER_PJOB = 100
 
-    def __init__(self):
-        self._base_dir = get_zima_home() / "history" / self.HISTORY_DIR_NAME
+    def __init__(self, *, read_only: bool = False, zima_home: Optional[Path] = None):
+        home = get_zima_home() if zima_home is None else Path(zima_home)
+        self._zima_home = home
+        self._base_dir = home / "history" / self.HISTORY_DIR_NAME
+        self._read_only = read_only
         self._legacy_migrated = False
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise RuntimeError("ExecutionHistory was opened in read-only mode")
+
     def _ensure_migrated(self) -> None:
-        """Run legacy migration at most once, lazily."""
+        """Run legacy migration at most once, lazily (skipped in read-only mode)."""
+        if self._read_only:
+            return
         if not self._legacy_migrated:
             self._migrate_from_legacy()
             self._legacy_migrated = True
@@ -239,20 +248,25 @@ class ExecutionHistory:
     def _load_state(self, pjob_code: str, execution_id: str) -> Optional[dict]:
         """Load the state dict for an execution, or None."""
         self._ensure_migrated()
-        path = self._exec_file(pjob_code, execution_id)
+        path = (
+            self._base_dir / pjob_code / f"{execution_id}.json"
+            if self._read_only
+            else self._exec_file(pjob_code, execution_id)
+        )
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, IOError):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             return None
 
     def _iter_state_files(self, pjob_code: str, status: Optional[str] = None) -> list[dict]:
         """Return all state dicts for a PJob, optionally filtered by status.
 
-        Files are sorted by ``started_at`` descending.  Running entries whose
-        PID is no longer alive are auto-marked ``dead`` in the returned data
-        (and persisted).
+        Files are sorted by ``started_at`` descending. Running entries whose
+        PID is no longer alive are marked ``dead`` in the returned data (and
+        persisted to disk unless ``read_only=True``).
         """
         self._ensure_migrated()
         pdir = self._base_dir / pjob_code
@@ -260,33 +274,39 @@ class ExecutionHistory:
             return []
 
         raw: list[dict] = []
-        for f in sorted(pdir.iterdir(), reverse=True):
+        try:
+            entries = sorted(pdir.iterdir(), reverse=True)
+        except OSError:
+            return []
+        for f in entries:
             if f.suffix != ".json":
                 continue
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                raw.append(data)
-            except (json.JSONDecodeError, IOError):
+                if isinstance(data, dict):
+                    raw.append(data)
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 continue
 
-        # Auto-mark stale "running" entries as "dead"
+        # Auto-mark stale "running" entries as "dead" (in-memory only when read_only=True)
         for data in raw:
             if data.get("status") == "running":
                 pid = data.get("pid")
                 if pid is not None and not _is_pid_alive(pid):
                     data["status"] = "dead"
-                    # Persist the update (guard against corrupted files)
-                    try:
-                        pjob = data.get("pjob_code")
-                        eid = data.get("execution_id")
-                        if pjob and eid:
-                            fpath = self._exec_file(pjob, eid)
-                            fpath.write_text(
-                                json.dumps(data, indent=2, ensure_ascii=False),
-                                encoding="utf-8",
-                            )
-                    except (IOError, OSError):
-                        pass
+                    if not self._read_only:
+                        # Persist the update (guard against corrupted files)
+                        try:
+                            pjob = data.get("pjob_code")
+                            eid = data.get("execution_id")
+                            if pjob and eid:
+                                fpath = self._exec_file(pjob, eid)
+                                fpath.write_text(
+                                    json.dumps(data, indent=2, ensure_ascii=False),
+                                    encoding="utf-8",
+                                )
+                        except (IOError, OSError):
+                            pass
 
         # Sort by started_at descending
         raw.sort(
@@ -312,6 +332,7 @@ class ExecutionHistory:
         Returns:
             The path of the written JSON file.
         """
+        self._require_writable()
         path = self._exec_file(pjob_code, execution_id)
         path.write_text(
             json.dumps(state, indent=2, ensure_ascii=False),
@@ -346,6 +367,7 @@ class ExecutionHistory:
         Any keyword argument is merged into the existing JSON dict.  If the
         file does not exist this is a no-op.
         """
+        self._require_writable()
         path = self._exec_file(pjob_code, execution_id)
         if not path.exists():
             return
@@ -400,6 +422,7 @@ class ExecutionHistory:
             ``True`` if anything was deleted, ``False`` if the directory did
             not exist.
         """
+        self._require_writable()
         pdir = self._base_dir / pjob_code
         if not pdir.is_dir():
             return False
@@ -677,7 +700,10 @@ class ExecutionHistory:
         self._ensure_migrated()
         if not self._base_dir.is_dir():
             return []
-        return sorted(p.name for p in self._base_dir.iterdir() if p.is_dir())
+        try:
+            return sorted(p.name for p in self._base_dir.iterdir() if p.is_dir())
+        except OSError:
+            return []
 
     # ------------------------------------------------------------------
     # Legacy migration
@@ -689,7 +715,9 @@ class ExecutionHistory:
         Reads ``~/.zima/history/pjobs.json``, writes individual files, and
         renames the legacy file to ``pjobs.json.bak``.
         """
-        legacy_file = get_zima_home() / "history" / "pjobs.json"
+        if self._read_only:
+            return
+        legacy_file = self._zima_home / "history" / "pjobs.json"
         if not legacy_file.exists():
             return
 

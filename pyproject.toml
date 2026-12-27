@@ -32,6 +32,11 @@ dependencies = [
     "requests>=2.32.0",  # >=2.32 avoids CVE-2024-35195 (cert verification bypass)
 ]
 
+[project.optional-dependencies]
+tui = [
+    "textual>=1.0.0",
+]
+
 # Built-in action providers are discovered via this entry-point group by
 # ProviderRegistry (zima/actions/registry.py), so the actions layer never
 # imports the concrete providers package directly.
@@ -50,6 +55,7 @@ dev = [
     "black>=23.0",
     "ruff>=0.1.0",
     "import-linter>=2.0",
+    "textual>=1.0.0",
 ]
 
 [project.scripts]
