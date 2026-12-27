@@ -35,8 +35,11 @@ _INLINE_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"), "Bearer [REDACTED]"),
     (
-        re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*([:=])\s*[^\s,'\";]{8,}"),
-        r"\1\2[REDACTED]",
+        re.compile(
+            r"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd))"
+            r"(['\"]?)\s*([:=])\s*(?:(['\"])[^\r\n'\"]{8,}\4|[^\s,'\";]{8,})"
+        ),
+        r"\1\2\3[REDACTED]",
     ),
 )
 

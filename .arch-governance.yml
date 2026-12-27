@@ -27,6 +27,8 @@ layers:
   - {name: bootstrap,      packages: ["zima.__main__"]}
   - {name: router,         packages: ["zima.cli"]}
   - {name: commands,       packages: ["zima.commands"]}
+  - {name: tui,            packages: ["zima.tui"]}
+  - {name: observe,        packages: ["zima.observe"]}
   - {name: serve,          packages: ["zima.serve"]}
   - {name: entry_adapters, packages: ["zima.daemon_runner", "zima.webhook"]}
   - {name: queue,          packages: ["zima.queue"]}
@@ -58,6 +60,7 @@ forbidden_imports:
     - requests
     - typer
     - rich
+    - textual
 
 # Screaming-architecture check: domain vocabulary expected at the package level.
 # (zima organizes by technical concern - models/commands/config - so the domain

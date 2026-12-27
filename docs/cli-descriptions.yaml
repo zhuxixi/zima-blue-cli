@@ -187,6 +187,8 @@ commands:
     description: "List tracked Tickets from the local SQLite store"
   "zima ticket show":
     description: "Show Ticket details, subscribed threads, immutable Mandates, or aggregated context"
+  "zima ui":
+    description: "Launch the read-only terminal observation and debugging console (TUI)"
   "zima variable":
     description: "Variable management commands"
   "zima variable create":
