@@ -1,0 +1,26 @@
+apiVersion: zima.io/v1
+kind: Workflow
+metadata:
+  code: ticket-triage-workflow
+  name: "Ticket Triage Workflow"
+  description: "Summarize and triage a polled internal ticket"
+spec:
+  format: jinja2
+  template: |
+    ## Context
+    Ticket {{ ticket_key }} (severity: {{ severity }}) arrived via a Pull polling source.
+
+    ## Goal
+    Analyze the ticket title below and propose the first 3 investigation steps:
+    {{ title }}
+  variables:
+    - name: ticket_key
+      type: string
+      required: true
+    - name: title
+      type: string
+      required: true
+    - name: severity
+      type: string
+      required: false
+      default: "normal"

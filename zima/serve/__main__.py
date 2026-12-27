@@ -32,6 +32,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Declarative Route config code (repeatable)",
     )
+    parser.add_argument(
+        "--poll-source",
+        action="append",
+        default=[],
+        help="Declarative Pull Source config code (repeatable)",
+    )
     parser.add_argument("--smee-url", default=None, help="smee.io channel URL")
     parser.add_argument("--allow-no-secret", action="store_true", help="Disable HMAC check")
     parser.add_argument(
@@ -64,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         routes=routes,
         route_codes=list(args.route),
+        poll_sources=list(args.poll_source),
         secret=secret,
         allow_no_secret=args.allow_no_secret,
         skip_draft=not args.no_skip_draft,
@@ -77,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         parts = [f"port={cfg.port}", f"pid={os.getpid()}"]
         if cfg.webhook_enabled:
             parts.append(f"webhook={cfg.total_routes_count} route(s)")
+        if cfg.poll_sources_enabled:
+            parts.append(f"poll_sources={len(cfg.poll_sources)}")
         if cfg.smee_url:
             parts.append("smee=on")
         if cfg.schedule:

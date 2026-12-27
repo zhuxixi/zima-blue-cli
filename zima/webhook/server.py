@@ -372,19 +372,23 @@ def dispatch_matched_routes(
     extra_vars_by_route: Optional[dict[str, dict[str, str]]] = None,
     ledger_duplicate: bool = False,
     dispatch_db_path: Optional[Path] = None,
+    force_persistent_dedup: bool = False,
 ) -> dict[str, str]:
     """Dispatch declarative ``RouteEngine`` matches via ``dispatcher`` or detached subprocess.
 
     Cross-restart deduplication (via ``webhook_dispatches`` in SQLite) is applied per
-    ``(event_id, pjob_code)`` only for non-GitHub delivery-ID sources and only after a
-    prior dispatch succeeded, so failed enqueues/spawns remain retryable on redelivery
-    and GitHub's 60s in-memory re-label semantics stay unchanged.
+    ``(event_id, pjob_code)`` for non-GitHub delivery-ID sources and unconditionally when
+    ``force_persistent_dedup=True`` (used by Pull polling sources), and only after a prior
+    dispatch succeeded, so failed enqueues/spawns remain retryable on redelivery while
+    GitHub's 60s in-memory re-label semantics stay unchanged.
     """
     _reap_children()
     statuses: dict[str, str] = {}
     dispatch_event_id = event_id_override or envelope.event_id
     extra_map = extra_vars_by_route or {}
-    use_persistent_dedup = envelope.source != "github" and dispatch_db_path is not None
+    use_persistent_dedup = (
+        force_persistent_dedup or envelope.source != "github"
+    ) and dispatch_db_path is not None
     for matched in matched_routes:
         code = matched.pjob_code
         dedup_key = f"route:{envelope.idempotency_key}#{code}"
@@ -477,6 +481,264 @@ def dispatch_matched_routes(
             statuses[code] = f"error: {exc}"
             print(f"[webhook] failed to spawn zima for pjob {code}: {exc}", file=sys.stderr)
     return statuses
+
+
+@dataclass(frozen=True)
+class IngestOutcome:
+    """Result of running a normalized ``EventEnvelope`` through ledger, routing, and dispatch."""
+
+    event_id: str
+    ledger_duplicate: bool
+    statuses: dict[str, str]
+    denied: list[str]
+    observed_routes: list[str]
+    observed_tickets: list[str]
+    mandates: list[str]
+    mandate_failed_routes: list[str]
+    error: Optional[str] = None
+
+
+def ingest_normalized_envelope(
+    envelope: EventEnvelope,
+    *,
+    event_ledger: EventLedger,
+    route_engine: Optional[RouteEngine] = None,
+    route_audit_store: Optional[RouteAuditStore] = None,
+    ticket_store: Optional[TicketStore] = None,
+    dispatcher: Optional[DispatchWorker] = None,
+    pjob_routes: Optional[list[PjobRoute]] = None,
+    on_event: Optional[Callable[[PullRequestLabeledEvent], None]] = None,
+    classify_subscription_fn: Optional[Callable[[str], tuple[list[str], list[str]]]] = None,
+    resolve_audit_store_fn: Optional[Callable[[], RouteAuditStore]] = None,
+    resolve_ticket_store_fn: Optional[Callable[[], TicketStore]] = None,
+    fail_on_ledger_error: bool = False,
+    force_persistent_dedup: bool = False,
+    log_prefix: str = "[webhook]",
+) -> IngestOutcome:
+    """Persist, authorize, audit, issue Mandates, and dispatch a normalized ``EventEnvelope``.
+
+    Shared by both Push (``WebhookRequestHandler``) and Pull (``PollingManager``)
+    ingestion paths so permission boundaries (#321), fail-closed actor allow-lists (#319),
+    and cross-restart deduplication stay 100% consistent across channels.
+    """
+    persisted_event_id = envelope.event_id
+    is_ledger_duplicate = False
+    try:
+        record_res = event_ledger.record(envelope)
+        if record_res.is_duplicate:
+            is_ledger_duplicate = True
+            if record_res.existing_event_id:
+                persisted_event_id = record_res.existing_event_id
+    except Exception as ledger_exc:  # noqa: BLE001
+        print(
+            f"{log_prefix} failed to record event {envelope.event_id} to ledger: {ledger_exc}",
+            file=sys.stderr,
+        )
+        if fail_on_ledger_error:
+            raise
+
+    db_path = event_ledger.db_path
+
+    def _get_audit_store() -> RouteAuditStore:
+        if resolve_audit_store_fn is not None:
+            return resolve_audit_store_fn()
+        if route_audit_store is not None:
+            return route_audit_store
+        return RouteAuditStore(db_path=db_path)
+
+    def _get_ticket_store() -> TicketStore:
+        if resolve_ticket_store_fn is not None:
+            return resolve_ticket_store_fn()
+        if ticket_store is not None:
+            return ticket_store
+        return TicketStore(db_path=db_path)
+
+    def _classify_subscription(thread_key: str) -> tuple[list[str], list[str]]:
+        if classify_subscription_fn is not None:
+            return classify_subscription_fn(thread_key)
+        if ticket_store is not None:
+            return ticket_store.classify_thread_subscription(thread_key)
+        if not db_path.exists():
+            return [], []
+        return TicketStore(db_path=db_path, read_only=True).classify_thread_subscription(thread_key)
+
+    if route_engine is not None:
+        # Permission boundary (#321): if this thread is subscribed exclusively
+        # in observe mode across open Tickets, keep the event in the ledger for
+        # Ticket projection context and suppress write PJob execution.
+        # Fail closed if subscription classification cannot be read so an
+        # observe-only thread can never fall through to write-PJob dispatch.
+        try:
+            auth_ticket_ids, obs_ticket_ids = _classify_subscription(envelope.thread_key)
+        except Exception as ticket_exc:  # noqa: BLE001 - permission gate must fail closed
+            print(
+                f"{log_prefix} failed to inspect ticket subscriptions for "
+                f"{envelope.thread_key}: {ticket_exc}",
+                file=sys.stderr,
+            )
+            return IngestOutcome(
+                event_id=persisted_event_id,
+                ledger_duplicate=is_ledger_duplicate,
+                statuses={},
+                denied=[],
+                observed_routes=[],
+                observed_tickets=[],
+                mandates=[],
+                mandate_failed_routes=[],
+                error="ticket_classification_failed",
+            )
+
+        if obs_ticket_ids and not auth_ticket_ids:
+            try:
+                _get_audit_store().record_decision(
+                    event_id=persisted_event_id,
+                    route_code=None,
+                    decision="observed_only",
+                    reason=(
+                        f"thread '{envelope.thread_key}' is observe-only for ticket(s): "
+                        + ", ".join(obs_ticket_ids)
+                    ),
+                    actor=envelope.actor,
+                    target_pjob=None,
+                )
+            except Exception as audit_exc:  # noqa: BLE001
+                print(
+                    f"{log_prefix} failed to record observe audit for {persisted_event_id}: "
+                    f"{audit_exc}",
+                    file=sys.stderr,
+                )
+            return IngestOutcome(
+                event_id=persisted_event_id,
+                ledger_duplicate=is_ledger_duplicate,
+                statuses={},
+                denied=[],
+                observed_routes=[],
+                observed_tickets=list(obs_ticket_ids),
+                mandates=[],
+                mandate_failed_routes=[],
+            )
+
+        evaluation = route_engine.evaluate(envelope)
+        try:
+            _get_audit_store().record_evaluation(evaluation, event_id_override=persisted_event_id)
+        except Exception as audit_exc:  # noqa: BLE001
+            print(
+                f"{log_prefix} failed to record route audit for {persisted_event_id}: {audit_exc}",
+                file=sys.stderr,
+            )
+
+        extra_vars_by_route: dict[str, dict[str, str]] = {}
+        issued_mandates: list[Mandate] = []
+        dispatchable_matches: list[MatchedRoute] = []
+        mandate_failed_routes: list[str] = []
+        if evaluation.matched:
+            try:
+                t_store = _get_ticket_store()
+                existing_for_event = t_store.list_mandates(
+                    trigger_event_id=persisted_event_id,
+                    limit=50,
+                )
+            except Exception as store_exc:  # noqa: BLE001 - fail closed without Mandate
+                print(
+                    f"{log_prefix} failed to access ticket store for mandate issuance on "
+                    f"{persisted_event_id}: {store_exc}",
+                    file=sys.stderr,
+                )
+                mandate_failed_routes.extend(m.route_code for m in evaluation.matched)
+            else:
+                for matched in evaluation.matched:
+                    try:
+                        reuse = next(
+                            (
+                                m
+                                for m in existing_for_event
+                                if m.route_code == matched.route_code
+                                and m.target_pjob == matched.pjob_code
+                            ),
+                            None,
+                        )
+                        if reuse is not None:
+                            mandate = reuse
+                        else:
+                            _, mandate = t_store.ensure_authorized_ticket_and_mandate(
+                                thread_key=envelope.thread_key,
+                                granted_by=envelope.actor,
+                                trigger_event_id=persisted_event_id,
+                                route_code=matched.route_code,
+                                target_pjob=matched.pjob_code,
+                                scope=_build_mandate_scope(matched, envelope),
+                            )
+                    except Exception as mandate_exc:  # noqa: BLE001 - fail closed per route
+                        print(
+                            f"{log_prefix} failed to issue mandate for route "
+                            f"'{matched.route_code}' on {persisted_event_id}: {mandate_exc}",
+                            file=sys.stderr,
+                        )
+                        mandate_failed_routes.append(matched.route_code)
+                        continue
+                    issued_mandates.append(mandate)
+                    dispatchable_matches.append(matched)
+                    extra_vars_by_route[matched.route_code] = {
+                        "mandate_id": mandate.mandate_id,
+                        "ticket_id": mandate.ticket_id,
+                        "trigger_event_id": persisted_event_id,
+                    }
+
+        event = envelope_to_pr_labeled_event(envelope)
+        if event is not None and on_event and dispatchable_matches:
+            on_event(event)
+
+        statuses = dispatch_matched_routes(
+            envelope,
+            dispatchable_matches,
+            dispatcher=dispatcher,
+            event_id_override=persisted_event_id,
+            extra_vars_by_route=extra_vars_by_route,
+            ledger_duplicate=is_ledger_duplicate,
+            dispatch_db_path=db_path,
+            force_persistent_dedup=force_persistent_dedup,
+        )
+        return IngestOutcome(
+            event_id=persisted_event_id,
+            ledger_duplicate=is_ledger_duplicate,
+            statuses=statuses,
+            denied=[d.route_code for d in evaluation.denied],
+            observed_routes=[o.route_code for o in evaluation.observed],
+            observed_tickets=[],
+            mandates=[m.mandate_id for m in issued_mandates],
+            mandate_failed_routes=mandate_failed_routes,
+        )
+
+    event = envelope_to_pr_labeled_event(envelope)
+    if event is None:
+        return IngestOutcome(
+            event_id=persisted_event_id,
+            ledger_duplicate=is_ledger_duplicate,
+            statuses={},
+            denied=[],
+            observed_routes=[],
+            observed_tickets=[],
+            mandates=[],
+            mandate_failed_routes=[],
+        )
+
+    if on_event:
+        on_event(event)
+    routes = pjob_routes or []
+    if dispatcher is not None:
+        statuses = enqueue_pjobs(event, routes, dispatcher)
+    else:
+        statuses = trigger_pjobs(event, routes)
+    return IngestOutcome(
+        event_id=persisted_event_id,
+        ledger_duplicate=is_ledger_duplicate,
+        statuses=statuses,
+        denied=[],
+        observed_routes=[],
+        observed_tickets=[],
+        mandates=[],
+        mandate_failed_routes=[],
+    )
 
 
 def _is_loopback_address(host: Optional[str]) -> bool:
@@ -894,184 +1156,55 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, ignored_body)
                 return
 
-            persisted_event_id = envelope.event_id
-            is_ledger_duplicate = False
-            try:
-                record_res = self._resolve_event_ledger().record(envelope)
-                if record_res.is_duplicate:
-                    is_ledger_duplicate = True
-                    if record_res.existing_event_id:
-                        persisted_event_id = record_res.existing_event_id
-            except Exception as ledger_exc:  # noqa: BLE001 - ledger failure must not block delivery
-                print(
-                    f"[webhook] failed to record event {envelope.event_id} to ledger: {ledger_exc}",
-                    file=sys.stderr,
-                )
+            outcome = ingest_normalized_envelope(
+                envelope,
+                event_ledger=self._resolve_event_ledger(),
+                route_engine=self.route_engine,
+                route_audit_store=self.route_audit_store,
+                ticket_store=self.ticket_store,
+                dispatcher=self.dispatcher,
+                pjob_routes=self.pjob_routes,
+                on_event=self.on_event,
+                classify_subscription_fn=self._classify_thread_subscription,
+                resolve_audit_store_fn=self._resolve_route_audit_store,
+                resolve_ticket_store_fn=self._resolve_ticket_store,
+                fail_on_ledger_error=False,
+                force_persistent_dedup=False,
+                log_prefix="[webhook]",
+            )
 
             if self.route_engine is not None:
-                # Permission boundary (#321): if this thread is subscribed exclusively
-                # in observe mode across open Tickets, keep the event in the ledger for
-                # Ticket projection context and suppress write PJob execution.
-                # Fail closed if subscription classification cannot be read so an
-                # observe-only thread can never fall through to write-PJob dispatch.
-                try:
-                    auth_ticket_ids, obs_ticket_ids = self._classify_thread_subscription(
-                        envelope.thread_key
-                    )
-                except Exception as ticket_exc:  # noqa: BLE001 - permission gate must fail closed
-                    print(
-                        f"[webhook] failed to inspect ticket subscriptions for "
-                        f"{envelope.thread_key}: {ticket_exc}",
-                        file=sys.stderr,
-                    )
+                if outcome.error:
+                    self._send_json(200, {"triggered": [], "error": outcome.error})
+                    return
+                if outcome.observed_tickets:
                     self._send_json(
                         200,
-                        {"triggered": [], "error": "ticket_classification_failed"},
+                        {"triggered": [], "observed_tickets": outcome.observed_tickets},
                     )
                     return
-
-                if obs_ticket_ids and not auth_ticket_ids:
-                    try:
-                        self._resolve_route_audit_store().record_decision(
-                            event_id=persisted_event_id,
-                            route_code=None,
-                            decision="observed_only",
-                            reason=(
-                                f"thread '{envelope.thread_key}' is observe-only for ticket(s): "
-                                + ", ".join(obs_ticket_ids)
-                            ),
-                            actor=envelope.actor,
-                            target_pjob=None,
-                        )
-                    except Exception as audit_exc:  # noqa: BLE001
-                        print(
-                            f"[webhook] failed to record observe audit for {persisted_event_id}: "
-                            f"{audit_exc}",
-                            file=sys.stderr,
-                        )
-                    self._send_json(
-                        200,
-                        {"triggered": [], "observed_tickets": obs_ticket_ids},
-                    )
-                    return
-
-                evaluation = self.route_engine.evaluate(envelope)
-                try:
-                    self._resolve_route_audit_store().record_evaluation(
-                        evaluation, event_id_override=persisted_event_id
-                    )
-                except Exception as audit_exc:  # noqa: BLE001
-                    print(
-                        f"[webhook] failed to record route audit for {persisted_event_id}: "
-                        f"{audit_exc}",
-                        file=sys.stderr,
-                    )
-
-                extra_vars_by_route: dict[str, dict[str, str]] = {}
-                issued_mandates: list[Mandate] = []
-                dispatchable_matches: list[MatchedRoute] = []
-                mandate_failed_routes: list[str] = []
-                if evaluation.matched:
-                    try:
-                        t_store = self._resolve_ticket_store()
-                        existing_for_event = t_store.list_mandates(
-                            trigger_event_id=persisted_event_id,
-                            limit=50,
-                        )
-                    except Exception as store_exc:  # noqa: BLE001 - fail closed without Mandate
-                        print(
-                            f"[webhook] failed to access ticket store for mandate issuance on "
-                            f"{persisted_event_id}: {store_exc}",
-                            file=sys.stderr,
-                        )
-                        mandate_failed_routes.extend(m.route_code for m in evaluation.matched)
-                    else:
-                        for matched in evaluation.matched:
-                            try:
-                                reuse = next(
-                                    (
-                                        m
-                                        for m in existing_for_event
-                                        if m.route_code == matched.route_code
-                                        and m.target_pjob == matched.pjob_code
-                                    ),
-                                    None,
-                                )
-                                if reuse is not None:
-                                    mandate = reuse
-                                else:
-                                    _, mandate = t_store.ensure_authorized_ticket_and_mandate(
-                                        thread_key=envelope.thread_key,
-                                        granted_by=envelope.actor,
-                                        trigger_event_id=persisted_event_id,
-                                        route_code=matched.route_code,
-                                        target_pjob=matched.pjob_code,
-                                        scope=_build_mandate_scope(matched, envelope),
-                                    )
-                            except Exception as mandate_exc:  # noqa: BLE001 - fail closed per route
-                                print(
-                                    f"[webhook] failed to issue mandate for route "
-                                    f"'{matched.route_code}' on {persisted_event_id}: "
-                                    f"{mandate_exc}",
-                                    file=sys.stderr,
-                                )
-                                mandate_failed_routes.append(matched.route_code)
-                                continue
-                            issued_mandates.append(mandate)
-                            dispatchable_matches.append(matched)
-                            extra_vars_by_route[matched.route_code] = {
-                                "mandate_id": mandate.mandate_id,
-                                "ticket_id": mandate.ticket_id,
-                                "trigger_event_id": persisted_event_id,
-                            }
-
-                event = envelope_to_pr_labeled_event(envelope)
-                if event is not None and self.on_event and dispatchable_matches:
-                    self.on_event(event)
-                dispatch_db = (
-                    self.event_ledger.db_path
-                    if self.event_ledger is not None
-                    else get_events_db_path()
-                )
-                statuses = dispatch_matched_routes(
-                    envelope,
-                    dispatchable_matches,
-                    dispatcher=self.dispatcher,
-                    event_id_override=persisted_event_id,
-                    extra_vars_by_route=extra_vars_by_route,
-                    ledger_duplicate=is_ledger_duplicate,
-                    dispatch_db_path=dispatch_db,
-                )
-                body: dict = {"triggered": list(statuses.keys())}
-                if statuses:
-                    body["statuses"] = statuses
-                if evaluation.denied:
-                    body["denied"] = [d.route_code for d in evaluation.denied]
-                if evaluation.observed:
-                    body["observed_routes"] = [o.route_code for o in evaluation.observed]
-                if mandate_failed_routes:
-                    body["skipped"] = mandate_failed_routes
+                body: dict = {"triggered": list(outcome.statuses.keys())}
+                if outcome.statuses:
+                    body["statuses"] = outcome.statuses
+                if outcome.denied:
+                    body["denied"] = outcome.denied
+                if outcome.observed_routes:
+                    body["observed_routes"] = outcome.observed_routes
+                if outcome.mandate_failed_routes:
+                    body["skipped"] = outcome.mandate_failed_routes
                     body["reason"] = "mandate_issuance_failed"
-                if self.ticket_store is not None and issued_mandates:
-                    body["mandates"] = [m.mandate_id for m in issued_mandates]
+                if self.ticket_store is not None and outcome.mandates:
+                    body["mandates"] = outcome.mandates
                 self._send_json(200, body)
                 return
 
-            event = envelope_to_pr_labeled_event(envelope)
-            if event is None:
-                self._send_json(200, {"event_id": persisted_event_id, "triggered": []})
+            if envelope_to_pr_labeled_event(envelope) is None:
+                self._send_json(200, {"event_id": outcome.event_id, "triggered": []})
                 return
 
-            if self.on_event:
-                self.on_event(event)
-            routes = self.pjob_routes or []
-            if self.dispatcher is not None:
-                statuses = enqueue_pjobs(event, routes, self.dispatcher)
-            else:
-                statuses = trigger_pjobs(event, routes)
-            body: dict = {"triggered": list(statuses.keys())}
-            if statuses:
-                body["statuses"] = statuses
+            body = {"triggered": list(outcome.statuses.keys())}
+            if outcome.statuses:
+                body["statuses"] = outcome.statuses
             self._send_json(200, body)
         except Exception as exc:  # noqa: BLE001 - never 500 to GitHub
             print(f"[webhook] error handling delivery: {exc}", file=sys.stderr)

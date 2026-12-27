@@ -48,6 +48,10 @@ github = "zima.providers.github:GitHubProvider"
 github = "zima.sources.github:GitHubWebhookSource"
 generic-webhook = "zima.sources.generic_webhook:GenericWebhookSource"
 
+# Built-in Pull polling event sources discovered via PollingSourceRegistry (zima/sources/registry.py).
+[project.entry-points."zima.polling_sources"]
+file-jsonl = "zima.sources.file_jsonl:FileJsonlPollingSource"
+
 [dependency-groups]
 dev = [
     "pytest>=7.0",

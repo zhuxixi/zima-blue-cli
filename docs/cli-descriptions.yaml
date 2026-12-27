@@ -158,7 +158,7 @@ commands:
   "zima schedule validate":
     description: "Validate a Schedule"
   "zima serve":
-    description: "Unified cross-platform gateway hosting Webhook, smee, and Schedule"
+    description: "Unified cross-platform gateway hosting Webhook, Pull sources, smee, and Schedule"
   "zima serve logs":
     description: "Show background gateway logs"
   "zima serve start":
@@ -177,6 +177,18 @@ commands:
     description: "Inspect host OS service status, serve.env permissions, and /health"
   "zima service uninstall":
     description: "Stop, unregister, and remove the managed host OS service"
+  "zima source":
+    description: "Inspect, validate, dry-run poll, and manage Pull event sources and cursors"
+  "zima source list":
+    description: "List configured Pull sources, registered Push sources, and Pull plugins"
+  "zima source poll":
+    description: "Run a single poll cycle for a Pull source (supports --dry-run)"
+  "zima source reset-cursor":
+    description: "Reset or set a Pull source cursor and clear error backoff state"
+  "zima source show":
+    description: "Show details and persisted cursor state for a configured Pull source"
+  "zima source validate":
+    description: "Validate one or all declarative Pull source configurations"
   "zima ticket":
     description: "Inspect and manage Tickets, cross-thread subscriptions, and immutable Mandates"
   "zima ticket create":

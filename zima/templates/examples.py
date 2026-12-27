@@ -377,6 +377,26 @@ spec:
       head_sha: "{{ payload.head_sha }}"
 """
 
+SOURCE_EXAMPLE = """\
+apiVersion: zima.io/v1
+kind: Source
+metadata:
+  code: local-tickets
+  name: "Local Ticket Feed Poller"
+  description: "Poll new ticket events incrementally from a local JSONL file"
+spec:
+  enabled: true
+  driver: plugin
+  plugin: file-jsonl
+  intervalSeconds: 15
+  timeoutSeconds: 30
+  maxEventsPerPoll: 200
+  backoffBaseSeconds: 5
+  backoffMaxSeconds: 300
+  config:
+    path: /path/to/tickets.jsonl
+"""
+
 EXAMPLES = {
     "agent": {
         "my-agent": AGENT_EXAMPLE,
@@ -390,6 +410,17 @@ EXAMPLES = {
     "pjob": {"my-job": PJOB_EXAMPLE, "reviewer": REVIEWER_PJOB},
     "schedule": {"daily-32": SCHEDULE_EXAMPLE},
     "route": {"github-cr-route": ROUTE_EXAMPLE},
+    "source": {"local-tickets": SOURCE_EXAMPLE},
 }
 
-VALID_KINDS = {"Agent", "Workflow", "Variable", "Env", "PMG", "PJob", "Schedule", "Route"}
+VALID_KINDS = {
+    "Agent",
+    "Workflow",
+    "Variable",
+    "Env",
+    "PMG",
+    "PJob",
+    "Schedule",
+    "Route",
+    "Source",
+}

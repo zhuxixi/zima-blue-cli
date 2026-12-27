@@ -86,6 +86,7 @@ class TestExamplesStructure:
             "pjob": "PJob",
             "schedule": "Schedule",
             "route": "Route",
+            "source": "Source",
         }
         for example_yaml in EXAMPLES[kind].values():
             data = yaml.safe_load(example_yaml)
@@ -99,17 +100,37 @@ class TestExamplesCoverage:
 
     def test_examples_covers_all_six_kinds(self):
         """EXAMPLES dict must contain all entity kinds."""
-        expected = {"agent", "workflow", "variable", "env", "pmg", "pjob", "schedule", "route"}
+        expected = {
+            "agent",
+            "workflow",
+            "variable",
+            "env",
+            "pmg",
+            "pjob",
+            "schedule",
+            "route",
+            "source",
+        }
         assert set(EXAMPLES.keys()) == expected
 
     def test_valid_kinds_constant(self):
         """VALID_KINDS must be the correct set of kind strings."""
-        expected = {"Agent", "Workflow", "Variable", "Env", "PMG", "PJob", "Schedule", "Route"}
+        expected = {
+            "Agent",
+            "Workflow",
+            "Variable",
+            "Env",
+            "PMG",
+            "PJob",
+            "Schedule",
+            "Route",
+            "Source",
+        }
         assert VALID_KINDS == expected
 
     def test_valid_kinds_size(self):
         """VALID_KINDS must have the correct number of entries."""
-        assert len(VALID_KINDS) == 8
+        assert len(VALID_KINDS) == 9
 
 
 class TestAgentRoundTrip:

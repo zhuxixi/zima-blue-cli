@@ -31,6 +31,7 @@ from zima.events.envelope import EventEnvelope
 from zima.events.ledger import MAX_LIST_LIMIT, EventLedger, get_events_db_path
 from zima.execution.history import ExecutionHistory, _is_pid_alive
 from zima.models.route import RouteConfig
+from zima.models.source import SourceConfig
 from zima.observe.models import (
     EventFilter,
     EventSummary,
@@ -320,6 +321,32 @@ def _load_routes_readonly(config_dir: Path) -> tuple[list[RouteConfig], list[Rou
     return loaded, errors
 
 
+def _load_sources_readonly(config_dir: Path) -> dict[str, SourceConfig]:
+    """Read declarative Pull sources directly from ``configs/sources/*.yaml`` without any mkdir."""
+    sources_dir = config_dir / "sources"
+    if not sources_dir.is_dir():
+        return {}
+    try:
+        yaml_files = sorted(sources_dir.glob("*.yaml"))
+    except OSError:
+        return {}
+
+    loaded: dict[str, SourceConfig] = {}
+    for path in yaml_files:
+        try:
+            content = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(content)
+            if not isinstance(data, dict) or not data:
+                continue
+            src = SourceConfig.from_dict(data)
+            if src.validate():
+                continue
+            loaded[src.source_name] = src
+        except Exception:  # noqa: BLE001 - isolate corrupt source YAML in read-only mode
+            continue
+    return loaded
+
+
 def _read_optional_source_cursors(db_path: Path) -> dict[str, dict[str, Any]]:
     """Read optional ``source_cursors`` table (#350) strictly read-only if present."""
     if not db_path.exists():
@@ -362,9 +389,19 @@ def _read_optional_source_cursors(db_path: Path) -> dict[str, dict[str, Any]]:
                 name = str(row["source_name"]) if "source_name" in keys else ""
                 if not name:
                     continue
+                raw_errs = row["consecutive_errors"] if "consecutive_errors" in keys else 0
+                try:
+                    err_count = int(raw_errs) if raw_errs is not None else 0
+                except (TypeError, ValueError):
+                    err_count = 0
                 result[name] = {
                     "cursor": row["cursor"] if "cursor" in keys else None,
                     "last_poll_at": row["last_poll_at"] if "last_poll_at" in keys else None,
+                    "last_success_at": (
+                        row["last_success_at"] if "last_success_at" in keys else None
+                    ),
+                    "consecutive_errors": max(0, err_count),
+                    "next_poll_at": row["next_poll_at"] if "next_poll_at" in keys else None,
                     "last_error": str(row["last_error"] or "") if "last_error" in keys else "",
                 }
             return result
@@ -545,12 +582,16 @@ class ReadOnlyObserver:
                 if isinstance(item, dict) and item.get("name"):
                     health_pollers[str(item["name"])] = item
 
+        configured_pull_sources = _load_sources_readonly(self.config_dir)
+
         source_names: list[str] = []
         try:
             source_names = self._get_source_registry().list()
         except Exception:  # noqa: BLE001
             source_names = []
-        for extra_name in sorted(set(cursors_by_source) | set(health_pollers)):
+        for extra_name in sorted(
+            set(configured_pull_sources) | set(cursors_by_source) | set(health_pollers)
+        ):
             if extra_name not in source_names:
                 source_names.append(extra_name)
 
@@ -564,25 +605,41 @@ class ReadOnlyObserver:
 
             poller_meta = health_pollers.get(name, {})
             cursor_meta = cursors_by_source.get(name, {})
-            is_pull = bool(poller_meta) or bool(cursor_meta)
+            cfg_meta = configured_pull_sources.get(name)
+            is_pull = bool(poller_meta) or bool(cursor_meta) or (cfg_meta is not None)
             mode = str(poller_meta.get("mode") or ("pull" if is_pull else "push"))
             cursor = poller_meta.get("cursor", cursor_meta.get("cursor"))
             last_poll_at = poller_meta.get("last_poll_at", cursor_meta.get("last_poll_at"))
             last_error = redact_string(
                 str(poller_meta.get("last_error") or cursor_meta.get("last_error") or "")
             )
-            if last_error:
+            poller_status = str(poller_meta.get("status") or "").strip().lower()
+            if poller_status in {"active", "ready", "degraded", "error"}:
+                src_status = poller_status
+                if last_error and src_status not in {"degraded", "error"}:
+                    src_status = "error"
+            elif last_error:
                 src_status = "error"
+            elif is_pull:
+                src_status = "active" if (st.running and poller_meta.get("running")) else "ready"
             elif st.running and webhook_enabled:
                 src_status = "active"
             else:
                 src_status = "ready"
 
-            description = (
-                f"POST /webhook/{name}"
-                if mode == "push" and name != "github"
-                else ("POST /webhook (GitHub)" if name == "github" else f"pull ({name})")
-            )
+            if mode == "pull":
+                if cfg_meta is not None:
+                    drv = cfg_meta.driver.strip().lower()
+                    detail = f"plugin: {cfg_meta.plugin}" if drv == "plugin" else "cli"
+                    description = f"pull ({detail}, {cfg_meta.interval_seconds:g}s)"
+                elif poller_meta.get("driver"):
+                    description = f"pull ({poller_meta['driver']})"
+                else:
+                    description = f"pull ({name})"
+            elif name == "github":
+                description = "POST /webhook (GitHub)"
+            else:
+                description = f"POST /webhook/{name}"
             sources.append(
                 SourceSnapshot(
                     name=name,

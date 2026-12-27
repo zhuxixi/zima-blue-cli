@@ -1,0 +1,9 @@
+apiVersion: zima.io/v1
+kind: PJob
+metadata:
+  code: ticket-triage-pjob
+  name: "Ticket Triage PJob"
+  description: "Executes ticket triage for events fetched by ticket-feed"
+spec:
+  agent: ticket-triage-agent
+  workflow: ticket-triage-workflow

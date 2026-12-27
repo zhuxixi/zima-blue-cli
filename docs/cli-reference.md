@@ -1188,7 +1188,7 @@ zima schedule validate [OPTIONS] CODE
 
 ## `zima serve`
 
-Unified cross-platform gateway hosting Webhook, smee, and Schedule
+Unified cross-platform gateway hosting Webhook, Pull sources, smee, and Schedule
 
 **Usage**:
 
@@ -1202,6 +1202,7 @@ zima serve [OPTIONS] COMMAND [ARGS]...
 | `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
 | `repo` | `--repo` | TEXT | no | `` | — | yes | no |
 | `route` | `--route` | TEXT | no | `` | — | yes | no |
+| `poll_source` | `--poll-source` | TEXT | no | `` | — | yes | no |
 | `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
 | `port` | `--port` | INTEGER | no | `8765` | — | no | no |
 | `host` | `--host` | TEXT | no | `127.0.0.1` | — | no | no |
@@ -1241,6 +1242,7 @@ zima serve start [OPTIONS]
 | `pjob` | `--pjob` | TEXT | no | `` | — | yes | no |
 | `repo` | `--repo` | TEXT | no | `` | — | yes | no |
 | `route` | `--route` | TEXT | no | `` | — | yes | no |
+| `poll_source` | `--poll-source` | TEXT | no | `` | — | yes | no |
 | `smee_url` | `--smee-url` | TEXT | no | — | — | no | no |
 | `port` | `--port` | INTEGER | no | `8765` | — | no | no |
 | `secret` | `--secret` | TEXT | no | — | — | no | no |
@@ -1374,6 +1376,91 @@ zima service uninstall [OPTIONS]
 |---|---|---|---|---|---|---|---|
 | `platform` | `--platform` | TEXT | no | `auto` | — | no | no |
 | `name` | `--name` | TEXT | no | — | — | no | no |
+
+## `zima source`
+
+Inspect, validate, dry-run poll, and manage Pull event sources and cursors
+
+**Usage**:
+
+```text
+zima source COMMAND [ARGS]...
+```
+
+## `zima source list`
+
+List configured Pull sources, registered Push sources, and Pull plugins
+
+**Usage**:
+
+```text
+zima source list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima source poll`
+
+Run a single poll cycle for a Pull source (supports --dry-run)
+
+**Usage**:
+
+```text
+zima source poll [OPTIONS] CODE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | yes | — | — | no | no |
+| `dry_run` | `--dry-run` | BOOL | no | `false` | — | no | yes |
+| `route` | `--route` | TEXT | no | `` | — | yes | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima source reset-cursor`
+
+Reset or set a Pull source cursor and clear error backoff state
+
+**Usage**:
+
+```text
+zima source reset-cursor [OPTIONS] CODE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | yes | — | — | no | no |
+| `cursor` | `--cursor` | TEXT | no | — | — | no | no |
+
+## `zima source show`
+
+Show details and persisted cursor state for a configured Pull source
+
+**Usage**:
+
+```text
+zima source show [OPTIONS] CODE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | yes | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima source validate`
+
+Validate one or all declarative Pull source configurations
+
+**Usage**:
+
+```text
+zima source validate [CODE]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `code` | `CODE` | TEXT | no | — | — | no | no |
 
 ## `zima ticket`
 

@@ -1,0 +1,10 @@
+apiVersion: zima.io/v1
+kind: Agent
+metadata:
+  code: ticket-triage-agent
+  name: "Ticket Triage Agent"
+  description: "Agent used to triage polled internal tickets"
+spec:
+  type: claude
+  parameters:
+    model: sonnet

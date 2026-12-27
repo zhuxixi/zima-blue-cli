@@ -1,0 +1,20 @@
+apiVersion: zima.io/v1
+kind: Source
+metadata:
+  code: ticket-feed
+  name: "External Ticket Feed (CLI Pull)"
+  description: "Poll internal ticket JSON feed via the cross-language CLI/stdio JSONL v1 protocol"
+spec:
+  enabled: true
+  driver: cli
+  command:
+    - python3
+    - /path/to/examples/polling-source/poll-tickets.py
+  intervalSeconds: 15
+  timeoutSeconds: 20
+  maxEventsPerPoll: 100
+  maxOutputBytes: 4194304
+  backoffBaseSeconds: 5
+  backoffMaxSeconds: 300
+  config:
+    feed_file: /tmp/zima-demo-tickets.json
