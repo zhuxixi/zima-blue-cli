@@ -210,9 +210,16 @@ sys.exit(0)
         script.write_text(
             f"""
 import subprocess, sys
-kwargs = {{"start_new_session": True}} if sys.platform != "win32" else {{
-    "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-}}
+kwargs = (
+    {{"start_new_session": True}}
+    if sys.platform != "win32"
+    else {{
+        "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+        "close_fds": False,
+        "stdout": sys.stdout,
+        "stderr": sys.stderr,
+    }}
+)
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(25)"], **kwargs)
 with open({str(pid_file)!r}, "w", encoding="utf-8") as fh:
     fh.write(str(child.pid))
