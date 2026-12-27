@@ -528,3 +528,112 @@ class TestTuiQueueAndPjobs:
                 await pilot.press("q")
 
         asyncio.run(_scenario())
+
+    def test_keystroke_filtering_does_not_trigger_synchronous_observer_scans(
+        self, isolated_zima_home: Path, monkeypatch
+    ):
+        db_path = get_events_db_path(isolated_zima_home)
+        ledger = EventLedger(db_path=db_path)
+        ledger.record(
+            EventEnvelope.create(
+                source="github",
+                event_type="pull_request.labeled",
+                thread_key="github:pr:owner/repo#50",
+                actor="elling",
+                idempotency_key="gh:keystroke:50",
+                occurred_at=now_utc_iso(),
+                payload={"repo": "owner/repo", "pr_number": 50},
+            )
+        )
+        t_store = TicketStore(db_path=db_path)
+        t_store.create_ticket("Alpha ticket", ticket_id="tkt_alpha")
+        t_store.create_ticket("Beta ticket", ticket_id="tkt_beta")
+
+        q_store = DispatchQueueStore(db_path=db_path)
+        q_store.enqueue(thread_key="github:pr:owner/repo#50", pjob_code="alpha-job")
+        q_store.enqueue(thread_key="github:pr:owner/repo#51", pjob_code="beta-job")
+
+        hist = ExecutionHistory(zima_home=isolated_zima_home)
+        hist.write_runtime_state(
+            "alpha-job",
+            "ex-a",
+            {
+                "execution_id": "ex-a",
+                "pjob_code": "alpha-job",
+                "status": "success",
+                "started_at": now_utc_iso(),
+            },
+        )
+        hist.write_runtime_state(
+            "beta-job",
+            "ex-b",
+            {
+                "execution_id": "ex-b",
+                "pjob_code": "beta-job",
+                "status": "success",
+                "started_at": now_utc_iso(),
+            },
+        )
+
+        observer = ReadOnlyObserver(
+            zima_home=isolated_zima_home,
+            gateway_status_fn=lambda **_kw: GatewayStatus(
+                running=False, host="127.0.0.1", port=8765
+            ),
+        )
+
+        async def _scenario() -> None:
+            tui = ZimaObserveApp(observer, initial_tab="queue", auto_refresh=False)
+            async with tui.run_test(size=(140, 42)) as pilot:
+                await pilot.pause()
+
+                scan_calls: list[str] = []
+                monkeypatch.setattr(
+                    observer,
+                    "get_queue_and_jobs_snapshot",
+                    lambda **_kw: scan_calls.append("queue"),
+                )
+                monkeypatch.setattr(
+                    observer,
+                    "list_events",
+                    lambda *_a, **_kw: scan_calls.append("events"),
+                )
+                monkeypatch.setattr(
+                    observer,
+                    "list_tickets",
+                    lambda *_a, **_kw: scan_calls.append("tickets"),
+                )
+
+                # Type in Queue filter -> must filter cached snapshot with ZERO disk/SQLite scans
+                await pilot.press("slash")
+                for ch in "alpha":
+                    await pilot.press(ch)
+                await pilot.press("enter")
+                await pilot.pause()
+                assert [t.pjob_code for t in tui._queue_tasks] == ["alpha-job"]
+                assert [j.pjob_code for j in tui._pjobs] == ["alpha-job"]
+
+                # Type in Tickets filter -> ZERO scans
+                await pilot.press("3")
+                await pilot.pause()
+                await pilot.press("slash")
+                for ch in "beta":
+                    await pilot.press(ch)
+                await pilot.press("enter")
+                await pilot.pause()
+                assert [t.ticket_id for t in tui._tickets] == ["tkt_beta"]
+
+                # Type in Events filter -> ZERO scans
+                await pilot.press("2")
+                await pilot.pause()
+                await pilot.press("slash")
+                for ch in "elling":
+                    await pilot.press(ch)
+                await pilot.press("enter")
+                await pilot.pause()
+                assert len(tui._events) == 1
+
+                assert scan_calls == []
+                await pilot.press("q")
+
+        asyncio.run(_scenario())

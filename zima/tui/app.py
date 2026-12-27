@@ -17,6 +17,7 @@ from textual.worker import get_current_worker
 from zima.observe.formatters import format_duration
 from zima.observe.models import (
     DispatchTask,
+    EventFilter,
     EventSummary,
     GatewaySnapshot,
     LivePJobItem,
@@ -25,7 +26,7 @@ from zima.observe.models import (
     TicketDetailSnapshot,
     TicketListItem,
 )
-from zima.observe.service import ReadOnlyObserver, parse_event_filter_query
+from zima.observe.service import ReadOnlyObserver, filter_events, parse_event_filter_query
 from zima.tui.render import (
     render_gateway_overview,
     render_pjob_log_detail,
@@ -200,16 +201,20 @@ class ZimaObserveApp(App[None]):
         self._last_gateway: Optional[GatewaySnapshot] = None
         self._last_refreshed_at: str = ""
 
+        self._all_events: list[EventSummary] = []
         self._events: list[EventSummary] = []
         self._events_db_exists: bool = False
         self._selected_event_id: Optional[str] = None
         self._last_route_debug: Optional[RouteDebugResult] = None
 
+        self._all_tickets: list[TicketListItem] = []
         self._tickets: list[TicketListItem] = []
         self._tickets_db_exists: bool = False
         self._selected_ticket_id: Optional[str] = None
         self._last_ticket_detail: Optional[TicketDetailSnapshot] = None
 
+        self._all_queue_tasks: list[DispatchTask] = []
+        self._all_pjobs: list[LivePJobItem] = []
         self._queue_tasks: list[DispatchTask] = []
         self._pjobs: list[LivePJobItem] = []
         self._pjob_by_row_key: dict[str, LivePJobItem] = {}
@@ -345,11 +350,10 @@ class ZimaObserveApp(App[None]):
     ) -> _RefreshBundle:
         snap = filters if filters is not None else self._capture_filter_snapshot()
         gateway = self._observer.get_gateway_snapshot()
-        ev_filter = parse_event_filter_query(snap.events)
-        events, ev_db_exists = self._observer.list_events(ev_filter)
-        tickets, tkt_db_exists = self._observer.list_tickets(query=snap.tickets)
+        events, ev_db_exists = self._observer.list_events(EventFilter(limit=200))
+        tickets, tkt_db_exists = self._observer.list_tickets(query="")
         queue_jobs = self._observer.get_queue_and_jobs_snapshot(
-            query=snap.queue,
+            query="",
             gateway_health=gateway.health_raw if gateway.running else None,
         )
         refreshed_at = datetime.now().strftime("%H:%M:%S")
@@ -394,7 +398,7 @@ class ZimaObserveApp(App[None]):
             return
 
     def _redraw_status_bar(self) -> None:
-        if self._last_gateway is None or not self.is_running or not self.is_mounted:
+        if self._last_gateway is None or not self.is_running:
             return
         try:
             self.query_one("#status-bar", Static).update(
@@ -415,8 +419,8 @@ class ZimaObserveApp(App[None]):
         *,
         from_background: bool = False,
     ) -> None:
-        # Guard against unmounted/closing app or stale background refreshes.
-        if not self.is_running or not self.is_mounted:
+        # Guard against closing app or stale background refreshes.
+        if not self.is_running:
             return
         if from_background and (self._paused or bundle.generation != self._filter_generation):
             return
@@ -434,29 +438,82 @@ class ZimaObserveApp(App[None]):
             self._populate_sources_table(bundle.gateway)
 
             # 2. Events & Route Debugger
-            self._events = bundle.events
+            self._all_events = list(bundle.events)
             self._events_db_exists = bundle.events_db_exists
-            self._populate_events_table()
-            self._refresh_selected_event_detail()
+            self._apply_events_filter(force_detail=True)
 
             # 3. Tickets & Projection
-            self._tickets = bundle.tickets
+            self._all_tickets = list(bundle.tickets)
             self._tickets_db_exists = bundle.tickets_db_exists
-            self._populate_tickets_table()
-            self._refresh_selected_ticket_detail()
+            self._apply_tickets_filter(force_detail=True)
 
             # 4. Queue & Live PJobs
-            self._queue_tasks = list(bundle.queue_jobs.tasks)
-            self._pjobs = list(bundle.queue_jobs.recent_pjobs)
+            self._all_queue_tasks = list(bundle.queue_jobs.tasks)
+            self._all_pjobs = list(bundle.queue_jobs.recent_pjobs)
             self._gateway_log_tail = bundle.queue_jobs.gateway_log_tail
             self.query_one("#queue-summary-box", Static).update(
                 render_queue_summary(bundle.queue_jobs)
             )
-            self._populate_queue_tables()
-            self._refresh_selected_queue_log_detail()
+            self._apply_queue_filter(force_detail=True)
         except NoMatches:
             # Screen tore down concurrently during quit.
             return
+
+    def _apply_events_filter(self, *, force_detail: bool = False) -> None:
+        prev_selected = self._selected_event_id
+        ev_filter = parse_event_filter_query(self._events_filter_raw)
+        self._events = filter_events(self._all_events, ev_filter)
+        self._populate_events_table()
+        if (
+            force_detail
+            or self._selected_event_id != prev_selected
+            or self._selected_event_id is None
+        ):
+            self._refresh_selected_event_detail()
+
+    def _apply_tickets_filter(self, *, force_detail: bool = False) -> None:
+        prev_selected = self._selected_ticket_id
+        q = self._tickets_filter_raw.strip().lower()
+        if q:
+            self._tickets = [
+                t for t in self._all_tickets if q in f"{t.ticket_id} {t.title} {t.status}".lower()
+            ]
+        else:
+            self._tickets = list(self._all_tickets)
+        self._populate_tickets_table()
+        if (
+            force_detail
+            or self._selected_ticket_id != prev_selected
+            or self._selected_ticket_id is None
+        ):
+            self._refresh_selected_ticket_detail()
+
+    def _apply_queue_filter(self, *, force_detail: bool = False) -> None:
+        prev_task = self._selected_task_id
+        prev_pjob = self._selected_pjob_identity
+        q = self._queue_filter_raw.strip().lower()
+        if q:
+            self._queue_tasks = [
+                t
+                for t in self._all_queue_tasks
+                if q
+                in f"{t.task_id} {t.status} {t.pjob_code} {t.thread_key} {t.last_error}".lower()
+            ]
+            self._pjobs = [
+                j
+                for j in self._all_pjobs
+                if q in f"{j.pjob_code} {j.execution_id} {j.status} {j.agent} {j.workflow}".lower()
+            ]
+        else:
+            self._queue_tasks = list(self._all_queue_tasks)
+            self._pjobs = list(self._all_pjobs)
+        self._populate_queue_tables()
+        if (
+            force_detail
+            or self._selected_task_id != prev_task
+            or self._selected_pjob_identity != prev_pjob
+        ):
+            self._refresh_selected_queue_log_detail()
 
     def _populate_sources_table(self, gateway: GatewaySnapshot) -> None:
         table = self.query_one("#sources-table", DataTable)
@@ -731,34 +788,17 @@ class ZimaObserveApp(App[None]):
             self._refresh_selected_queue_log_detail()
 
     def on_input_changed(self, event: Input.Changed) -> None:
+        # Filter the latest refreshed snapshot in memory so keystrokes perform zero disk/SQLite scans.
         self._filter_generation += 1
         if event.input.id == "events-filter":
             self._events_filter_raw = event.value
-            ev_filter = parse_event_filter_query(self._events_filter_raw)
-            self._events, self._events_db_exists = self._observer.list_events(ev_filter)
-            self._populate_events_table()
-            self._refresh_selected_event_detail()
+            self._apply_events_filter(force_detail=False)
         elif event.input.id == "tickets-filter":
             self._tickets_filter_raw = event.value
-            self._tickets, self._tickets_db_exists = self._observer.list_tickets(
-                query=self._tickets_filter_raw
-            )
-            self._populate_tickets_table()
-            self._refresh_selected_ticket_detail()
+            self._apply_tickets_filter(force_detail=False)
         elif event.input.id == "queue-filter":
             self._queue_filter_raw = event.value
-            snap = self._observer.get_queue_and_jobs_snapshot(
-                query=self._queue_filter_raw,
-                gateway_health=(
-                    self._last_gateway.health_raw
-                    if self._last_gateway is not None and self._last_gateway.running
-                    else None
-                ),
-            )
-            self._queue_tasks = list(snap.tasks)
-            self._pjobs = list(snap.recent_pjobs)
-            self._populate_queue_tables()
-            self._refresh_selected_queue_log_detail()
+            self._apply_queue_filter(force_detail=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self._focus_table_for_tab(self._active_tab_id())
