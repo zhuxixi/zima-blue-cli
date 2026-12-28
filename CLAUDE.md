@@ -57,9 +57,9 @@ uv run python scripts/cleanup.py --auto
 
 ## Architecture
 
-### Configuration Entity System (7 + 1 types)
+### Configuration Entity System (8 + 1 types)
 
-The core design is composability through eight YAML-based configuration types:
+The core design is composability through nine YAML-based configuration types:
 
 | Entity | Model | Purpose |
 |--------|-------|---------|
@@ -71,13 +71,14 @@ The core design is composability through eight YAML-based configuration types:
 | **PJob** | `PJobConfig` | **Execution layer** — composes all above into a runnable job |
 | **Schedule** | `ScheduleConfig` | **Daemon scheduling** — 32-cycle PJob scheduling with stages |
 | **Route** | `RouteConfig` | **Event routing** — declarative match rules, fail-closed actor allow-list, and PJob variable mapping (#319) |
+| **Source** | `SourceConfig` | **Pull event source** — declarative polling (plugin/CLI drivers, interval/backoff caps, persistent cursor) (#350) |
 
 **Resolution precedence** (highest to lowest): PJob runtime overrides → PJob explicit refs → Agent defaults → System defaults.
 
 ### Key Layers
 
 - **`zima/cli.py`** — Typer CLI entry point. Registers subcommand groups. Has Windows UTF-8 fix.
-- **`zima/commands/`** — CLI subcommand implementations (`agent`, `workflow`, `variable`, `env`, `pmg`, `pjob`, `schedule`, `daemon`, `webhook-server`, `serve`, `service`, `events`, `queue`, `route`, `ticket`, `ui`).
+- **`zima/commands/`** — CLI subcommand implementations (`agent`, `workflow`, `variable`, `env`, `pmg`, `pjob`, `schedule`, `daemon`, `webhook-server`, `serve`, `service`, `events`, `queue`, `route`, `source`, `ticket`, `ui`).
 - **`zima/config/manager.py`** — `ConfigManager`: unified CRUD for all config types. Single class handles create/read/update/delete/list for every entity kind via `KINDS` set.
 - **`zima/models/`** — Dataclasses for each entity. `BaseConfig` provides common YAML load/save. `Metadata` has code/name/description.
 - **`zima/execution/executor.py`** — `PJobExecutor`: resolves ConfigBundle (agent+workflow+variable+env+pmg), renders template, builds command, executes subprocess, runs postExec actions.
@@ -95,13 +96,13 @@ The core design is composability through eight YAML-based configuration types:
 - **`zima/execution/secret_resolver.py`** — `SecretResolver` + env export; subprocess/IO moved out of `zima.models`.
 - **`zima/execution/template_renderer.py`** — `render_workflow_template` / `validate_template_syntax`; jinja2 moved out of `zima.models`.
 - **`zima/review/parser.py`** — `ReviewParser`: parses `<zima-review>` XML blocks from agent stdout into structured review results.
-- **`zima/sources/`** — `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), built-in GitHub Webhook / `scan_pr` adapters (`github.py`, #316), and `GenericWebhookSource` (`generic_webhook.py`, HMAC-SHA256 + ±300s replay guard + `POST /webhook/<source_name>`, #322).
-- **`zima/events/`** — `EventEnvelope` (`envelope.py`) and SQLite WAL `EventLedger` (`ledger.py`, `ZIMA_HOME/events.db`), inspected via `zima events` (#315).
+- **`zima/sources/`** — Push: `EventSource` ABC (`base.py`), entry-point `SourceRegistry` (`registry.py`, group `zima.event_sources`), built-in GitHub Webhook / `scan_pr` adapters (`github.py`, #316), `GenericWebhookSource` (`generic_webhook.py`, HMAC-SHA256 + ±300s replay guard + `POST /webhook/<source_name>`, #322). Pull (#350): `PollingSource` ABC + pure CLI/stdio JSONL v1 codec (`polling.py`), `zima.polling_sources` entry-point registry (built-in `file-jsonl`), and `cursor_store.py` (cursors + backoff health persisted in events.db `source_cursors`).
+- **`zima/events/`** — `EventEnvelope` (`envelope.py`) and SQLite WAL `EventLedger` (`ledger.py`, `ZIMA_HOME/events.db`), inspected via `zima events` (#315); `semantic.py` is the source-agnostic `zima.semantic/v1` projection contract (fields under `payload["semantic"]`, shared by tickets/projection/webhook/observe/CLI, offline-validated via `zima events validate-contract`, #351).
 - **`zima/queue/`** — `DispatchQueueStore` (`store.py`) and `DispatchWorker` (`dispatcher.py`: global concurrency cap + per-`thread_key` serialization), inspected via `zima queue` (#317).
 - **`zima/router/`** — `RouteEngine` (`engine.py`: priority matching + fail-closed actor allow-list) and `RouteAuditStore` (`audit.py`: `route_audits`), inspected via `zima route` (#319).
 - **`zima/projection/`** — Read-only `ThreadProjector` (`projector.py`: secret redaction, strict UTF-8 byte caps, `thread-context.{md,json}` & cross-thread `ticket-context.{md,json}` injection), inspected via `zima events thread` / `zima ticket show --context` (#320, #321).
-- **`zima/tickets/`** — `TicketStore` (`store.py`: `Ticket`, `ticket_threads` `observe`/`authorize`, Python frozen + SQLite trigger immutable `Mandate`, `mandate_executions` audit), managed via `zima ticket` (#321).
-- **`zima/serve/`** — Unified cross-platform gateway (`runtime.py` `GatewayConfig`/`run_gateway`, `process.py` self-hosted background start/stop/status/logs + PID identity check, `healthcheck.py` container probe, `service.py` Linux `systemd --user` & macOS `launchd` thin wrappers; #312–#314).
+- **`zima/tickets/`** — `TicketStore` (`store.py`: `Ticket`, `ticket_threads` `observe`/`authorize`, Python frozen + SQLite trigger immutable `Mandate`, `mandate_executions` audit; cross-channel correlation via semantic `correlation_keys` with source-namespace anti-squatting, #351), managed via `zima ticket` (#321).
+- **`zima/serve/`** — Unified cross-platform gateway (`runtime.py` `GatewayConfig`/`run_gateway`, `process.py` self-hosted background start/stop/status/logs + PID identity check, `healthcheck.py` container probe, `service.py` Linux `systemd --user` & macOS `launchd` thin wrappers; #312–#314; `poller.py` `PollingManager` runs Pull sources enabled via `--poll-source`, #350).
 - **`zima/observe/`** — Reusable, UI-framework-free read-only query and ViewModel aggregation layer (`models.py`, `service.py` `ReadOnlyObserver`, `formatters.py`) shared by the TUI and future Web Console (#348).
 - **`zima/tui/`** — Optional Textual read-only observation console (`app.py` `ZimaObserveApp`, `render.py` markup-safe Rich `Text` renderers) installed via `zima-blue-cli[tui]` and launched by `zima ui` (#348).
 - **`zima/providers/github.py`** — `GitHubProvider`: wraps `gh` CLI for label add/remove, comment post, PR diff fetch.
@@ -140,7 +141,7 @@ zima pjob run <code>
 
 ```
 ~/.zima/
-├── configs/{agents,workflows,variables,envs,pmgs,pjobs,schedules,routes}/   # YAML configs
+├── configs/{agents,workflows,variables,envs,pmgs,pjobs,schedules,routes,sources}/   # YAML configs
 ├── serve/                     # Unified gateway runtime (serve.pid, serve.log, scheduler/) (#312)
 ├── daemon/                    # Legacy daemon runtime (PID, state, logs, history)
 │   ├── daemon.pid
@@ -151,7 +152,7 @@ zima pjob run <code>
 │   └── pjobs/                # PJob working dirs (prompt.md, thread-context.{md,json}, ticket-context.{md,json}, mandate-summary.md)
 ├── state/
 │   └── failure-guard/       # Failure-guard streak/cooldown state per target (#202, #318)
-├── events.db                 # SQLite WAL ledger, dispatch_queue, route_audits, tickets/mandates, webhook_dispatches (#315–#322)
+├── events.db                 # SQLite WAL ledger, dispatch_queue, route_audits, tickets/mandates, webhook_dispatches, source_cursors (#315–#322, #350)
 └── history/
     ├── pjobs.json           # Execution history (per-PJob records, max 100 each)
     └── pjobs/<code>/<execution_id>.json   # Runtime state files (per-execution, written at start + updated on completion)
@@ -226,8 +227,8 @@ To add a new **Configuration Entity**:
 ### Architecture Governance (dependency direction)
 
 - `.arch-governance.yml` 是依赖方向的单一事实源；改它而非 `.importlinter`（后者由前者生成，CI 的 `uv run lint-imports` 读它），详见 ADR-005
-- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`serve`→`daemon_runner|webhook`→`queue`→`event_router`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`projection`→`tickets`→`sources`→`events`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
-- `zima.models` 是框架无关的领域核（最内层）：禁止 import `subprocess`/`jinja2`/`requests`/`typer`/`rich`（`yaml`/`platform` 刻意不禁）
+- 分层是细粒度线性序（外/IO 层 → 内/领域层：`__main__`→`cli`→`commands`→`tui`→`observe`→`serve`→`daemon_runner|webhook`→`queue`→`event_router`→`core`→`providers`→`scenes`→`templates`→`execution`→`review`→`projection`→`tickets`→`sources`→`events`→`config`→`actions`→`models`→`utils`）；外层可 import 内层，反向即违规
+- `zima.models` 是框架无关的领域核（最内层）：禁止 import `subprocess`/`jinja2`/`requests`/`typer`/`rich`/`textual`（`yaml`/`platform` 刻意不禁）
 - 框架 IO 走 `zima/execution` 适配层（`secret_resolver.py` 解密钥、`template_renderer.py` 渲染 jinja2）；`models` 经 `models/ports.py` 的 `ConfigStore` Protocol 依赖抽象，不直接依赖具体 `ConfigManager`
 - 内置 github provider 走 entry-point（`pyproject.toml` 的 `zima.action_providers`）注册，`actions` 层不 import `providers`
 
@@ -265,7 +266,7 @@ Polling-path executions (daemon, no `head_sha` pin) collapse into a `--nohead` b
 - Kimi agent 调用 `kimi`（Kimi Code CLI）二进制（旧名 `kimi-cli` 已废弃，0.5.5 迁移），运行 Kimi PJob 前需确保 `kimi` 在 PATH 中
 - pi agent 调用 `pi`（pi-coding-agent）二进制，运行 pi PJob 前需确保 `pi` 在 PATH 中；pi 用 `--mode` 而非 `--output-format` 控制输出格式，`--thinking max` 默认深度思考，prompt 经 stdin pipe 传入（同 claude）
 - agy agent 通过内置 `python -m zima.execution.agy_wrapper` 将 stdin prompt 转为 `agy -p <prompt>`（遵循单 argv 字节上限：POSIX 124 KiB / Windows 28 KiB），运行前需确保 `agy` 在 PATH 中（或设 `ZIMA_AGY_BIN`）；模板默认 `--mode plan` 防止 CR 改写仓库文件，默认不传 `--agent` 避免 custom-agent 倍率计费；`agy 1.5.25+` 在非 TTY 未信任工作区未复现拦截，如遇旧版或策略变更可先在终端信任工作区目录
-- Kimi 旧参数 `maxStepsPerTurn`/`maxRalphIterations`/`maxRetriesPerStep`/`yolo`/`workDir` 已移除；四个 agent（kimi/claude/pi/agy）的工作目录统一由 subprocess `cwd` 控制，无 `--work-dir` CLI flag
+- Kimi 旧参数 `maxStepsPerTurn`/`maxRalphIterations`/`maxRetriesPerStep`/`yolo`/`workDir` 已移除；四个 agent（kimi/claude/pi/agy）的工作目录统一由 subprocess `cwd` 控制（agent CLI 自身无 `--work-dir` flag）；`zima pjob run --work-dir <path>` 是运行时覆盖（优先于 `spec.execution.workDir`，路径指向文件则启动即报错），解析后的绝对 cwd 会记入执行 history（#293）
 
 ### Webhook Server
 
