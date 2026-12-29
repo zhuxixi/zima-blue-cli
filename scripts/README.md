@@ -1,6 +1,28 @@
-# Zima Blue CLI - 清理脚本
+# Zima Blue CLI - 维护脚本
 
-这个目录包含项目维护和清理相关的脚本。
+这个目录包含项目发版、文档生成与清理相关的维护脚本。
+
+## release.py - 确定性发版编排与安全本机升级工具
+
+将仓库发版到 PyPI（Layer A）与本机常驻服务排空升级（Layer B）严格解耦，进度日志输出到 `stderr`，`stdout` 仅输出单条结构化 JSON。
+
+```bash
+# Layer A: 只读检查防空发守卫与 CHANGELOG 预览
+uv run python scripts/release.py check --bump auto --fetch
+
+# Layer A: 零副作用预览全流程发版计划
+uv run python scripts/release.py run --bump minor --dry-run
+
+# Layer A: 隔离 worktree 改 3 文件 -> 快速 CI -> squash 合并 -> mergeCommit verify -> Release -> PyPI
+uv run python scripts/release.py run --bump auto
+
+# Layer A: 在指定提交上校验版本与 CHANGELOG 无漏记（fail-closed）
+uv run python scripts/release.py verify --ref origin/main --version 0.12.0
+
+# Layer B（仅限人工外部终端执行，run 永不自动调用）: 防自杀守卫 + 双通道排空 + 无缓存升级 + 重启与 /health 核验
+uv run python scripts/release.py upgrade-local --version 0.12.0 --extra tui --dry-run
+uv run python scripts/release.py upgrade-local --version 0.12.0 --extra tui
+```
 
 ## cleanup.py - 项目清理工具
 
