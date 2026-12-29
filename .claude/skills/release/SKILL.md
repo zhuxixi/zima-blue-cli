@@ -5,7 +5,12 @@ description: Release a new version of zima-blue-cli. Bumps version, generates CH
 
 # Release Skill
 
-将 zima-blue-cli 发版流程从多步手动操作简化为一条命令。覆盖版本号 bump → CHANGELOG → commit → PR → GitHub Release 全流程。
+将 zima-blue-cli 发版流程从多步手动操作简化为确定性脚本。权威编排实现位于 `scripts/release.py`（支持 `check` / `bump` / `verify` / `run` / `upgrade-local`），`.claude/skills/release/release_helper.py` 保留为兼容薄包装。
+
+- **一键确定性发版到 PyPI（Layer A，隔离 worktree，不碰本机服务）**：`uv run python scripts/release.py run --bump <auto|patch|minor|major|X.Y.Z> [--dry-run]`
+- **人工终端安全排空升级本机服务（Layer B，独立触发）**：`uv run python scripts/release.py upgrade-local --version <X.Y.Z> [--extra tui] [--dry-run]`
+
+若需按交互式逐步确认执行，可继续沿用下方流程。
 
 ## 用法
 

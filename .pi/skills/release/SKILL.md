@@ -5,7 +5,12 @@ description: Release a new version of zima-blue-cli. Bumps version, generates CH
 
 # Release Skill (Pi)
 
-将 zima-blue-cli 发版流程从多步手动操作简化为一条命令。覆盖版本 bump → CHANGELOG → PR → GitHub Release → PyPI 验证 → 本机服务升级重启。复用 `.claude/skills/release/release_helper.py`（agent-agnostic 脚本，不重写）。
+将 zima-blue-cli 发版流程分为严格解耦的两层，权威实现位于仓库脚本 `scripts/release.py`（`.claude/skills/release/release_helper.py` 保留为向后兼容薄包装）：
+
+- **Layer A（仓库发版到 PyPI，零 LLM 确定性闭环）**：推荐使用 `uv run python scripts/release.py run --bump <auto|patch|minor|major|X.Y.Z>`（支持 `--dry-run`）。脚本在 `/tmp` 临时隔离 worktree 中更新 3 个文件（`pyproject.toml`、`uv.lock`、`CHANGELOG.md` 并清理历史 `## [Unreleased]` 残留）、跑 `uv build`、开 PR 等快速 CI（`detect-release-only` + `lint` + `quality-gate`）、squash 合并后在精确 `mergeCommit` SHA 上跑 `verify` 并锁定 `--target <merge_sha>` 创建 GitHub Release、等待 `publish.yml` 与 PyPI 上线，**绝不触碰本机常驻服务**。
+- **Layer B（本机服务排空升级，仅限人工外部终端触发）**：PyPI 上线并经用户确认后，在外部终端手工运行 `uv run python scripts/release.py upgrade-local --version <X.Y.Z> [--extra tui]`（支持 `--dry-run`），内置三道防自杀守卫、双通道 in-flight 排空、无缓存 PyPI 升级、`zima-webhook.service` 重启与 `/health` 核验。
+
+若需要逐步人工确认的交互式流程，可继续按下方步骤执行。
 
 ## 用法
 
@@ -152,8 +157,16 @@ PyPI 验证通过后，更新本机安装并重启常驻服务，让新版本立
 
 **(a) 更新本机安装**
 
+优先直接使用安全排空升级命令（自动包含防自杀守卫、双通道排空、无缓存升级、重启与 `/health` 核验）：
+
 ```bash
-uv tool update zima-blue-cli
+uv run python scripts/release.py upgrade-local --version {new_version} --extra tui
+```
+
+若手工分步执行，安装命令应绕过 PyPI 缓存（如不需要 TUI 可去掉 `[tui]`）：
+
+```bash
+uv tool install --upgrade --default-index https://pypi.org/simple --no-cache "zima-blue-cli[tui]"
 ```
 
 **(b) 排空 in-flight PJob（必须）**
@@ -233,7 +246,7 @@ zima --version   # 期望 == {new_version}
 - 始终在新分支操作，不直接改 main
 - 每个确认点（Step 3、Step 7）必须等待，不自动跳过
 - 发版不可逆；PyPI 验证失败不回滚，只报错提示人工
-- 复用脚本位于 `.claude/skills/release/release_helper.py`（长期稳定，勿移动）
+- 权威编排脚本位于 `scripts/release.py`，`.claude/skills/release/release_helper.py` 作为向后兼容薄包装长期保留（勿移动）
 - Step 11 的 systemd user service（`zima-webhook.service`）形态是本机部署事实，
   非产品默认；非 systemd 部署的机器按实际方式重启
 - daemon 的 schedule 名机器相关（如 cosmobo），从 status/ps 读取，不硬编码
