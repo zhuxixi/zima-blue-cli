@@ -188,6 +188,7 @@ Customizable via `ZIMA_HOME` env var.
 - **`examples/auto-merge/auto-merge-guarded.py`** (standalone example, see Project Overview) has tests under `tests/unit/` (`test_auto_merge_guarded.py`, loads the hyphen-named script via importlib) run by the main pytest suite/CI — run them when editing the script
 - **`tests/integration/test_examples_validate.py`** (#235) validates the `examples/webhook` and `examples/sdd` packs in CI: every YAML installed into an isolated ZIMA_HOME and parsed through the domain models, plus strict render (StrictUndefined + sentinel values) of every example PJob template; per-pack entity counts are pinned in the test's `SCENES` dict — changing a pack's composition means updating it
 - **`scripts/generate_cli_docs.py`** (#234) has tests under `tests/unit/test_generate_cli_docs.py` + `tests/integration/test_generate_cli_docs_smoke.py` (real-app smoke) — run them when editing the generator
+- **`scripts/release.py`** (#364) deterministic release orchestrator has tests under `tests/unit/test_release_orchestrator.py` — run them when editing the script
 - **`tests/integration/`** — CLI command tests using Typer's `CliRunner`, subprocess integration tests
 - **`tests/conftest.py`** — Fixtures: `isolated_zima_home` (temp ZIMA_HOME), `config_manager`, `cli_runner`, `unique_code`
 - **`tests/base.py`** — `TestIsolator` base class with `setup_isolation` autouse fixture
@@ -202,7 +203,8 @@ Customizable via `ZIMA_HOME` env var.
 - Lint: `uv run ruff check zima/ tests/ scripts/` + `uv run black --check zima/ tests/ scripts/ --line-length 100` + `uv run lint-imports` (architecture contracts; gate on `.importlinter` / `.arch-governance.yml`)
 - Docs drift gate (#236): CI reruns `scripts/generate_cli_docs.py` and fails on any diff in `docs/cli-reference.md` — regenerate + commit after changing CLI commands/options
 - Test: `uv run pytest tests/ -m "not slow" --cov=zima --cov-fail-under=60` (Python 3.10/3.13 matrix)
-- Publish: `.github/workflows/publish.yml` triggers on tag push
+- Release-only fast track (#364): a PR touching only `pyproject.toml`/`uv.lock`/`CHANGELOG.md` with a verified single version-line bump is flagged by the `detect-release-only` job and skips `test-fast` (lint still runs; quality-gate honors the skip)
+- Publish: `.github/workflows/publish.yml` triggers on GitHub Release published (created by `scripts/release.py run` pinned to the release PR's mergeCommit)
 
 ## Extension Points
 
@@ -277,6 +279,12 @@ Polling-path executions (daemon, no `head_sha` pin) collapse into a `--nohead` b
 - 触发时额外注入 `pr_number`（兼容别名 `pr`）pin 具体 PR：preExec `scan_pr` 命中 pin 走快路径，跳过 `gh pr list` 重扫/新鲜度过滤（GitHub 搜索索引滞后数秒，会漏掉刚触发本 run 的标签 → 误 SkipAction），但信任 pin 前必须经 `verify_pr_label`（`gh pr view --json labels` 直查 API）复验标签，伪造 pin → SkipAction；无 pin 的 daemon 轮询路径不变
 - smee SSE 僵尸连接看门狗：smee.io keep-alive ping 帧（空 `data: {}`）直接跳过不转发；每 300s 向 channel 自 POST `_zima_probe` 探针事件，120s 内无回声（EventBus 脱落）则关闭重连，探针回声由读循环消费、绝不转发进 webhook
 - 多仓库路由：`--repo`（repeatable）与 `--pjob` 按序 1:1 配对（`--pjob A --repo X --pjob B --repo Y`），事件只触发 `repo` 匹配的 PJob（大小写不敏感），未匹配 repo 的事件忽略且记日志、不广播 → 单实例可服务多仓库（共用一个 smee channel）。完全不传 `--repo` 保留广播模式（向后兼容）；一旦传任何 `--repo`，计数必须等于 `--pjob` 否则报错。路由逻辑在 `server.py::trigger_pjobs` 经 `PjobRoute(code, repo|None)` 实现，`payload.py` 的 `should_trigger_review` 只管事件合法性（不感知 repo 绑定）
+
+### Release Orchestration (#364)
+
+- `scripts/release.py` is the authoritative release orchestrator (`check`/`bump`/`verify`/`run`/`upgrade-local`, full usage in `scripts/README.md`); the `/release` skill and `.claude/skills/release/release_helper.py` are thin compatibility wrappers — don't hand-roll the flow
+- Layer A `run` bumps files only inside a temp isolated `/tmp` worktree (main checkout untouched) and never touches local services; Layer B `upgrade-local` is manual-terminal-only (anti-suicide guards abort inside zima-runtime processes) and is never invoked by `run`
+- stdout carries a single JSON result line, progress logs go to stderr — parse stdout, don't scrape stderr
 
 ## Documentation
 
