@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.12.0] - 2026-12-29
+
+### Features
+
+- **release**: add deterministic release orchestrator, release-only CI fast track, and safe local upgrade (#364) (#365)
+- **projection**: add universal EventEnvelope semantic contract and cross-channel Ticket correlation (#351) (#362)
+- **sources**: add Pull polling source protocol, persistent cursors, and CLI plugin bridge (#350) (#361)
+- **skill**: make PR CR auto-fix to LGTM default and decoupled from auth tiers (#356) (#358)
+- **tui**: add read-only terminal observation console (zima ui) (#348) (#354)
+- **skill**: add standalone cross-host session-relay skill (#347) (#352)
+- **skill**: make session-finalize confidence-driven with post-hoc audit (#343) (#345)
+
+### Fixes
+
+- **observe**: detect legacy zima webhook-server /health in read-only TUI (#360)
+- **pjob**: forward --work-dir override and log resolved absolute cwd (#293) (#355)
+
+### Changes
+
+- **skill**: rename session-finalize stage 1 heading to Session Travel (#357) (#359)
+- **skill**: close session-finalize CR advisories and add 200-note window coverage check (#346) (#349)
+
+[0.12.0]: https://github.com/zhuxixi/zima-blue-cli/compare/v0.11.0...v0.12.0
+
 ## [0.11.0] - 2026-12-26
 
 ### Features
@@ -78,65 +102,6 @@
 - **claude.md**: cr-batch skill docs are contract-locked (no hardcoded models) (#217)
 
 [0.9.0]: https://github.com/zhuxixi/zima-blue-cli/compare/v0.8.2...v0.9.0
-
-## [Unreleased]
-
-### Features
-
-- **skill (session-relay)**: 新增独立跨宿主会话接力技能（`pi/session-relay/SKILL.md`），与 `session-finalize` 彻底解耦；默认纯只读输出含六要素（现状/锚点/已定决策/硬约束与已知坑/目标与基线核验/验收门禁）的 4 反引号一键复制接力 Prompt，支持显式要求时按需落盘 `handoff.md` 至跨宿主全局留档目录，并同步登记至 `pi/README.md` 与 `antigravity/README.md`（issue #347）
-- **skill (session-finalize)**: 默认切换为置信度驱动自动收尾——第 2 段按客观完成度高置信度直通、低置信度或脏工作区 fail-closed 暂停，第 3.1 段唯一命中活跃 session 笔记默认 `jfox edit` 原地更新（已归档/达 200 条上限仍弹窗），第 3.2 段联动下游 `jfox-session-to-permanent` 默认自动放行并保留「手动收尾 / 逐条审阅」全手动逃生口，第 4 段升级为含 `jfox archive` 可逆撤回与 MOC 摘链删除指引的事后审计面板（issue #343）
-- **skill**: 新增 Antigravity 版 `github-code-review-batch` 技能（`antigravity/skills/github-code-review-batch/`，使用 `<!-- agy-cr-meta -->` 独立前缀与单会话默认形态），通过薄分发器 `run_cr_script.py` 与参数化共享脚本零复制复用 `pi/` 全部 10 个确定性 CR 脚本，同步扩展 `zima-pr-monitor` / `wait-cr.py` 识别 `agy-cr-meta`，并补齐 `examples/webhook/` 的 `agy` CR 示例配置（issue #301）
-- **skill**: 新增 Antigravity 6 步轻量 GitHub issue-driven 闭环（`antigravity/skills/github-issue-driven/`、
-  统一可读性模板 `references/spec-template.md` 与 `include_only` 零复制挂载方案），升级
-  `session_journey.py` 原生解析 Antigravity `transcript.jsonl`，并补强 `session-finalize` 与
-  `zima-pr-monitor` 的跨宿主支持（issue #296）
-- **skill**: 新增 `session-finalize`——会话收尾编排（旅程回放 → 主线判定 → jfox 沉淀 + 总结）
-- **skill**: `github-issue-driven` 支持启动时一次性授权（`stepwise` / `design-only` /
-  `auto` 三档）——授权落盘 `authorization.md`，step 4 设计 gate 与 step 9 push/开 PR
-  gate 按档位放行；两档自动档（`auto` / `design-only`）合并前仍停一次（issue #258）
-- **skill**: new `spec-cross-review` — step-4 design-doc cross-review (five lenses, three-tier
-  findings, convergence gate before user confirmation) (#250; manual model switch superseded
-  by #254 below)
-- **skill**: 步 4 设计评审接入 Plannotator——`stepwise` / `design-only` 档收敛后用 `plannotator` 工具
-  `annotate` + `gate: true` 在浏览器打开 spec 让用户批注 / 批准，`Feedback` 修订后自动重开、不补交叉复核，
-  `Approve` 只追加 `Scope:` 不升档；`auto` 档不打开、不提示；非交互宿主降级为纯文本 ⏸ (issue #283)
-
-### Changed
-
-- **skill (spec-cross-review)**: reviewer `outputSchema` now has a machine-readable
-  `references/output-schema.json` single source, explicit string enum types, recursive structural
-  contract tests, and fail-closed handling for missing or invalid JSON; the Markdown schema copy
-  and manual transcription path are removed (#274)
-- **skill (spec-cross-review)**: `spec-reviewer` thinking raised from `high` to `max`,
-  aligning with the CR decision in `2026-08-11-pi-agent-type-design.md`; deploy
-  prerequisite now states the reviewer model must support the `max` level and puts the
-  `modelScope.allow` step before the model override (#270)
-- **skill (spec-cross-review)**: manual model-switching replaced by a dispatched
-  `spec-reviewer` subagent — new `pi/agents/spec-reviewer.md` profile (fresh context,
-  no write/edit tools, no model field), `pi.subagents.agents` package registration,
-  one-shot preflight model gate (fail-closed), parent-orchestrated auto-converge loop,
-  parent as sole writer of all traces; handoff literal replaced by a per-round
-  progress line; contract tests rewritten (#254)
-- **Behavior change (pi agents)**: pi runs no longer pass `--no-session`; the executor now passes
-  `--session-dir <execution temp dir>/pi-sessions`, so the session file is written inside the
-  execution's own temporary directory and deleted with it. The global pi session store
-  (`~/.pi/agent/sessions`) is never touched. The `noSession` agent parameter is retired and
-  ignored if still present in configs (#213).
-- Execution history now records a `usage` ledger (tokens in/out, cache, estimated cost, per-model
-  breakdown covering the parent agent and all subagents). `zima pjob history <code> --detail <id>`
-  renders a summary line. Cost is a price-table estimate, not a cash figure (#213).
-
-### Fixes
-
-- **skill (session-finalize / github-issue-driven)**: 补齐 #343 三项边界文案并消除成熟库 200 条上限假阳性弹窗——同步 `antigravity/skills/github-issue-driven/SKILL.md` 步 6 为默认置信度驱动口径，明确 `session-finalize` 第 2 段「非用户主动触发（上游技能自动调用）」走 fail-closed 暂停确认、第 3.1 段无 `session_file` 仅凭标题唯一命中老笔记（及多条命中）仍弹窗三选一绝不静默覆写，并将第 3.1 段 200 条上限升级为「统一本地时区比较第 200 条 `created` 与本会话起始时间（`first_ts_display`）」的窗口覆盖判定（#346）
-- **skill (session-finalize)**: `session_journey.py` now reports `duration_*` / `active_*` (idle gaps
-  removed via `--idle-threshold`, default 600s) / `first_user_ts` / `last_user_ts` / `max_gap_*` and
-  renders timestamps in local time by default (`--tz local|utc`); the SKILL.md journey template reads
-  these fields instead of having the model subtract raw UTC timestamps (#282)
-- **skill (session-finalize)**: `session_journey.py` now extracts per-stage issue/PR `refs` and
-  offline titles from `gh` tool results (JSON, plain `title:`, TSV lists, and truncated JSON) while
-  stripping injected `<skill>` blocks and rendering resolved titles in Markdown stage headings;
-  `SKILL.md` requires readable topic headings instead of bare issue numbers (#295)
 
 ## [0.8.2] - 2026-09-04
 
@@ -232,16 +197,6 @@
 - **claude.md**: note Kimi Code CLI migration (0.5.5) (#137)
 
 [0.6.0]: https://github.com/zhuxixi/zima-blue-cli/compare/v0.5.5...v0.6.0
-
-## [Unreleased]
-
-### Features
-
-- **webhook**: add `webhook-server` command for GitHub webhook-driven code review triggers (#29)
-
-### Breaking Changes
-
-- **agent**: Kimi agent now uses the Kimi Code CLI (`kimi`) instead of the legacy `kimi-cli`. Existing Kimi agent configurations may generate different commands and should be recreated or updated.
 
 ## [0.5.3] - 2026-05-13
 
