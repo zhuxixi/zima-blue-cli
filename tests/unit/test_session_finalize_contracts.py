@@ -87,10 +87,14 @@ def test_no_hardcoded_models_or_machine_paths():
         assert banned not in text
 
 
+def _changelog_section(version: str) -> str:
+    return _text(CHANGELOG).split(f"## [{version}]", 1)[1].split("\n## [", 1)[0]
+
+
 def test_readme_and_changelog_register_the_skill():
     assert "`session-finalize`" in _text(README)
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    assert "session-finalize" in unreleased
+    v010 = _changelog_section("0.10.0")
+    assert "session-finalize" in v010
 
 
 def test_script_exists():
@@ -113,8 +117,8 @@ def test_journey_template_reads_script_duration_fields():
 
 
 def test_changelog_registers_issue_282_fix():
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    fixes = unreleased.split("### Fixes", 1)[1]
+    v010 = _changelog_section("0.10.0")
+    fixes = v010.split("### Fixes", 1)[1].split("### ", 1)[0]
     assert "#282" in fixes
     assert "session-finalize" in fixes
 
@@ -132,8 +136,8 @@ def test_journey_template_requires_readable_ref_topics():
 
 
 def test_changelog_registers_issue_295_fix():
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    fixes = unreleased.split("### Fixes", 1)[1]
+    v010 = _changelog_section("0.10.0")
+    fixes = v010.split("### Fixes", 1)[1].split("### ", 1)[0]
     assert "#295" in fixes
     assert "session-finalize" in fixes
 
@@ -190,8 +194,8 @@ def test_stage4_audit_panel_and_reversible_rollback_guidance():
 
 
 def test_changelog_registers_issue_343_feature():
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    features = unreleased.split("### Features", 1)[1].split("### ", 1)[0]
+    v012 = _changelog_section("0.12.0")
+    features = v012.split("### Features", 1)[1].split("### ", 1)[0]
     assert "#343" in features
     assert "session-finalize" in features
 
@@ -241,7 +245,7 @@ def test_stage31_window_coverage_prevents_mature_kb_false_positive():
 
 
 def test_changelog_registers_issue_346_fix():
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    fixes = unreleased.split("### Fixes", 1)[1]
-    assert "#346" in fixes
-    assert "session-finalize" in fixes
+    v012 = _changelog_section("0.12.0")
+    changes = v012.split("### Changes", 1)[1].split("### ", 1)[0]
+    assert "#346" in changes
+    assert "session-finalize" in changes
