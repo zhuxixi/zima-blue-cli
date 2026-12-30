@@ -11,11 +11,13 @@ from rich.table import Table
 
 from zima.config.manager import ConfigManager
 from zima.events.ledger import get_events_db_path
+from zima.plugins.push_source import resolve_installed_pull_spec
+from zima.plugins.store import PluginStore
 from zima.projection.projector import redact_string, redact_value
 from zima.router.engine import RouteEngine, load_routes_from_config
 from zima.serve.poller import PollingManager, load_poll_sources_with_errors
 from zima.sources.cursor_store import SourceCursorStore
-from zima.sources.exceptions import SourceNotFoundError
+from zima.sources.exceptions import SourceNotFoundError, SourceProtocolError
 from zima.sources.registry import get_default_polling_registry, get_default_source_registry
 from zima.utils import validate_code_with_error
 
@@ -37,8 +39,18 @@ def list_cmd(
     as_json: bool = typer.Option(False, "--json", help="Print sources and plugins as JSON"),
 ) -> None:
     """List configured Pull sources, registered Push sources, and Pull plugins (read-only)."""
-    push_sources = get_default_source_registry().list()
-    pull_plugins = get_default_polling_registry().list()
+    push_sources = list(get_default_source_registry().list())
+    pull_plugins = list(get_default_polling_registry().list())
+    installed_records, plugin_err = PluginStore(read_only=True).list_records_with_error()
+    if plugin_err:
+        _print_plain(f"Warning: failed to read installed plugins: {plugin_err}", err=True)
+    for rec in installed_records:
+        if rec.kind == "push-source" and rec.name not in push_sources:
+            push_sources.append(rec.name)
+        elif rec.kind == "pull-source" and rec.name not in pull_plugins:
+            pull_plugins.append(rec.name)
+    push_sources.sort()
+    pull_plugins.sort()
     loaded, load_errors = load_poll_sources_with_errors()
     for err in load_errors:
         _print_plain(f"Warning: skipping invalid source '{err.code}': {err.error}", err=True)
@@ -186,11 +198,26 @@ def validate_cmd(
 
     for src in loaded:
         if src.driver.strip().lower() == "plugin":
+            plugin_name = src.plugin.strip()
             try:
-                polling_reg.get(src.plugin.strip())
+                polling_reg.get(plugin_name)
             except SourceNotFoundError as exc:
-                all_errors.append((src.source_name, str(exc)))
-                continue
+                try:
+                    spec = resolve_installed_pull_spec(plugin_name)
+                except SourceProtocolError as proto_exc:
+                    all_errors.append((src.source_name, str(proto_exc)))
+                    continue
+                if spec is None:
+                    all_errors.append((src.source_name, str(exc)))
+                    continue
+                if src.cwd:
+                    all_errors.append(
+                        (
+                            src.source_name,
+                            f"spec.cwd cannot be set when using installed plugin '{plugin_name}'",
+                        )
+                    )
+                    continue
         valid_count += 1
 
     if not loaded and not all_errors:

@@ -8,7 +8,6 @@ without violating ``.importlinter`` layer contracts.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -22,12 +21,13 @@ import yaml
 from zima.config.manager import ConfigManager
 from zima.events.envelope import EventEnvelope
 from zima.events.ledger import EventLedger, get_events_db_path
-from zima.execution.process_control import terminate_process
 from zima.models.source import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_POLL_TIMEOUT_SECONDS,
     SourceConfig,
 )
+from zima.plugins.push_source import resolve_installed_pull_spec
+from zima.plugins.runner import build_isolated_plugin_env, run_bounded_subprocess
 from zima.projection.projector import redact_string
 from zima.queue.dispatcher import DispatchWorker
 from zima.router.audit import RouteAuditStore
@@ -36,6 +36,7 @@ from zima.sources.cursor_store import SourceCursorRecord, SourceCursorStore
 from zima.sources.exceptions import SourceNotFoundError, SourcePollError, SourceProtocolError
 from zima.sources.polling import (
     DEFAULT_STDERR_MAX_BYTES,
+    POLL_PROTOCOL_VERSION,
     PollBatch,
     PollingSource,
     build_cli_poll_input,
@@ -48,8 +49,6 @@ from zima.sources.registry import PollingSourceRegistry, get_default_polling_reg
 from zima.tickets.store import TicketStore
 from zima.webhook.server import ingest_normalized_envelope
 
-_WAIT_TICK_SECONDS: float = 0.05
-_CHUNK_BYTES: int = 8_192
 _HAS_MORE_DELAY_SECONDS: float = 1.0
 
 
@@ -197,6 +196,10 @@ class CliPollingSource(PollingSource):
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         stderr_max_bytes: int = DEFAULT_STDERR_MAX_BYTES,
         terminate_grace_seconds: float = 2.0,
+        isolated_env: bool = False,
+        required_env: Sequence[str] = (),
+        optional_env: Sequence[str] = (),
+        venv_dir: Optional[Path] = None,
     ) -> None:
         self._source_name = source_name.strip().lower()
         self._command = list(command)
@@ -205,6 +208,10 @@ class CliPollingSource(PollingSource):
         self._max_output_bytes = int(max_output_bytes)
         self._stderr_max_bytes = int(stderr_max_bytes)
         self._terminate_grace_seconds = float(terminate_grace_seconds)
+        self._isolated_env = bool(isolated_env)
+        self._required_env = tuple(required_env)
+        self._optional_env = tuple(optional_env)
+        self._venv_dir = Path(venv_dir) if venv_dir is not None else None
 
     @property
     def name(self) -> str:
@@ -225,187 +232,80 @@ class CliPollingSource(PollingSource):
             config=clean_config,
             max_events=max_events,
         )
-        env = scrub_plugin_env(
-            os.environ,
-            source_name=self._source_name,
-            cursor=cursor,
-            max_events=max_events,
+        if self._isolated_env:
+            env, missing_env = build_isolated_plugin_env(
+                os.environ,
+                required_env=self._required_env,
+                optional_env=self._optional_env,
+                extra_env={
+                    "ZIMA_POLL_PROTOCOL_VERSION": str(POLL_PROTOCOL_VERSION),
+                    "ZIMA_POLL_SOURCE": self._source_name,
+                    "ZIMA_POLL_MAX_EVENTS": str(int(max_events)),
+                    "ZIMA_POLL_CURSOR": cursor,
+                },
+                venv_dir=self._venv_dir,
+            )
+            if missing_env:
+                raise SourcePollError(
+                    f"Pull plugin '{self._source_name}' missing required environment variable(s): "
+                    + ", ".join(missing_env)
+                )
+        else:
+            env = scrub_plugin_env(
+                os.environ,
+                source_name=self._source_name,
+                cursor=cursor,
+                max_events=max_events,
+            )
+
+        run_res = run_bounded_subprocess(
+            self._command,
+            stdin_bytes=stdin_bytes,
+            env=env,
+            cwd=self._cwd,
+            timeout_seconds=self._timeout_seconds,
+            max_output_bytes=self._max_output_bytes,
+            stderr_max_bytes=self._stderr_max_bytes,
+            stop_event=stop_event,
+            terminate_grace_seconds=self._terminate_grace_seconds,
         )
 
-        popen_kwargs: dict[str, Any] = {
-            "shell": False,
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "env": env,
-            "cwd": self._cwd,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = (
-                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        if run_res.stderr_redacted:
+            print(
+                f"[poller:{self._source_name}] stderr: {run_res.stderr_redacted}", file=sys.stderr
             )
-        else:
-            popen_kwargs["start_new_session"] = True
 
-        try:
-            proc = subprocess.Popen(self._command, **popen_kwargs)
-        except OSError as exc:
+        if run_res.launch_error:
             raise SourcePollError(
-                f"Failed to launch CLI plugin '{self._source_name}': {redact_string(str(exc))}"
-            ) from exc
-
-        stdout_chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
-        stdout_overflow = threading.Event()
-        kill_lock = threading.Lock()
-        killed = False
-
-        def _kill_tree(grace: float) -> None:
-            nonlocal killed
-            with kill_lock:
-                if killed:
-                    return
-                killed = True
-            terminate_process(proc, grace_seconds=grace, tree=True)
-
-        def _write_stdin() -> None:
-            if proc.stdin is None:
-                return
-            try:
-                proc.stdin.write(stdin_bytes)
-                proc.stdin.flush()
-            except OSError:
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-        def _read_stdout() -> None:
-            if proc.stdout is None:
-                return
-            read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
-            total = 0
-            try:
-                while True:
-                    chunk = read_fn(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > self._max_output_bytes:
-                        stdout_overflow.set()
-                        _kill_tree(min(self._terminate_grace_seconds, 1.0))
-                        break
-                    stdout_chunks.append(chunk)
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-
-        def _read_stderr() -> None:
-            if proc.stderr is None:
-                return
-            read_fn = getattr(proc.stderr, "read1", proc.stderr.read)
-            kept = 0
-            try:
-                while True:
-                    chunk = read_fn(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    if kept < self._stderr_max_bytes:
-                        remaining = self._stderr_max_bytes - kept
-                        piece = chunk[:remaining]
-                        stderr_chunks.append(piece)
-                        kept += len(piece)
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
-
-        t_in = threading.Thread(target=_write_stdin, daemon=True)
-        t_out = threading.Thread(target=_read_stdout, daemon=True)
-        t_err = threading.Thread(target=_read_stderr, daemon=True)
-        t_in.start()
-        t_out.start()
-        t_err.start()
-
-        deadline = time.monotonic() + self._timeout_seconds
-        timed_out = False
-        interrupted = False
-        pipes_lingered = False
-
-        try:
-            while proc.poll() is None:
-                if stdout_overflow.is_set():
-                    break
-                if stop_event is not None and stop_event.is_set():
-                    interrupted = True
-                    _kill_tree(min(self._terminate_grace_seconds, 1.0))
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    _kill_tree(self._terminate_grace_seconds)
-                    break
-                time.sleep(min(_WAIT_TICK_SECONDS, max(0.0, deadline - time.monotonic())))
-        finally:
-            if proc.poll() is None:
-                _kill_tree(min(self._terminate_grace_seconds, 1.0))
-            t_in.join(timeout=1.0)
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            if t_out.is_alive() or t_err.is_alive():
-                pipes_lingered = True
-                # A descendant kept inherited stdout/stderr pipes open after the direct
-                # child exited; tear down the process group and wait within a bounded grace
-                # window. Never call stream.close() from this thread while a reader thread
-                # may still hold CPython's BufferedReader lock inside read1(); the daemon
-                # reader's own finally block closes the stream once EOF arrives.
-                _kill_tree(min(self._terminate_grace_seconds, 1.0))
-                if t_out.is_alive():
-                    t_out.join(timeout=1.0)
-                if t_err.is_alive():
-                    t_err.join(timeout=1.0)
-
-        stderr_text = redact_string(
-            b"".join(list(stderr_chunks)).decode("utf-8", errors="replace")
-        ).strip()
-        if stderr_text:
-            print(f"[poller:{self._source_name}] stderr: {stderr_text}", file=sys.stderr)
-
-        if stdout_overflow.is_set():
+                f"Failed to launch CLI plugin '{self._source_name}': {run_res.launch_error}"
+            )
+        if run_res.stdout_overflow:
             raise SourceProtocolError(
                 f"CLI plugin '{self._source_name}' stdout exceeded max_output_bytes "
                 f"({self._max_output_bytes})"
             )
-        if interrupted:
+        if run_res.interrupted:
             raise SourcePollError(
                 f"CLI plugin '{self._source_name}' interrupted by gateway shutdown"
             )
-        if timed_out:
+        if run_res.timed_out:
             raise SourcePollError(
                 f"CLI plugin '{self._source_name}' timed out after {self._timeout_seconds}s"
             )
-        if pipes_lingered:
+        if run_res.pipes_lingered:
             raise SourcePollError(
                 f"CLI plugin '{self._source_name}' left stdout/stderr pipes open after exit "
                 "(lingering descendant process terminated)"
             )
 
-        rc = proc.returncode
-        if rc != 0:
-            detail = f": {stderr_text}" if stderr_text else ""
-            raise SourcePollError(f"CLI plugin '{self._source_name}' exited with code {rc}{detail}")
+        if run_res.returncode != 0:
+            detail = f": {run_res.stderr_redacted}" if run_res.stderr_redacted else ""
+            raise SourcePollError(
+                f"CLI plugin '{self._source_name}' exited with code {run_res.returncode}{detail}"
+            )
 
-        raw_stdout = b"".join(stdout_chunks)
         return parse_cli_poll_output(
-            raw_stdout,
+            run_res.stdout,
             source_name=self._source_name,
             previous_cursor=cursor,
             max_events=max_events,
@@ -416,12 +316,35 @@ def instantiate_polling_source(
     cfg: SourceConfig,
     *,
     polling_registry: Optional[PollingSourceRegistry] = None,
+    plugins_dir: Optional[Path] = None,
 ) -> PollingSource:
     """Instantiate a concrete ``PollingSource`` for a validated ``SourceConfig``."""
     driver = cfg.driver.strip().lower()
     if driver == "plugin":
+        plugin_name = cfg.plugin.strip()
         reg = polling_registry if polling_registry is not None else get_default_polling_registry()
-        return reg.get(cfg.plugin.strip())
+        try:
+            return reg.get(plugin_name)
+        except SourceNotFoundError as reg_exc:
+            spec = resolve_installed_pull_spec(plugin_name, plugins_dir=plugins_dir)
+            if spec is None:
+                raise reg_exc
+            if cfg.cwd:
+                raise SourceProtocolError(
+                    f"Source '{cfg.source_name}': spec.cwd cannot be set when using installed "
+                    f"plugin '{plugin_name}'"
+                )
+            return CliPollingSource(
+                source_name=cfg.source_name,
+                command=spec.command,
+                cwd=str(spec.cwd),
+                timeout_seconds=cfg.timeout_seconds,
+                max_output_bytes=cfg.max_output_bytes,
+                isolated_env=True,
+                required_env=spec.required_env,
+                optional_env=spec.optional_env,
+                venv_dir=spec.venv_dir,
+            )
     if driver == "cli":
         return CliPollingSource(
             source_name=cfg.source_name,

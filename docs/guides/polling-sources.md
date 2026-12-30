@@ -5,7 +5,7 @@ Zima Blue CLI supports two symmetric inbound event models that share the same `E
 - **Push (`EventSource`)**: Passive HTTP webhooks (`POST /webhook` and `POST /webhook/<source>`).
 - **Pull (`PollingSource`)**: Active scheduled polling with persistent checkpoint cursors (`source_cursors` in `ZIMA_HOME/events.db`), exponential failure backoff, and per-source fault isolation.
 
-Pull sources can be implemented either as **in-process Python entry-point plugins** (`zima.polling_sources`) or as **out-of-process executables in any language** (Go, Node.js, Java, Rust, Shell, Python) using the **CLI/stdio JSONL v1** protocol.
+Pull sources can be implemented either as **in-process Python entry-point plugins** (`zima.polling_sources`), as **out-of-process executables in any language** (Go, Node.js, Java, Rust, Shell, Python) using the **CLI/stdio JSONL v1** protocol, or as **private Git repository plugins** managed via `zima plugin init/install` (see [`docs/guides/plugins.md`](plugins.md)).
 
 ---
 

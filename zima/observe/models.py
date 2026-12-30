@@ -49,6 +49,34 @@ class SourceSnapshot:
 
 
 @dataclass(frozen=True)
+class InstalledPluginSnapshot:
+    """Read-only summary of a private Git plugin installed in `<ZIMA_HOME>/plugins/` (#368)."""
+
+    name: str
+    kind: str
+    runtime: str
+    version: str
+    short_sha: str
+    source_url: str
+    status: str = "ready"  # "ready" | "missing_env" | "broken"
+    missing_env: tuple[str, ...] = ()
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "runtime": self.runtime,
+            "version": self.version,
+            "short_sha": self.short_sha,
+            "source_url": self.source_url,
+            "status": self.status,
+            "missing_env": list(self.missing_env),
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
 class GatewaySnapshot:
     """Read-only snapshot of gateway `/health` probe and registered sources."""
 
@@ -80,6 +108,8 @@ class GatewaySnapshot:
     db_exists: bool = False
     configured_routes_count: int = 0
     route_load_errors_count: int = 0
+    installed_plugins: tuple[InstalledPluginSnapshot, ...] = ()
+    plugin_load_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +146,8 @@ class GatewaySnapshot:
             "db_exists": self.db_exists,
             "configured_routes_count": self.configured_routes_count,
             "route_load_errors_count": self.route_load_errors_count,
+            "installed_plugins": [p.to_dict() for p in self.installed_plugins],
+            "plugin_load_error": self.plugin_load_error,
         }
 
 

@@ -14,6 +14,7 @@ from zima.commands import daemon as daemon_cmd
 from zima.commands import env as env_cmd
 from zima.commands import events as events_cmd
 from zima.commands import pjob as pjob_cmd
+from zima.commands import plugin as plugin_cmd
 from zima.commands import pmg as pmg_cmd
 from zima.commands import queue as queue_cmd
 from zima.commands import route as route_cmd
@@ -49,6 +50,7 @@ app.add_typer(env_cmd.app, name="env")
 app.add_typer(events_cmd.app, name="events")
 app.add_typer(pmg_cmd.app, name="pmg")
 app.add_typer(pjob_cmd.app, name="pjob")
+app.add_typer(plugin_cmd.app, name="plugin")
 app.add_typer(queue_cmd.app, name="queue")
 app.add_typer(route_cmd.app, name="route")
 app.add_typer(schedule_cmd.app, name="schedule")

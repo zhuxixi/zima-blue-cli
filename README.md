@@ -275,7 +275,10 @@ docs/
 │   └── data-and-runtime-reference.md  # Data models, runtime interfaces, execution flow
 ├── design/           # Feature design documents (historical, written pre-implementation)
 ├── guides/           # User-facing guides
-│   └── configuration.md               # ⭐ YAML configuration guide
+│   ├── configuration.md               # ⭐ YAML configuration guide
+│   ├── plugins.md                     # Private Git plugins (zima-plugin.yaml & zima plugin)
+│   ├── polling-sources.md             # Pull polling sources & CLI/stdio JSONL v1 protocol
+│   └── event-projection-contract.md   # zima.semantic/v1 event contract & Ticket correlation
 ├── history/          # Historical designs (reference only)
 ├── decisions/        # Architecture Decision Records (ADR; 004-single-execution ⭐ current)
 └── reports/          # Generated reports
