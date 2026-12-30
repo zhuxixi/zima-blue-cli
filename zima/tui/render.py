@@ -166,6 +166,31 @@ def render_gateway_overview(snapshot: GatewaySnapshot) -> Text:
 
     ledger_line = "present (read-only)" if snapshot.db_exists else "absent (zero-side-effect mode)"
     _append_kv(text, "Event Ledger", ledger_line)
+
+    if snapshot.plugin_load_error:
+        _append_kv(
+            text,
+            "Plugins",
+            f"registry error: {snapshot.plugin_load_error}",
+            value_style="red",
+        )
+    elif snapshot.installed_plugins:
+        summaries: list[str] = []
+        has_issue = False
+        for plugin in snapshot.installed_plugins:
+            tag = f"{plugin.name} ({plugin.kind}, {plugin.short_sha or '-'})"
+            if plugin.status != "ready":
+                tag += f" [{plugin.status}]"
+                has_issue = True
+            summaries.append(tag)
+        _append_kv(
+            text,
+            "Plugins",
+            f"{len(snapshot.installed_plugins)} installed: " + ", ".join(summaries),
+            value_style="yellow" if has_issue else "green",
+        )
+    else:
+        _append_kv(text, "Plugins", "0 installed", value_style="dim")
     return text
 
 

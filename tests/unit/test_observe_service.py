@@ -728,3 +728,58 @@ class TestLegacyWebhookHealthFallback:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
+    def test_observer_installed_plugins_zero_write_and_corrupt_registry_degradation(
+        self, tmp_path, monkeypatch
+    ):
+        import subprocess
+
+        from zima.plugins.installer import install_plugin
+        from zima.plugins.scaffold import init_plugin_repo
+
+        # 1. Empty ZIMA_HOME -> zero directory creation for plugins/ and events.db
+        empty_home = tmp_path / "empty-plugins-home"
+        obs_empty = ReadOnlyObserver(
+            zima_home=empty_home,
+            gateway_status_fn=lambda **_kw: GatewayStatus(
+                running=False, host="127.0.0.1", port=8765
+            ),
+        )
+        snap_empty = obs_empty.get_gateway_snapshot()
+        assert snap_empty.installed_plugins == ()
+        assert snap_empty.plugin_load_error == ""
+        assert not (empty_home / "plugins").exists()
+        assert not empty_home.exists()
+
+        # 2. Installed push-source plugin appears in both installed_plugins and sources
+        home = tmp_path / "plugin-obs-home"
+        repo = tmp_path / "push-src"
+        init_plugin_repo("feishu-hook", plugin_type="push-cli", target_dir=repo, init_git=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        outcome = install_plugin(str(repo), plugins_dir=home / "plugins")
+
+        obs = ReadOnlyObserver(
+            zima_home=home,
+            gateway_status_fn=lambda **_kw: GatewayStatus(
+                running=False, host="127.0.0.1", port=8765
+            ),
+        )
+        snap = obs.get_gateway_snapshot()
+        assert len(snap.installed_plugins) == 1
+        p = snap.installed_plugins[0]
+        assert p.name == "feishu-hook"
+        assert p.kind == "push-source"
+        assert p.short_sha == outcome.record.short_sha
+        assert p.status == "ready"
+        assert any(s.name == "feishu-hook" and s.mode == "push" for s in snap.sources)
+
+        # 3. Corrupt installed.json degrades gracefully without crashing
+        (home / "plugins" / "installed.json").write_text("{corrupt-json", encoding="utf-8")
+        snap_bad = obs.get_gateway_snapshot()
+        assert snap_bad.installed_plugins == ()
+        assert "Corrupt plugin registry" in snap_bad.plugin_load_error

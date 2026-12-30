@@ -37,6 +37,7 @@ layers:
   - {name: providers,      packages: ["zima.providers"]}
   - {name: scenes,         packages: ["zima.scenes"]}
   - {name: templates,      packages: ["zima.templates"]}
+  - {name: plugins,        packages: ["zima.plugins"]}
   - {name: execution,      packages: ["zima.execution"]}
   - {name: review,         packages: ["zima.review"]}
   - {name: projection,     packages: ["zima.projection"]}

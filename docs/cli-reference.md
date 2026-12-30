@@ -788,6 +788,128 @@ zima pjob validate [OPTIONS] CODE
 | `check_render` | `--check-render` | BOOL | no | `false` | — | no | yes |
 | `check_workdir` | `--check-workdir / --no-check-workdir` | BOOL | no | `true` | — | no | yes |
 
+## `zima plugin`
+
+Initialize, install, validate, update, and remove private Git plugins
+
+**Usage**:
+
+```text
+zima plugin COMMAND [ARGS]...
+```
+
+## `zima plugin init`
+
+Initialize a standard Zima plugin Git repository skeleton
+
+**Usage**:
+
+```text
+zima plugin init [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `plugin_type` | `--type, -t` | TEXT | no | `pull-python` | — | no | no |
+| `directory` | `--dir, -d` | PATH | no | — | — | no | no |
+| `description` | `--description` | TEXT | no | `` | — | no | no |
+| `no_git` | `--no-git` | BOOL | no | `false` | — | no | yes |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin install`
+
+Install a plugin from a private Git repository into <ZIMA_HOME>/plugins/
+
+**Usage**:
+
+```text
+zima plugin install [OPTIONS] SOURCE
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `source` | `SOURCE` | TEXT | yes | — | — | no | no |
+| `ref` | `--ref` | TEXT | no | — | — | no | no |
+| `name` | `--name` | TEXT | no | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin list`
+
+List installed plugins and their pinned commits (read-only)
+
+**Usage**:
+
+```text
+zima plugin list [OPTIONS]
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin remove`
+
+Remove an installed plugin without modifying <ZIMA_HOME>/configs/
+
+**Usage**:
+
+```text
+zima plugin remove [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin show`
+
+Show metadata, pinned commit, and manifest for an installed plugin
+
+**Usage**:
+
+```text
+zima plugin show [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin update`
+
+Explicitly update an installed plugin from its Git repository with rollback
+
+**Usage**:
+
+```text
+zima plugin update [OPTIONS] NAME
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `name` | `NAME` | TEXT | yes | — | — | no | no |
+| `ref` | `--ref` | TEXT | no | — | — | no | no |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
+## `zima plugin validate`
+
+Validate a local plugin repository or installed plugin offline
+
+**Usage**:
+
+```text
+zima plugin validate [OPTIONS] TARGET
+```
+
+| Parameter | Syntax | Type | Required | Default | Choices | Multiple | Flag |
+|---|---|---|---|---|---|---|---|
+| `target` | `TARGET` | TEXT | yes | — | — | no | no |
+| `check_env` | `--check-env` | BOOL | no | `false` | — | no | yes |
+| `as_json` | `--json` | BOOL | no | `false` | — | no | yes |
+
 ## `zima pmg`
 
 PMG (Parameters Group) management commands

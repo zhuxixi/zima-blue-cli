@@ -21,11 +21,19 @@ from zima import get_version
 from zima.events.envelope import EventEnvelope, now_utc_iso
 from zima.events.ledger import EventLedger, get_events_db_path
 from zima.events.semantic import extract_semantic_fields
+from zima.plugins.push_source import CliPushEventSource, resolve_installed_push_source
+from zima.projection.projector import redact_string
 from zima.queue.dispatcher import DispatchWorker
 from zima.router.audit import RouteAuditStore
 from zima.router.engine import MatchedRoute, RouteEngine
 from zima.sources.base import EventSource
-from zima.sources.exceptions import SourceNotFoundError, SourcePayloadError
+from zima.sources.exceptions import (
+    SourceAuthError,
+    SourceConfigError,
+    SourceNotFoundError,
+    SourcePayloadError,
+    SourceProtocolError,
+)
 from zima.sources.github import GitHubWebhookSource
 from zima.sources.registry import get_default_source_registry
 from zima.tickets.store import Mandate, TicketStore
@@ -1006,6 +1014,7 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
     health_extra: ClassVar[Optional[Callable[[], dict]]] = None
     on_shutdown: ClassVar[Optional[Callable[[], None]]] = None
     shutdown_triggered: ClassVar[Optional[threading.Event]] = None
+    stop_event: ClassVar[Optional[threading.Event]] = None
     event_source: ClassVar[Optional[EventSource]] = None
     event_ledger: ClassVar[Optional[EventLedger]] = None
     dispatcher: ClassVar[Optional[DispatchWorker]] = None
@@ -1144,7 +1153,16 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         if source_name is not None:
             if self.event_source is not None and self.event_source.name == source_name:
                 return self.event_source
-            return get_default_source_registry().get(source_name)
+            try:
+                return get_default_source_registry().get(source_name)
+            except SourceNotFoundError as reg_exc:
+                installed = resolve_installed_push_source(
+                    source_name,
+                    stop_event=self.stop_event,
+                )
+                if installed is not None:
+                    return installed
+                raise reg_exc
         if self.event_source is not None:
             return self.event_source
         try:
@@ -1223,31 +1241,72 @@ class WebhookRequestHandler(BaseHTTPRequestHandler):
         except SourceNotFoundError:
             self._send_json(404, {"error": f"unknown event source: {source_name}"})
             return
+        except SourceProtocolError as exc:
+            print(
+                f"[webhook] push plugin resolve error ({source_name}): {redact_string(str(exc))}",
+                file=sys.stderr,
+            )
+            self._send_json(502, {"error": "event source plugin execution failed"})
+            return
 
         payload = self.rfile.read(content_length)
 
-        if not source.verify(payload, self.headers, secret=self.secret):
-            self._send_json(400, {"error": "invalid signature"})
-            return
+        if isinstance(source, CliPushEventSource):
+            try:
+                envelope, ignore_reason = source.ingest_detailed(
+                    payload, self.headers, secret=self.secret
+                )
+            except SourceConfigError as exc:
+                self._send_json(
+                    503,
+                    {
+                        "error": "plugin configuration error",
+                        "missing_env": list(exc.missing_env),
+                    },
+                )
+                return
+            except SourceAuthError as exc:
+                status = exc.http_status if exc.http_status in (401, 403) else 401
+                self._send_json(status, {"error": redact_string(str(exc)) or "unauthorized"})
+                return
+            except SourcePayloadError as exc:
+                self._send_json(400, {"error": redact_string(str(exc)) or "invalid payload"})
+                return
+            except SourceProtocolError as exc:
+                print(
+                    f"[webhook] push plugin error ({source.name}): {redact_string(str(exc))}",
+                    file=sys.stderr,
+                )
+                self._send_json(502, {"error": "event source plugin execution failed"})
+                return
+        else:
+            if not source.verify(payload, self.headers, secret=self.secret):
+                self._send_json(400, {"error": "invalid signature"})
+                return
 
-        try:
-            data = source.parse(payload, self.headers)
-        except SourcePayloadError:
-            self._send_json(400, {"error": "invalid json"})
-            return
+            try:
+                data = source.parse(payload, self.headers)
+            except SourcePayloadError:
+                self._send_json(400, {"error": "invalid json"})
+                return
 
-        # Top-level guard: any failure in normalization/persistence/triggering
-        # must still return 200 to GitHub (avoid retry storms); surface errors
+            try:
+                if isinstance(source, GitHubWebhookSource):
+                    envelope, ignore_reason = source.normalize_detailed(
+                        data, self.headers, skip_draft=self.skip_draft
+                    )
+                else:
+                    envelope = source.normalize(data, self.headers)
+                    ignore_reason = None
+            except Exception as exc:  # noqa: BLE001 - keep legacy 200 guard for built-in sources
+                print(f"[webhook] error: {exc}", file=sys.stderr)
+                self._send_json(200, {"triggered": [], "error": str(exc)})
+                return
+
+        # Top-level guard: any failure in persistence/triggering
+        # must still return 200 to upstream (avoid retry storms); surface errors
         # in the body/log.
         try:
-            if isinstance(source, GitHubWebhookSource):
-                envelope, ignore_reason = source.normalize_detailed(
-                    data, self.headers, skip_draft=self.skip_draft
-                )
-            else:
-                envelope = source.normalize(data, self.headers)
-                ignore_reason = None
-
             if envelope is None:
                 ignored_body: dict = {"ignored": True}
                 if ignore_reason:
@@ -1326,6 +1385,7 @@ def make_handler(
     route_engine: Optional[RouteEngine] = None,
     route_audit_store: Optional[RouteAuditStore] = None,
     ticket_store: Optional[TicketStore] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a BaseHTTPRequestHandler subclass configured for zima webhooks."""
     return type(
@@ -1342,6 +1402,7 @@ def make_handler(
             "health_extra": staticmethod(health_extra) if health_extra is not None else None,
             "on_shutdown": staticmethod(on_shutdown) if on_shutdown is not None else None,
             "shutdown_triggered": threading.Event(),
+            "stop_event": stop_event,
             "event_source": event_source,
             "event_ledger": event_ledger,
             "dispatcher": dispatcher,
@@ -1404,6 +1465,7 @@ def run_server(
         route_engine=route_engine,
         route_audit_store=route_audit_store,
         ticket_store=ticket_store,
+        stop_event=stop_event,
     )
     _start_reaper_thread()
     # ThreadingHTTPServer so a slow/malformed delivery can't block the single
@@ -1414,6 +1476,8 @@ def run_server(
     def _watch_stop() -> None:
         while not stop_event.is_set() and not sigterm_received:
             stop_event.wait(timeout=_SIGTERM_POLL_SECONDS)
+        if sigterm_received and not stop_event.is_set():
+            stop_event.set()
         if not server_closed.is_set():
             server.shutdown()
 

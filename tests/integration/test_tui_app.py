@@ -637,3 +637,58 @@ class TestTuiQueueAndPjobs:
                 await pilot.press("q")
 
         asyncio.run(_scenario())
+
+
+class TestTuiInstalledPluginsDisplay:
+    def test_gateway_panel_renders_installed_plugins_and_corrupt_registry_alert(
+        self, tmp_path: Path
+    ):
+        import subprocess
+
+        from zima.plugins.installer import install_plugin
+        from zima.plugins.scaffold import init_plugin_repo
+
+        home = tmp_path / "tui-plugins-home"
+        repo = tmp_path / "repo-jira"
+        init_plugin_repo("jira-ops", plugin_type="pull-cli", target_dir=repo, init_git=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        outcome = install_plugin(str(repo), plugins_dir=home / "plugins")
+
+        observer = ReadOnlyObserver(
+            zima_home=home,
+            gateway_status_fn=lambda **_kw: GatewayStatus(
+                running=False, host="127.0.0.1", port=8765
+            ),
+        )
+
+        async def _scenario_valid() -> None:
+            tui = ZimaObserveApp(observer, initial_tab="gateway", auto_refresh=False)
+            async with tui.run_test(size=(140, 42)) as pilot:
+                await pilot.pause()
+                overview = _static_plain(tui, "#gateway-overview")
+                assert "1 installed" in overview
+                assert "jira-ops" in overview
+                assert "pull-source" in overview
+                assert outcome.record.short_sha in overview
+                await pilot.press("q")
+
+        asyncio.run(_scenario_valid())
+        assert not get_events_db_path(home).exists()
+
+        # Corrupt installed.json renders alert without crashing TUI
+        (home / "plugins" / "installed.json").write_text("{broken", encoding="utf-8")
+
+        async def _scenario_corrupt() -> None:
+            tui = ZimaObserveApp(observer, initial_tab="gateway", auto_refresh=False)
+            async with tui.run_test(size=(140, 42)) as pilot:
+                await pilot.pause()
+                overview = _static_plain(tui, "#gateway-overview")
+                assert "registry error" in overview
+                await pilot.press("q")
+
+        asyncio.run(_scenario_corrupt())

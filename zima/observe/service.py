@@ -36,6 +36,7 @@ from zima.observe.models import (
     EventFilter,
     EventSummary,
     GatewaySnapshot,
+    InstalledPluginSnapshot,
     LivePJobItem,
     QueueAndJobsSnapshot,
     RouteDebugResult,
@@ -43,6 +44,9 @@ from zima.observe.models import (
     TicketDetailSnapshot,
     TicketListItem,
 )
+from zima.plugins.manifest import redact_git_url
+from zima.plugins.push_source import resolve_plugin_command
+from zima.plugins.store import PluginStore
 from zima.projection.projector import (
     _SENSITIVE_KEY_RE,
     DEFAULT_MAX_BYTES,
@@ -74,6 +78,7 @@ from zima.serve.process import (
     GatewayStatus,
     get_gateway_status,
 )
+from zima.sources.exceptions import SourceProtocolError
 from zima.sources.registry import SourceRegistry, get_default_source_registry
 from zima.tickets.store import Mandate, MandateExecutionAudit, Ticket, TicketStore
 from zima.utils import get_zima_home
@@ -584,13 +589,49 @@ class ReadOnlyObserver:
 
         configured_pull_sources = _load_sources_readonly(self.config_dir)
 
+        plugin_store = PluginStore(plugins_dir=self.zima_home / "plugins", read_only=True)
+        installed_records, plugin_load_error = plugin_store.list_records_with_error()
+        installed_plugins: list[InstalledPluginSnapshot] = []
+        installed_push_names: set[str] = set()
+        for rec in installed_records:
+            manifest = rec.parsed_manifest()
+            missing_env = tuple(v for v in manifest.required_env if not os.environ.get(v))
+            p_status = "ready"
+            p_error = ""
+            try:
+                p_dir = plugin_store.resolve_plugin_dir(rec.name)
+                resolve_plugin_command(rec, p_dir)
+            except (SourceProtocolError, Exception) as exc:  # noqa: BLE001
+                p_status = "broken"
+                p_error = redact_string(str(exc))
+            if p_status == "ready" and missing_env:
+                p_status = "missing_env"
+            installed_plugins.append(
+                InstalledPluginSnapshot(
+                    name=rec.name,
+                    kind=rec.kind,
+                    runtime=rec.runtime,
+                    version=rec.version,
+                    short_sha=rec.short_sha,
+                    source_url=redact_git_url(rec.source_url),
+                    status=p_status,
+                    missing_env=missing_env,
+                    error=p_error,
+                )
+            )
+            if rec.kind == "push-source":
+                installed_push_names.add(rec.name)
+
         source_names: list[str] = []
         try:
             source_names = self._get_source_registry().list()
         except Exception:  # noqa: BLE001
             source_names = []
         for extra_name in sorted(
-            set(configured_pull_sources) | set(cursors_by_source) | set(health_pollers)
+            set(configured_pull_sources)
+            | set(cursors_by_source)
+            | set(health_pollers)
+            | installed_push_names
         ):
             if extra_name not in source_names:
                 source_names.append(extra_name)
@@ -707,6 +748,8 @@ class ReadOnlyObserver:
             db_exists=db_exists,
             configured_routes_count=len(routes),
             route_load_errors_count=len(route_errors),
+            installed_plugins=tuple(installed_plugins),
+            plugin_load_error=plugin_load_error,
         )
 
     # ------------------------------------------------------------------

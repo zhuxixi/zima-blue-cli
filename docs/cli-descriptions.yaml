@@ -103,6 +103,22 @@ commands:
     description: "Update PJob configuration"
   "zima pjob validate":
     description: "Validate PJob configuration"
+  "zima plugin":
+    description: "Initialize, install, validate, update, and remove private Git plugins"
+  "zima plugin init":
+    description: "Initialize a standard Zima plugin Git repository skeleton"
+  "zima plugin install":
+    description: "Install a plugin from a private Git repository into <ZIMA_HOME>/plugins/"
+  "zima plugin list":
+    description: "List installed plugins and their pinned commits (read-only)"
+  "zima plugin remove":
+    description: "Remove an installed plugin without modifying <ZIMA_HOME>/configs/"
+  "zima plugin show":
+    description: "Show metadata, pinned commit, and manifest for an installed plugin"
+  "zima plugin update":
+    description: "Explicitly update an installed plugin from its Git repository with rollback"
+  "zima plugin validate":
+    description: "Validate a local plugin repository or installed plugin offline"
   "zima pmg":
     description: "PMG (Parameters Group) management commands"
   "zima pmg add-param":

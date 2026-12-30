@@ -1,6 +1,8 @@
-"""Exceptions for the EventSource and PollingSource ingestion layers (#316, #350)."""
+"""Exceptions for the EventSource and PollingSource ingestion layers (#316, #350, #368)."""
 
 from __future__ import annotations
+
+from typing import Sequence
 
 
 class SourceError(Exception):
@@ -9,6 +11,18 @@ class SourceError(Exception):
 
 class SourceAuthError(SourceError):
     """Raised when inbound event signature or authentication verification fails."""
+
+    def __init__(self, message: str, *, http_status: int = 401) -> None:
+        super().__init__(message)
+        self.http_status = int(http_status)
+
+
+class SourceConfigError(SourceError):
+    """Raised when a source plugin cannot run due to missing required runtime configuration."""
+
+    def __init__(self, message: str, *, missing_env: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.missing_env: tuple[str, ...] = tuple(str(name) for name in missing_env)
 
 
 class SourcePayloadError(SourceError):
@@ -24,4 +38,4 @@ class SourcePollError(SourceError):
 
 
 class SourceProtocolError(SourcePollError):
-    """Raised when a Pull plugin violates the batch or CLI/stdio JSONL wire protocol."""
+    """Raised when a Push or Pull plugin violates the wire protocol or batch invariants."""

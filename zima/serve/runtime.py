@@ -19,6 +19,7 @@ from zima.events.ledger import EventLedger, get_events_db_path
 from zima.models.route import RouteConfig
 from zima.models.schedule import ScheduleConfig
 from zima.models.source import SourceConfig
+from zima.plugins.push_source import resolve_installed_pull_spec
 from zima.queue.dispatcher import DispatchWorker
 from zima.queue.store import MAX_CONCURRENCY_LIMIT, DispatchQueueStore
 from zima.router.audit import RouteAuditStore
@@ -29,7 +30,7 @@ from zima.router.engine import (
 )
 from zima.serve.poller import PollingManager, load_poll_sources
 from zima.sources.cursor_store import SourceCursorStore
-from zima.sources.exceptions import SourceNotFoundError
+from zima.sources.exceptions import SourceNotFoundError, SourceProtocolError
 from zima.sources.registry import get_default_polling_registry
 from zima.tickets.store import TicketStore
 from zima.utils import get_zima_home, validate_code_with_error
@@ -224,10 +225,22 @@ def validate_gateway_config(
                     for s_err in s_errs:
                         errors.append(f"Source '{s_code}': {s_err}")
                     if not s_errs and src_cfg.driver.strip().lower() == "plugin":
+                        plugin_name = src_cfg.plugin.strip()
                         try:
-                            polling_reg.get(src_cfg.plugin.strip())
-                        except SourceNotFoundError as exc:
-                            errors.append(f"Source '{s_code}': {exc}")
+                            polling_reg.get(plugin_name)
+                        except SourceNotFoundError as reg_exc:
+                            try:
+                                spec = resolve_installed_pull_spec(plugin_name)
+                            except SourceProtocolError as proto_exc:
+                                errors.append(f"Source '{s_code}': {proto_exc}")
+                            else:
+                                if spec is None:
+                                    errors.append(f"Source '{s_code}': {reg_exc}")
+                                elif src_cfg.cwd:
+                                    errors.append(
+                                        f"Source '{s_code}': spec.cwd cannot be set when using "
+                                        f"installed plugin '{plugin_name}'"
+                                    )
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"Failed to load source '{s_code}': {exc}")
 
