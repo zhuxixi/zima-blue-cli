@@ -127,8 +127,8 @@ def test_no_banned_literals_or_machine_paths():
 
 
 def test_changelog_mentions_issue_296():
-    unreleased = _read(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    assert "#296" in unreleased
+    released = _read(CHANGELOG).split("## [0.10.0]", 1)[1].split("\n## [", 1)[0]
+    assert "#296" in released
 
 
 def test_antigravity_flow_step6_matches_confidence_driven_finalize():
