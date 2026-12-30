@@ -140,7 +140,7 @@ def test_docs_and_changelog_registration():
     assert '"session-relay"' in agy_readme
     assert "include_only" in agy_readme
 
-    unreleased = _text(CHANGELOG).split("## [Unreleased]", 1)[1].split("## [", 1)[0]
-    features = unreleased.split("### Features", 1)[1].split("### ", 1)[0]
+    v012 = _text(CHANGELOG).split("## [0.12.0]", 1)[1].split("\n## [", 1)[0]
+    features = v012.split("### Features", 1)[1].split("### ", 1)[0]
     assert "#347" in features
     assert "session-relay" in features

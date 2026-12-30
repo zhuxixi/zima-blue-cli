@@ -162,7 +162,8 @@ def assert_approve_keeps_gate(flow: str) -> None:
     _require_fragments(rule4[0], ("Plannotator 的 Approve", "单点许可不升档"), "gate rule 4")
 
 
-CHANGELOG_ENTRY_PREFIX = "**skill**: 步 4 设计评审接入 Plannotator"
+CHANGELOG_RELEASE_VERSION = "0.10.0"
+CHANGELOG_ENTRY_PREFIX = "**skill**: 步 4 设计 gate 接入 Plannotator"
 
 
 def assert_readme_prerequisite_documented(readme: str) -> None:
@@ -180,26 +181,27 @@ def assert_readme_prerequisite_documented(readme: str) -> None:
     )
 
 
-def _unreleased_features_block(changelog: str) -> str:
-    """Pure: the ``### Features`` block inside ``## [Unreleased]``."""
-    start = changelog.find("## [Unreleased]\n")
+def _release_features_block(changelog: str, version: str = CHANGELOG_RELEASE_VERSION) -> str:
+    """Pure: the ``### Features`` block inside ``## [<version>]``."""
+    heading = f"## [{version}]"
+    start = changelog.find(heading)
     if start == -1:
-        raise AssertionError("CHANGELOG: [Unreleased] heading missing")
-    end = changelog.find("\n## [", start + 1)
-    unreleased = changelog[start:] if end == -1 else changelog[start:end]
-    f_start = unreleased.find("### Features\n")
+        raise AssertionError(f"CHANGELOG: [{version}] heading missing")
+    end = changelog.find("\n## [", start + len(heading))
+    section = changelog[start:] if end == -1 else changelog[start:end]
+    f_start = section.find("### Features\n")
     if f_start == -1:
-        raise AssertionError("CHANGELOG: ### Features missing under [Unreleased]")
-    f_end = unreleased.find("\n### ", f_start + 1)
-    return unreleased[f_start:] if f_end == -1 else unreleased[f_start:f_end]
+        raise AssertionError(f"CHANGELOG: ### Features missing under [{version}]")
+    f_end = section.find("\n### ", f_start + 1)
+    return section[f_start:] if f_end == -1 else section[f_start:f_end]
 
 
 def assert_changelog_entry(changelog: str) -> None:
-    """A8: the [Unreleased] Features block carries the issue #283 entry."""
+    """A8: the shipped release Features block carries the issue #283 entry."""
     _require_fragments(
-        _unreleased_features_block(changelog),
+        _release_features_block(changelog),
         (CHANGELOG_ENTRY_PREFIX,),
-        "CHANGELOG [Unreleased] Features",
+        f"CHANGELOG [{CHANGELOG_RELEASE_VERSION}] Features",
     )
 
 
