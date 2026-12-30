@@ -334,12 +334,22 @@ def instantiate_polling_source(
                     f"Source '{cfg.source_name}': spec.cwd cannot be set when using installed "
                     f"plugin '{plugin_name}'"
                 )
+            effective_timeout = (
+                float(cfg.timeout_seconds)
+                if cfg.timeout_seconds is not None
+                else spec.default_timeout_seconds
+            )
+            effective_max_bytes = (
+                int(cfg.max_output_bytes)
+                if cfg.max_output_bytes is not None
+                else spec.default_max_output_bytes
+            )
             return CliPollingSource(
                 source_name=cfg.source_name,
                 command=spec.command,
                 cwd=str(spec.cwd),
-                timeout_seconds=cfg.timeout_seconds,
-                max_output_bytes=cfg.max_output_bytes,
+                timeout_seconds=effective_timeout,
+                max_output_bytes=effective_max_bytes,
                 isolated_env=True,
                 required_env=spec.required_env,
                 optional_env=spec.optional_env,
@@ -350,8 +360,8 @@ def instantiate_polling_source(
             source_name=cfg.source_name,
             command=cfg.command,
             cwd=cfg.cwd,
-            timeout_seconds=cfg.timeout_seconds,
-            max_output_bytes=cfg.max_output_bytes,
+            timeout_seconds=cfg.effective_timeout_seconds,
+            max_output_bytes=cfg.effective_max_output_bytes,
         )
     raise SourceNotFoundError(f"Unsupported polling source driver: {cfg.driver!r}")
 

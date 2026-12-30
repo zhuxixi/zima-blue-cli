@@ -77,9 +77,9 @@ class SourceConfig(BaseConfig):
     command: list[str] = field(default_factory=list)
     cwd: Optional[str] = None
     interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS
-    timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS
+    timeout_seconds: Optional[float] = None
     max_events_per_poll: int = DEFAULT_MAX_EVENTS_PER_POLL
-    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    max_output_bytes: Optional[int] = None
     backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS
     backoff_max_seconds: float = DEFAULT_BACKOFF_MAX_SECONDS
     config: dict[str, Any] = field(default_factory=dict)
@@ -88,6 +88,24 @@ class SourceConfig(BaseConfig):
     def source_name(self) -> str:
         """Canonical source identifier persisted in ``EventEnvelope.source`` and ``source_cursors``."""
         return self.metadata.code.strip().lower()
+
+    @property
+    def effective_timeout_seconds(self) -> float:
+        """Effective poll timeout (explicit override or system default)."""
+        return (
+            float(self.timeout_seconds)
+            if self.timeout_seconds is not None
+            else DEFAULT_POLL_TIMEOUT_SECONDS
+        )
+
+    @property
+    def effective_max_output_bytes(self) -> int:
+        """Effective stdout cap in bytes (explicit override or system default)."""
+        return (
+            int(self.max_output_bytes)
+            if self.max_output_bytes is not None
+            else DEFAULT_MAX_OUTPUT_BYTES
+        )
 
     @classmethod
     def create(
@@ -102,9 +120,9 @@ class SourceConfig(BaseConfig):
         command: Optional[list[str]] = None,
         cwd: Optional[str] = None,
         interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
-        timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS,
+        timeout_seconds: Optional[float] = None,
         max_events_per_poll: int = DEFAULT_MAX_EVENTS_PER_POLL,
-        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_output_bytes: Optional[int] = None,
         backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
         backoff_max_seconds: float = DEFAULT_BACKOFF_MAX_SECONDS,
         config: Optional[dict[str, Any]] = None,
@@ -188,8 +206,11 @@ class SourceConfig(BaseConfig):
                 f"{MIN_POLL_INTERVAL_SECONDS} and {MAX_POLL_INTERVAL_SECONDS}"
             )
 
-        if not _is_valid_number(self.timeout_seconds) or not (
-            MIN_POLL_TIMEOUT_SECONDS <= float(self.timeout_seconds) <= MAX_POLL_TIMEOUT_SECONDS
+        if self.timeout_seconds is not None and (
+            not _is_valid_number(self.timeout_seconds)
+            or not (
+                MIN_POLL_TIMEOUT_SECONDS <= float(self.timeout_seconds) <= MAX_POLL_TIMEOUT_SECONDS
+            )
         ):
             errors.append(
                 f"spec.timeoutSeconds must be a number between "
@@ -204,8 +225,9 @@ class SourceConfig(BaseConfig):
                 f"{MIN_MAX_EVENTS_PER_POLL} and {MAX_MAX_EVENTS_PER_POLL}"
             )
 
-        if not _is_valid_int(self.max_output_bytes) or not (
-            MIN_MAX_OUTPUT_BYTES <= self.max_output_bytes <= MAX_MAX_OUTPUT_BYTES
+        if self.max_output_bytes is not None and (
+            not _is_valid_int(self.max_output_bytes)
+            or not (MIN_MAX_OUTPUT_BYTES <= self.max_output_bytes <= MAX_MAX_OUTPUT_BYTES)
         ):
             errors.append(
                 f"spec.maxOutputBytes must be an integer between "

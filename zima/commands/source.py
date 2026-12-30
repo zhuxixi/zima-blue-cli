@@ -11,6 +11,7 @@ from rich.table import Table
 
 from zima.config.manager import ConfigManager
 from zima.events.ledger import get_events_db_path
+from zima.models.source import SourceConfig
 from zima.plugins.push_source import resolve_installed_pull_spec
 from zima.plugins.store import PluginStore
 from zima.projection.projector import redact_string, redact_value
@@ -32,6 +33,26 @@ err_console = Console(stderr=True, legacy_windows=False)
 def _print_plain(msg: str, *, err: bool = False) -> None:
     target = err_console if err else console
     target.print(msg, markup=False, highlight=False, soft_wrap=True)
+
+
+def _effective_source_limits(src: SourceConfig) -> tuple[float, int]:
+    """Resolve effective timeout and output byte limits (falling back to installed plugin defaults)."""
+    timeout = src.timeout_seconds
+    max_bytes = src.max_output_bytes
+    if (timeout is None or max_bytes is None) and src.driver.strip().lower() == "plugin":
+        try:
+            spec = resolve_installed_pull_spec(src.plugin.strip())
+        except SourceProtocolError:
+            spec = None
+        if spec is not None:
+            if timeout is None:
+                timeout = spec.default_timeout_seconds
+            if max_bytes is None:
+                max_bytes = spec.default_max_output_bytes
+    return (
+        float(timeout) if timeout is not None else src.effective_timeout_seconds,
+        int(max_bytes) if max_bytes is not None else src.effective_max_output_bytes,
+    )
 
 
 @app.command("list")
@@ -70,7 +91,7 @@ def list_cmd(
                     "driver": src.driver,
                     "plugin": src.plugin if src.driver == "plugin" else None,
                     "interval_seconds": src.interval_seconds,
-                    "timeout_seconds": src.timeout_seconds,
+                    "timeout_seconds": _effective_source_limits(src)[0],
                     "cursor": (
                         cursors_by_name[src.source_name].to_dict()
                         if src.source_name in cursors_by_name
@@ -159,9 +180,10 @@ def show_cmd(
         _print_plain(f"  Command: {redact_string(' '.join(src.command))}")
         if src.cwd:
             _print_plain(f"  CWD: {src.cwd}")
+    eff_timeout, eff_max_bytes = _effective_source_limits(src)
     _print_plain(
-        f"  Limits: interval={src.interval_seconds:g}s, timeout={src.timeout_seconds:g}s, "
-        f"maxEvents={src.max_events_per_poll}, maxOutputBytes={src.max_output_bytes}"
+        f"  Limits: interval={src.interval_seconds:g}s, timeout={eff_timeout:g}s, "
+        f"maxEvents={src.max_events_per_poll}, maxOutputBytes={eff_max_bytes}"
     )
     _print_plain(f"  Backoff: base={src.backoff_base_seconds:g}s, max={src.backoff_max_seconds:g}s")
     if rec is not None:

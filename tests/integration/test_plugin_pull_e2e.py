@@ -160,3 +160,56 @@ class TestInstalledPullPluginsE2E:
         )
         with pytest.raises(SourceProtocolError, match="spec.cwd cannot be set"):
             instantiate_polling_source(bad_cwd_ref)
+
+    def test_pull_plugin_honors_manifest_timeout_and_max_output_defaults_with_source_override(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        zima_home = tmp_path / "zima-home"
+        monkeypatch.setenv("ZIMA_HOME", str(zima_home))
+
+        repo = tmp_path / "repo-slow-poller"
+        init_plugin_repo("slow-poller", plugin_type="pull-python", target_dir=repo, init_git=True)
+        mp = repo / "zima-plugin.yaml"
+        mp.write_text(
+            mp.read_text(encoding="utf-8")
+            .replace("timeoutSeconds: 30", "timeoutSeconds: 120")
+            .replace("maxOutputBytes: 4194304", "maxOutputBytes: 8388608"),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        install_plugin(str(repo))
+
+        # SourceConfig omits timeoutSeconds/maxOutputBytes -> inherits manifest defaults!
+        cfg_default = SourceConfig.from_dict(
+            {
+                "apiVersion": "zima.io/v1",
+                "kind": "Source",
+                "metadata": {"code": "slow-src", "name": "Slow Source"},
+                "spec": {"driver": "plugin", "plugin": "slow-poller"},
+            }
+        )
+        assert cfg_default.validate() == []
+        poller_default = instantiate_polling_source(cfg_default)
+        assert poller_default._timeout_seconds == 120.0
+        assert poller_default._max_output_bytes == 8_388_608
+
+        # Explicit SourceConfig overrides take precedence over manifest defaults!
+        cfg_override = SourceConfig.create(
+            code="slow-src-override",
+            name="Slow Source Override",
+            driver="plugin",
+            plugin="slow-poller",
+            timeout_seconds=45.0,
+            max_output_bytes=2_097_152,
+        )
+        assert cfg_override.validate() == []
+        poller_override = instantiate_polling_source(cfg_override)
+        assert poller_override._timeout_seconds == 45.0
+        assert poller_override._max_output_bytes == 2_097_152
